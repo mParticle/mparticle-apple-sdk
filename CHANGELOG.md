@@ -20,6 +20,55 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.7.7] - 2026-11-30
+
+### Core
+
+#### Fixed
+
+- Apply error message-type filter to logError and logException ([#1223](https://github.com/mParticle/mparticle-apple-sdk/pull/1223))
+
+### Kits
+
+#### Apptimize
+
+##### Fixed
+
+- Validate server configuration types ([#1222](https://github.com/mParticle/mparticle-apple-sdk/pull/1222))
+
+#### Clevertap
+
+##### Fixed
+
+- Switch the CleverTap profile on logout ([#1224](https://github.com/mParticle/mparticle-apple-sdk/pull/1224))
+
+#### Leanplum
+
+##### Fixed
+
+- Move the Leanplum user off a logged-out user ([#1220](https://github.com/mParticle/mparticle-apple-sdk/pull/1220))
+
+#### Localytics
+
+##### Fixed
+
+- Clear customer ID, email and identifiers on logout ([#1225](https://github.com/mParticle/mparticle-apple-sdk/pull/1225))
+
+#### Rokt
+
+##### Fixed
+
+- Remove $NoTargeting like web and sync it on identity changes ([#1232](https://github.com/mParticle/mparticle-apple-sdk/pull/1232))
+- Supersede identify privacy syncs per user and privacy key ([#1231](https://github.com/mParticle/mparticle-apple-sdk/pull/1231))
+- Keep paypalpayerid off the user profile ([#1217](https://github.com/mParticle/mparticle-apple-sdk/pull/1217))
+- Exempt privacy attributes from persistence and filters and sync $NoTargeting ([#1216](https://github.com/mParticle/mparticle-apple-sdk/pull/1216))
+
+#### Urbanairship
+
+##### Fixed
+
+- Clear the Airship named user and identifiers on logout ([#1221](https://github.com/mParticle/mparticle-apple-sdk/pull/1221))
+
 ## [9.7.6] - 2026-11-16
 
 ### Core
@@ -2929,7 +2978,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.6...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.7...HEAD
+[9.7.7]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.6...v9.7.7
 [9.7.6]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.5...v9.7.6
 [9.7.5]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.4...v9.7.5
 [9.7.4]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.3...v9.7.4

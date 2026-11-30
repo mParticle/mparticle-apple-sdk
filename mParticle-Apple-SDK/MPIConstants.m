@@ -1,7 +1,7 @@
 #import "MPIConstants.h"
 
 // mParticle SDK Version
-NSString *const kMParticleSDKVersion = @"9.7.6";
+NSString *const kMParticleSDKVersion = @"9.7.7";
 
 // Message Type (dt)
 NSString *const kMPMessageTypeKey = @"dt";
