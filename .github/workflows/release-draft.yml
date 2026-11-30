@@ -92,9 +92,21 @@ jobs:
           git config user.email "developers@mparticle.com"
           git config user.name "mParticle Automation"
 
+      # A short-lived GitHub App token, scoped to this repository, opens the release branch and PR.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: mparticle-apple-sdk
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Create release branch
         env:
-          GH_TOKEN: ${{ secrets.MP_SEMANTIC_RELEASE_BOT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           gh auth setup-git
           git push origin --delete chore/release-v${VERSION} 2>/dev/null || true
@@ -181,7 +193,7 @@ jobs:
 
       - name: Push release branch
         env:
-          GH_TOKEN: ${{ secrets.MP_SEMANTIC_RELEASE_BOT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           gh auth setup-git
           git push origin chore/release-v${VERSION}
@@ -189,7 +201,7 @@ jobs:
       - name: Create Pull Request
         env:
           SAFE_GITHUB_EVENT_INPUTS_BUMP_TYPE: ${{ github.event.inputs.bump-type }}
-          GH_TOKEN: ${{ secrets.MP_SEMANTIC_RELEASE_BOT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           gh pr create \
             --base main \
