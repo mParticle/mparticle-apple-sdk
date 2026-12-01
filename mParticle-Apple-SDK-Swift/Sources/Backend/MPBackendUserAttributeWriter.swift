@@ -249,7 +249,7 @@ public final class MPBackendUserAttributeWriter: NSObject {
                         pendingDeletes.remove(existingKey)
                     }
                 }
-                if pendingDeletes.count == 0 {
+                if pendingDeletes.anyObject() == nil {
                     deletedUserAttributesByUserId[userId] = nil
                 }
             }
