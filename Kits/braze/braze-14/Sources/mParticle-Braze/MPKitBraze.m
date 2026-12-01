@@ -158,6 +158,23 @@ static NSSet<BRZTrackingProperty*> *brazeTrackingPropertyAllowList;
     return shouldDisableNotificationHandling;
 }
 
+// A notification Braze does not handle is usually another provider's push, whose payload can hold
+// personal data or one-time codes. NSLog reaches the device log in release builds, so the message
+// names the event only, never the payload or response, and only at the Debug log level or above.
++ (nullable NSString *)declinedNotificationLogMessage:(nonnull NSString *)kind {
+    if ([MParticle sharedInstance].logLevel < MPILogLevelDebug) {
+        return nil;
+    }
+    return [NSString stringWithFormat:@"mParticle -> %@ not handled by Braze; its contents are not logged", kind];
+}
+
++ (void)logDeclinedNotification:(nonnull NSString *)kind {
+    NSString *message = [self declinedNotificationLogMessage:kind];
+    if (message) {
+        NSLog(@"%@", message);
+    }
+}
+
 #endif
 
 + (void)setURLDelegate:(id)delegate {
@@ -797,7 +814,7 @@ static NSSet<BRZTrackingProperty*> *brazeTrackingPropertyAllowList;
     }
     
     if (![brazeInstanceLocal.notifications handleBackgroundNotificationWithUserInfo:userInfo fetchCompletionHandler:^(UIBackgroundFetchResult fetchResult) {}]) {
-        NSLog(@"mParticle -> Invalid Braze remote notification: %@", userInfo);
+        [MPKitBraze logDeclinedNotification:@"Remote notification"];
     }
 #endif
     
@@ -1169,7 +1186,7 @@ static NSSet<BRZTrackingProperty*> *brazeTrackingPropertyAllowList;
     }
 
     if (![brazeInstanceLocal.notifications handleBackgroundNotificationWithUserInfo:notification.request.content.userInfo fetchCompletionHandler:^(UIBackgroundFetchResult fetchResult) {}]) {
-        NSLog(@"mParticle -> Invalid Braze remote notification: %@", notification.request.content.userInfo);
+        [MPKitBraze logDeclinedNotification:@"Presented notification"];
     }
     
     return execStatus;
@@ -1183,7 +1200,7 @@ static NSSet<BRZTrackingProperty*> *brazeTrackingPropertyAllowList;
     }
 
     if (![brazeInstanceLocal.notifications handleUserNotificationWithResponse:response withCompletionHandler:^{}]) {
-        NSLog(@"mParticle -> Notification Response rejected by Braze: %@", response);
+        [MPKitBraze logDeclinedNotification:@"Notification response"];
     }
     
     return execStatus;
