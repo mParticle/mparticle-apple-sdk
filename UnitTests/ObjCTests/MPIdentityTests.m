@@ -9,6 +9,8 @@
 #import "MPIdentityApi.h"
 #import "MPKitContainer+MParticlePrivate.h"
 #import "MPPersistenceUtilities.h"
+#import "MPIConstants.h"
+#import "MPUserDefaultsConnector.h"
 @import mParticle_Apple_SDK_Swift;
 
 typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
@@ -784,6 +786,69 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     [mockContainer verifyWithDelay:0.2];
 }
 
+- (void)testSameUserLoginStartsKitsHeldBackForAnonymousUser {
+    id mockPersistenceUtilities = OCMClassMock([MPPersistenceUtilities class]);
+    [(id<MPPersistenceUtilitiesMocking>)[[mockPersistenceUtilities stub] andReturn:@"42"] mpId];
+    
+    id mockInstance = OCMClassMock([MParticle class]);
+    id mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
+    [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+    
+    id mockUser = OCMClassMock([MParticleUser class]);
+    [[[mockUser stub] andReturnValue:@NO] isLoggedIn];
+    
+    MPIdentityApi *identity = [[MPIdentityApi alloc] init];
+    id identityMock = OCMPartialMock(identity);
+    [[[identityMock stub] andReturn:mockUser] currentUser];
+    
+    MPIdentityApiRequest *request = [[MPIdentityApiRequest alloc] init];
+    [request setIdentity:@"1234" identityType:MPIdentityCustomerId];
+    
+    MPIdentityHTTPSuccessResponse *httpResponse = [[MPIdentityHTTPSuccessResponse alloc] init];
+    httpResponse.mpid = @42;
+    httpResponse.isLoggedIn = YES;
+    
+    [[mockContainer expect] startKitsHeldBackForAnonymousUser];
+    [[mockContainer reject] reconfigureKits];
+    [[mockContainer expect] forwardIdentitySDKCall:[OCMArg anySelector] kitHandler:OCMOCK_ANY];
+    
+    [identityMock onIdentityRequestComplete:request identityRequestType:MPIdentityRequestLogin httpResponse:httpResponse completion:nil error:nil];
+    
+    [mockContainer verifyWithDelay:0.2];
+}
+
+- (void)testSameUserLogoutReplaysNoKitConfiguration {
+    id mockPersistenceUtilities = OCMClassMock([MPPersistenceUtilities class]);
+    [(id<MPPersistenceUtilitiesMocking>)[[mockPersistenceUtilities stub] andReturn:@"42"] mpId];
+    
+    id mockInstance = OCMClassMock([MParticle class]);
+    id mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
+    [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+    
+    id mockUser = OCMClassMock([MParticleUser class]);
+    [[[mockUser stub] andReturnValue:@YES] isLoggedIn];
+    
+    MPIdentityApi *identity = [[MPIdentityApi alloc] init];
+    id identityMock = OCMPartialMock(identity);
+    [[[identityMock stub] andReturn:mockUser] currentUser];
+    
+    MPIdentityApiRequest *request = [MPIdentityApiRequest requestWithUser:mockUser];
+    
+    MPIdentityHTTPSuccessResponse *httpResponse = [[MPIdentityHTTPSuccessResponse alloc] init];
+    httpResponse.mpid = @42;
+    httpResponse.isLoggedIn = NO;
+    
+    [[mockContainer reject] startKitsHeldBackForAnonymousUser];
+    [[mockContainer reject] reconfigureKits];
+    [[mockContainer expect] forwardIdentitySDKCall:[OCMArg anySelector] kitHandler:OCMOCK_ANY];
+    
+    [identityMock onIdentityRequestComplete:request identityRequestType:MPIdentityRequestLogout httpResponse:httpResponse completion:nil error:nil];
+    
+    [mockContainer verifyWithDelay:0.2];
+}
+
 - (void)testMPIdZeroToMPId {
     id mockPersistenceUtilities = OCMClassMock([MPPersistenceUtilities class]);
     [(id<MPPersistenceUtilitiesMocking>)[[mockPersistenceUtilities stub] andReturn:@"0"] mpId];
@@ -1211,6 +1276,106 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     XCTAssertEqualObjects(error.domain, mParticleIdentityErrorDomain);
     XCTAssertEqualObjects([MPPersistenceUtilities mpId], @8675309,
                           @"The persisted mpid must survive a response that carries no usable one");
+}
+
+// A returning logged-in user is logged in from launch: the login state the last identity response
+// gave the user is restored before any identity response of the new session, so a kit that
+// excludes anonymous users is created at launch, as it was before it was held back for logged-out
+// users, even when the session's identity request fails.
+- (void)testCurrentUserRestoresThePersistedLoginState {
+    [MPPersistenceUtilities setMpid:@8675309];
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+
+    [userDefaults setMPObject:@YES forKey:kMPIsLoggedInKey userId:@8675309];
+    XCTAssertTrue([[MPIdentityApi alloc] init].currentUser.isLoggedIn);
+
+    [userDefaults setMPObject:@NO forKey:kMPIsLoggedInKey userId:@8675309];
+    XCTAssertFalse([[MPIdentityApi alloc] init].currentUser.isLoggedIn);
+
+    [userDefaults removeMPObjectForKey:kMPIsLoggedInKey userId:@8675309];
+    XCTAssertFalse([[MPIdentityApi alloc] init].currentUser.isLoggedIn,
+                   @"A user with no stored login state is treated as logged out, as before");
+}
+
+// Two users with opposite stored states: each launch restores its own user's state, so a state kept
+// in one shared slot, or read for the wrong user, fails here.
+- (void)testCurrentUserRestoresTheLoginStateOfItsOwnUserOnly {
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+    [userDefaults setMPObject:@YES forKey:kMPIsLoggedInKey userId:@8675309];
+    [userDefaults setMPObject:@NO forKey:kMPIsLoggedInKey userId:@8675310];
+
+    [MPPersistenceUtilities setMpid:@8675309];
+    XCTAssertTrue([[MPIdentityApi alloc] init].currentUser.isLoggedIn);
+    [MPPersistenceUtilities setMpid:@8675310];
+    XCTAssertFalse([[MPIdentityApi alloc] init].currentUser.isLoggedIn,
+                   @"Another user's logged-in state must not be restored for this user");
+
+    [userDefaults setMPObject:@NO forKey:kMPIsLoggedInKey userId:@8675309];
+    [userDefaults setMPObject:@YES forKey:kMPIsLoggedInKey userId:@8675310];
+
+    [MPPersistenceUtilities setMpid:@8675309];
+    XCTAssertFalse([[MPIdentityApi alloc] init].currentUser.isLoggedIn);
+    [MPPersistenceUtilities setMpid:@8675310];
+    XCTAssertTrue([[MPIdentityApi alloc] init].currentUser.isLoggedIn);
+
+    [userDefaults removeMPObjectForKey:kMPIsLoggedInKey userId:@8675309];
+    [userDefaults removeMPObjectForKey:kMPIsLoggedInKey userId:@8675310];
+}
+
+// A login and then a successful logout of one user, with another user's opposite state stored
+// beside it: each response writes only its own user's state, and the logout overwrites the saved
+// true value, so the next launch does not restore a stale login.
+- (void)testIdentityResponseStoresTheLoginStatePerUser {
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+    [userDefaults setMPObject:@NO forKey:kMPIsLoggedInKey userId:@893];
+
+    id mockPersistenceUtilities = OCMClassMock([MPPersistenceUtilities class]);
+    [(id<MPPersistenceUtilitiesMocking>)[[mockPersistenceUtilities stub] andReturn:@892] mpId];
+
+    id mockInstance = OCMClassMock([MParticle class]);
+    id mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
+    [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+
+    id mockUser = OCMClassMock([MParticleUser class]);
+    MPIdentityApi *identity = [[MPIdentityApi alloc] init];
+    id identityMock = OCMPartialMock(identity);
+    [[[identityMock stub] andReturn:mockUser] currentUser];
+
+    MPIdentityHTTPSuccessResponse *httpResponse =
+        [[MPIdentityHTTPSuccessResponse alloc] initWithJsonObject:@{@"mpid": @"892", @"is_logged_in": @YES}];
+
+    [identityMock onIdentityRequestComplete:[[MPIdentityApiRequest alloc] init]
+                        identityRequestType:MPIdentityRequestLogin
+                               httpResponse:httpResponse
+                                 completion:nil
+                                      error:nil];
+
+    XCTAssertEqualObjects([userDefaults mpObjectForKey:kMPIsLoggedInKey userId:@892], @YES);
+    XCTAssertEqualObjects([userDefaults mpObjectForKey:kMPIsLoggedInKey userId:@893], @NO,
+                          @"A login of one user must not change another user's stored state");
+
+    [userDefaults setMPObject:@YES forKey:kMPIsLoggedInKey userId:@893];
+
+    MPIdentityHTTPSuccessResponse *logoutResponse =
+        [[MPIdentityHTTPSuccessResponse alloc] initWithJsonObject:@{@"mpid": @"892", @"is_logged_in": @NO}];
+
+    [identityMock onIdentityRequestComplete:[[MPIdentityApiRequest alloc] init]
+                        identityRequestType:MPIdentityRequestLogout
+                               httpResponse:logoutResponse
+                                 completion:nil
+                                      error:nil];
+
+    XCTAssertEqualObjects([userDefaults mpObjectForKey:kMPIsLoggedInKey userId:@892], @NO,
+                          @"A successful logout must overwrite the saved logged-in state");
+    XCTAssertEqualObjects([userDefaults mpObjectForKey:kMPIsLoggedInKey userId:@893], @YES,
+                          @"A logout of one user must not change another user's stored state");
+
+    [mockInstance stopMocking];
+    [mockPersistenceUtilities stopMocking];
+
+    [userDefaults removeMPObjectForKey:kMPIsLoggedInKey userId:@892];
+    [userDefaults removeMPObjectForKey:kMPIsLoggedInKey userId:@893];
 }
 
 @end

@@ -85,6 +85,7 @@ NSString *const kMPEventCounterKey = @"en";
 NSString *const kMPAppFirstSeenInstallationKey = @"fi";
 NSString *const kMPSynchedUserAttributesKey = @"SynchedUserAttributes";
 NSString *const kMPIsEphemeralKey = @"is_ephemeral";
+NSString *const kMPIsLoggedInKey = @"is_logged_in";
 NSString *const kMPLastIdentifiedDate = @"last_date_used";
 NSString *const kMPDeviceApplicationStampKey = @"das";
 NSString *const kMPConfigProvisionedTimestampKey = @"ConfigProvisionedTimestamp";

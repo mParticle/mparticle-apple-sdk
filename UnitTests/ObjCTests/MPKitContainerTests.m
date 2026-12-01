@@ -731,6 +731,126 @@ static atomic_bool gKitsInitializedBlockReturned;
     XCTAssertTrue([configuredKits containsObject:@42]);
 }
 
+- (void)testKitExcludingAnonymousUsersIsNotCreatedForLoggedOutUser {
+    [MParticle sharedInstance].identity.currentUser.isLoggedIn = false;
+    NSArray *configurations = @[
+                                @{
+                                    @"id":@(42),
+                                    @"as":@{
+                                            @"secretKey":@"MySecretKey",
+                                            @"sendTransactionData":@"true"
+                                            },
+                                    @"eau":@true
+                                    }
+                                ];
+
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:configurations];
+
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == 42"];
+    id<MPExtensionKitProtocol> kitRegister = [[[MPKitContainer_PRIVATE registeredKits] filteredSetUsingPredicate:predicate] anyObject];
+    XCTAssertNotNil(kitRegister);
+    XCTAssertNil(kitRegister.wrapperInstance, @"A kit that excludes anonymous users must not be created while the user is logged out.");
+    XCTAssertTrue([[kitContainer configuredKitsRegistry] containsObject:@42]);
+    XCTAssertEqual([kitContainer activeKitsRegistry].count, 0);
+}
+
+- (NSArray<NSDictionary *> *)anonymousExcludingKitConfigurations {
+    return @[
+             @{
+                 @"id":@(42),
+                 @"as":@{
+                         @"secretKey":@"MySecretKey",
+                         @"sendTransactionData":@"true"
+                         },
+                 @"eau":@true
+                 }
+             ];
+}
+
+- (MPKitRegister *)kitRegisterForCode:(NSNumber *)code {
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == %@", code];
+    return (MPKitRegister *)[[[MPKitContainer_PRIVATE registeredKits] filteredSetUsingPredicate:predicate] anyObject];
+}
+
+- (void)waitForMainQueue {
+    XCTestExpectation *expectation = [self expectationWithDescription:@"Main queue drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [expectation fulfill];
+    });
+    [self waitForExpectationsWithTimeout:DEFAULT_TIMEOUT handler:nil];
+}
+
+- (void)testKitExcludingAnonymousUsersStartsWhenTheSameUserLogsIn {
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    currentUser.isLoggedIn = false;
+    NSArray<NSDictionary *> *configurations = [self anonymousExcludingKitConfigurations];
+
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:configurations];
+
+    MPKitRegister *kitRegister = [self kitRegisterForCode:@42];
+    XCTAssertNotNil(kitRegister);
+    XCTAssertNil(kitRegister.wrapperInstance, @"The kit is held back while the user is logged out.");
+
+    // A login that keeps the same user id: the identity API asks for the held-back kits to start.
+    currentUser.isLoggedIn = true;
+    [kitContainer startKitsHeldBackForAnonymousUser];
+    [self waitForMainQueue];
+
+    XCTAssertNotNil(kitRegister.wrapperInstance, @"A held-back kit is created once the user logs in.");
+    XCTAssertTrue([kitRegister.wrapperInstance started], @"A held-back kit is started once the user logs in.");
+    XCTAssertTrue([[kitContainer activeKitsRegistry] containsObject:kitRegister]);
+
+    currentUser.isLoggedIn = false;
+}
+
+- (void)testConfigureKitsDoesNotStartAnExistingInstanceOfAKitExcludingAnonymousUsersForLoggedOutUser {
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    currentUser.isLoggedIn = false;
+    NSArray<NSDictionary *> *configurations = [self anonymousExcludingKitConfigurations];
+
+    [kitContainer configureKits:nil];
+    MPKitRegister *kitRegister = [self kitRegisterForCode:@42];
+    XCTAssertNotNil(kitRegister);
+    kitRegister.wrapperInstance = [[NSClassFromString(kitRegister.className) alloc] init];
+    XCTAssertFalse([kitRegister.wrapperInstance started]);
+
+    [kitContainer configureKits:configurations];
+    XCTAssertFalse([kitRegister.wrapperInstance started], @"An existing instance is not started while the user is logged out.");
+
+    currentUser.isLoggedIn = true;
+    [kitContainer configureKits:configurations];
+    XCTAssertTrue([kitRegister.wrapperInstance started], @"The same instance is started once the user is logged in.");
+
+    currentUser.isLoggedIn = false;
+}
+
+- (void)testApplicationLaunchDoesNotStartAnExistingInstanceOfAKitExcludingAnonymousUsersForLoggedOutUser {
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    currentUser.isLoggedIn = false;
+    NSArray<NSDictionary *> *configurations = [self anonymousExcludingKitConfigurations];
+
+    [kitContainer configureKits:nil];
+    MPKitRegister *kitRegister = [self kitRegisterForCode:@42];
+    XCTAssertNotNil(kitRegister);
+    kitRegister.wrapperInstance = [[NSClassFromString(kitRegister.className) alloc] init];
+    kitContainer.kitConfigurations[@42] = [[MPKitConfiguration alloc] initWithDictionary:configurations[0]];
+    XCTAssertFalse([kitRegister.wrapperInstance started]);
+
+    NSNotification *launchNotification = [NSNotification notificationWithName:@"MPKitContainerTestsLaunch" object:nil userInfo:nil];
+    [kitContainer handleApplicationDidFinishLaunching:launchNotification];
+    [self waitForMainQueue];
+    XCTAssertFalse([kitRegister.wrapperInstance started], @"The launch handler does not start the kit while the user is logged out.");
+
+    currentUser.isLoggedIn = true;
+    [kitContainer handleApplicationDidFinishLaunching:launchNotification];
+    [self waitForMainQueue];
+    XCTAssertTrue([kitRegister.wrapperInstance started], @"The launch handler starts the kit once the user is logged in.");
+
+    currentUser.isLoggedIn = false;
+}
+
 - (void)testForwardLoggedOutUserWithMultipleKits {
     NSArray *configurations = @[
                                 @{

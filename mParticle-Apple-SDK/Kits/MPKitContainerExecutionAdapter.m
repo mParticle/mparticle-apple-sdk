@@ -81,6 +81,7 @@ static NSInteger MPConfigurationIntegerValue(id value) {
 - (BOOL)hasKitBatchingKits;
 - (NSDictionary *)launchConfigurationForKitCode:(NSNumber *)kitCode;
 - (void)reconfigureKits;
+- (void)startKitsHeldBackForAnonymousUser;
 - (id)transformValue:(id)originalValue dataType:(MPDataType)dataType;
 - (MPKitFilter *)filterConsentState:(MPConsentState *)state configuration:(MPKitConfiguration *)configuration;
 @end
@@ -266,6 +267,10 @@ static NSInteger MPConfigurationIntegerValue(id value) {
 
 - (void)reconfigureKits {
     [self.mp_executionAdapter reconfigureKits];
+}
+
+- (void)startKitsHeldBackForAnonymousUser {
+    [self.mp_executionAdapter startKitsHeldBackForAnonymousUser];
 }
 
 @end
@@ -492,29 +497,52 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     dispatch_async(dispatch_get_main_queue(), ^{
         MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
         stateMachine.launchOptions = [notification userInfo];
-        SEL launchOptionsSelector = @selector(setLaunchOptions:);
-        SEL startSelector = @selector(start);
+        [self startKitsAtApplicationLaunch];
+    });
+}
+
+// initializeKits writes kitConfigurations on the message queue, so the kits held back from an anonymous
+// user are read under kitsSemaphore, which those writes take too. configureKits: can hold the semaphore
+// while a kit waits for the main queue, so yield instead of blocking it. The kits start after the
+// semaphore is released, because a kit's start may call back into the container.
+- (void)startKitsAtApplicationLaunch {
+    if (dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_NOW) != 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            [self startKitsAtApplicationLaunch];
+        });
+        return;
+    }
+    NSMutableSet<NSNumber *> *heldBackKitCodes = [[NSMutableSet alloc] init];
+    NSArray<id<MPExtensionKitProtocol>> *registeredKits = [[MPKitContainer_PRIVATE registeredKits] allObjects];
+    for (id<MPExtensionKitProtocol>kitRegister in registeredKits) {
+        if (kitRegister.code && [self isExcludedAsAnonymousUser:self.kitConfigurations[kitRegister.code]]) {
+            [heldBackKitCodes addObject:kitRegister.code];
+        }
+    }
+    dispatch_semaphore_signal(kitsSemaphore);
+
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    SEL launchOptionsSelector = @selector(setLaunchOptions:);
+    SEL startSelector = @selector(start);
+    for (id<MPExtensionKitProtocol>kitRegister in registeredKits) {
+        id<MPKitProtocol> kitInstance = kitRegister.wrapperInstance;
         
-        for (id<MPExtensionKitProtocol>kitRegister in [MPKitContainer_PRIVATE registeredKits]) {
-            id<MPKitProtocol> kitInstance = kitRegister.wrapperInstance;
+        if (kitInstance && ![kitInstance started] && ![heldBackKitCodes containsObject:kitRegister.code]) {
+            if ([kitInstance respondsToSelector:launchOptionsSelector]) {
+                [kitInstance setLaunchOptions:stateMachine.launchOptions];
+            }
             
-            if (kitInstance && ![kitInstance started]) {
-                if ([kitInstance respondsToSelector:launchOptionsSelector]) {
-                    [kitInstance setLaunchOptions:stateMachine.launchOptions];
+            if ([kitInstance respondsToSelector:startSelector]) {
+                @try {
+                    [kitInstance start];
+                    [self scheduleConsentReplayForKit:kitRegister];
                 }
-                
-                if ([kitInstance respondsToSelector:startSelector]) {
-                    @try {
-                        [kitInstance start];
-                        [self scheduleConsentReplayForKit:kitRegister];
-                    }
-                    @catch (NSException *exception) {
-                        MPILogError(@"Exception thrown while starting kit (%@): %@", kitInstance, exception);
-                    }
+                @catch (NSException *exception) {
+                    MPILogError(@"Exception thrown while starting kit (%@): %@", kitInstance, exception);
                 }
             }
         }
-    });
+    }
 }
 
 #pragma mark Private accessors
@@ -569,6 +597,29 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     dispatch_async(dispatch_get_main_queue(), ^{
         dispatch_semaphore_wait(self->kitsSemaphore, DISPATCH_TIME_FOREVER);
         NSArray<NSDictionary *> *kitConfigurations = [self.originalConfig copy];
+        dispatch_semaphore_signal(self->kitsSemaphore);
+
+        if (kitConfigurations) {
+            [self configureKits:kitConfigurations];
+        }
+    });
+}
+
+// A login that keeps the same user id runs no change of user, so the kits held back while the user was
+// anonymous are started here by configuring the kits again. Only a held-back kit calls for that, so a
+// returning user's running kits are not configured again, and their identities sent again, at each login.
+- (void)startKitsHeldBackForAnonymousUser {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_semaphore_wait(self->kitsSemaphore, DISPATCH_TIME_FOREVER);
+        BOOL kitHeldBack = NO;
+        for (id<MPExtensionKitProtocol> kitRegister in [MPKitContainer_PRIVATE registeredKits]) {
+            MPKitConfiguration *kitConfiguration = kitRegister.code ? self.kitConfigurations[kitRegister.code] : nil;
+            if (kitConfiguration.excludeAnonymousUsers && !MPKitIsStarted(kitRegister.wrapperInstance)) {
+                kitHeldBack = YES;
+                break;
+            }
+        }
+        NSArray<NSDictionary *> *kitConfigurations = kitHeldBack ? [self.originalConfig copy] : nil;
         dispatch_semaphore_signal(self->kitsSemaphore);
 
         if (kitConfigurations) {
@@ -709,7 +760,10 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
             configDict[@"avf"] = [attributeValueFilter copy];
         }
         MPKitConfiguration *kitConfiguration = [[MPKitConfiguration alloc] initWithDictionary:[configDict copy] logger:[self sdkLogger]];
+        // Written on the message queue while the main queue can read it, so under kitsSemaphore.
+        dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_FOREVER);
         self.kitConfigurations[kitConfiguration.integrationId] = kitConfiguration;
+        dispatch_semaphore_signal(kitsSemaphore);
         
         // Finish registering kit and call its callbacks
         [self startKitRegister:kitRegister configuration:kitConfiguration];
@@ -769,7 +823,11 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
                                                                 consentFilter:nil
                                                                       consent:nil];
         if (shouldStartKit) {
+            // Written on the message queue while the main queue reads it at launch, so under
+            // kitsSemaphore; the kit starts after the semaphore is released.
+            dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_FOREVER);
             self.kitConfigurations[kitConfiguration.integrationId] = kitConfiguration;
+            dispatch_semaphore_signal(kitsSemaphore);
             [self startKit:kitConfiguration.integrationId configuration:kitConfiguration];
         }
     }
@@ -947,6 +1005,13 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
                                                      consent:[self consentSnapshotForState:state]];
 }
 
+// The same rule isActiveAndNotDisabled: applies when forwarding: a kit that excludes anonymous users
+// is not created or started while the current user is not logged in. The identity API reconfigures
+// kits when the user or the login state changes, so the kit starts once the user logs in.
+- (BOOL)isExcludedAsAnonymousUser:(MPKitConfiguration *)kitConfiguration {
+    return kitConfiguration.excludeAnonymousUsers && ![MParticle sharedInstance].identity.currentUser.isLoggedIn;
+}
+
 - (id<MPKitProtocol>)startKit:(NSNumber *)integrationId configuration:(MPKitConfiguration *)kitConfiguration {
     NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == %@", integrationId];
     id<MPExtensionKitProtocol>kitRegister = [[[MPKitContainer_PRIVATE registeredKits] filteredSetUsingPredicate:predicate] anyObject];
@@ -978,6 +1043,11 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     if (disabled) {
         MPILogDebug(@"startKitRegister - kit %@ disabled by disabledKits list", kitRegister.code);
         kitRegister.wrapperInstance = nil;
+        return;
+    }
+
+    if ([self isExcludedAsAnonymousUser:kitConfiguration]) {
+        MPILogDebug(@"startKitRegister - kit %@ excludes anonymous users and the current user is not logged in", kitRegister.code);
         return;
     }
     
@@ -1793,7 +1863,7 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
             }
             
             if (kitInstance) {
-                if (!MPKitIsStarted(kitInstance) && !disabled) {
+                if (!MPKitIsStarted(kitInstance) && !disabled && ![self isExcludedAsAnonymousUser:kitConfiguration]) {
                     if ([kitInstance respondsToSelector:@selector(setLaunchOptions:)]) {
                         @try {
                             [kitInstance setLaunchOptions:stateMachine.launchOptions];

@@ -203,6 +203,8 @@ static NSInteger MPIdentityRequestsInFlight = 0;
 
     if (user.userId.longLongValue != 0) {
         [userDefaults setMPObject:[NSDate date] forKey:kMPLastIdentifiedDate userId:user.userId];
+        // Kept per user so the next launch knows the login state before any identity response.
+        [userDefaults setMPObject:@(user.isLoggedIn) forKey:kMPIsLoggedInKey userId:user.userId];
         [userDefaults synchronize];
     }
     
@@ -235,6 +237,11 @@ static NSInteger MPIdentityRequestsInFlight = 0;
     
     if (httpResponse.mpid.intValue != previousMPID.intValue) {
         [self onMPIDChange:request httpResponse:httpResponse previousUser:previousUser newUser:user];
+    } else if (!previousUser.isLoggedIn && user.isLoggedIn) {
+        // A kit that excludes anonymous users is not started while the user is logged out, and a login
+        // that keeps the same user id runs no change of user, so the held-back kits start here. A
+        // logout that keeps the user id replays nothing.
+        [[MParticle sharedInstance].kitContainer_PRIVATE startKitsHeldBackForAnonymousUser];
     }
     
     [self forwardCallToKits:request identityRequestType:identityRequestType user:user];
@@ -333,6 +340,14 @@ static NSInteger MPIdentityRequestsInFlight = 0;
         NSNumber *mpid = [MPPersistenceUtilities mpId];
         MParticleUser *user = [[MParticleUser alloc] init];
         user.userId = mpid;
+        // Restore the login state the last identity response gave this user, so a returning
+        // logged-in user is not treated as anonymous (by kits that exclude anonymous users among
+        // others) until the first identity response of the session, or for the whole session when
+        // that request fails.
+        if (mpid.longLongValue != 0) {
+            id isLoggedIn = [MPUserDefaultsConnector.userDefaults mpObjectForKey:kMPIsLoggedInKey userId:mpid];
+            user.isLoggedIn = [isLoggedIn isKindOfClass:[NSNumber class]] && [isLoggedIn boolValue];
+        }
         _currentUser = user;
         return _currentUser;
     }

@@ -186,6 +186,7 @@ extern NSString * _Nonnull const kMPEventCounterKey;
 extern NSString * _Nonnull const kMPAppFirstSeenInstallationKey;
 extern NSString * _Nonnull const kMPSynchedUserAttributesKey;
 extern NSString * _Nonnull const kMPIsEphemeralKey;
+extern NSString * _Nonnull const kMPIsLoggedInKey;
 extern NSString * _Nonnull const kMPLastIdentifiedDate;
 extern NSString * _Nonnull const kMPDeviceApplicationStampKey;
 extern NSString * _Nonnull const kMPConfigProvisionedTimestampKey;
