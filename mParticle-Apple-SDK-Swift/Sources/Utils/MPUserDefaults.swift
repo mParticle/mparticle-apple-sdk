@@ -12,6 +12,7 @@ private let userSpecificKeys = ["lud", /* kMPAppLastUseDateKey */
                                 "ck", /* kMPRemoteConfigCookiesKey */
                                 "ltv", /* kMPLifeTimeValueKey */
                                 "is_ephemeral", /* kMPIsEphemeralKey */
+                                "is_logged_in", /* kMPIsLoggedInKey */
                                 "last_date_used", /* kMPLastIdentifiedDate  */
                                 "consent_state", /* kMPConsentStateKey  */
                                 "fsu", /* kMPFirstSeenUser */
