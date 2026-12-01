@@ -1273,6 +1273,9 @@ MPLog* logger;
    plCrashReport:(NSString *)plCrashReport
 {
     [self.rokt logRoktApiDiagnostic:@"LOG_CRASH"];
+    if (self.optOut) {
+        return;
+    }
     if (!plCrashReport) {
         NSString *message = [NSString stringWithFormat:@"'plCrashReport' is required for %@", NSStringFromSelector(_cmd)];
         [logger error:message];
@@ -1487,7 +1490,13 @@ MPLog* logger;
 #pragma mark Session management
 - (NSNumber *)incrementSessionAttribute:(NSString *)key byValue:(NSNumber *)value {
     [self.rokt logRoktApiDiagnostic:@"INCREMENT_SESSION_ATTRIBUTE"];
+    if (self.optOut) {
+        return @0;
+    }
     [executor executeOnMessage: ^{
+        if (self.optOut) {
+            return;
+        }
         NSNumber *newValue = [self.backendController incrementSessionAttribute:[MParticle sharedInstance].stateMachine.currentSession key:key byValue:value];
         NSString *message = [NSString stringWithFormat:@"Session attribute %@ incremented by %@. New value: %@", key, value, newValue];
         [logger debug:message];
@@ -1498,12 +1507,15 @@ MPLog* logger;
 
 - (void)setSessionAttribute:(NSString *)key value:(id)value {
     [self.rokt logRoktApiDiagnostic:@"SET_SESSION_ATTRIBUTE"];
+    if (self.optOut) {
+        return;
+    }
     [executor executeOnMessage: ^{
         MPExecStatus execStatus = [self.backendController setSessionAttribute:[MParticle sharedInstance].stateMachine.currentSession key:key value:value];
         if (execStatus == MPExecStatusSuccess) {
             NSString *message = [NSString stringWithFormat:@"Set session attribute - %@:%@", key, value];
             [logger debug:message];
-        } else {
+        } else if (execStatus != MPExecStatusOptOut) {
             NSString *message = [NSString stringWithFormat:@"Could not set session attribute - %@:%@\n Reason: %@", key, value, [MPExecStatusFormatter descriptionForExecStatus:execStatus]];
             [logger error:message];
         }

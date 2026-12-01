@@ -260,8 +260,9 @@ public final class MPBackendController_PRIVATE: NSObject, MPBackendAssemblyOwner
     @discardableResult
     @objc(setSessionAttribute:key:value:)
     public func setSessionAttribute(_ session: MPSessionPRIVATE?, key: Any?, value: Any?) -> MPExecStatus {
-        assert(session != nil, "session cannot be nil.")
-        return assembly.sessionAttributeWriter.setAttribute(session, key: key, value: value)
+        let status = assembly.sessionAttributeWriter.setAttribute(session, key: key, value: value)
+        assert(status != .missingParam, "session cannot be nil.")
+        return status
     }
 
     @discardableResult
@@ -338,7 +339,7 @@ public final class MPBackendController_PRIVATE: NSObject, MPBackendAssemblyOwner
         let execMessage = assembly.errorReporter.logCrash(
             message: message, stackTrace: stackTrace, plCrashReport: plCrashReport
         )
-        completionHandler(execMessage, .success)
+        completionHandler(execMessage, execMessage == nil ? .optOut : .success)
     }
 
     @objc(logNetworkPerformanceMeasurement:completionHandler:)

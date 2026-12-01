@@ -2,23 +2,26 @@ import Foundation
 
 /// Live dependencies the error reporter needs beyond the shared backend session bag.
 ///
-/// `crashMaxPLReportLength` is read through a closure rather than off
+/// `crashMaxPLReportLength` and `optOut` are read through closures rather than off
 /// `MPBackendSessionDependencies.stateMachine()` on purpose. `MPStateMachine_PRIVATE` is a Swift
 /// class, so Swift reads its properties directly instead of through `objc_msgSend`, and the
-/// Objective-C tests that partial-mock the state machine would not be seen. Resolving the value on
-/// the Objective-C side keeps the original dispatch.
+/// Objective-C tests that partial-mock the state machine would crash or not be seen. Resolving
+/// the values on the Objective-C side keeps the original dispatch.
 @objc(MPBackendErrorDependencies)
 public final class MPBackendErrorDependencies: NSObject {
     let maxBytesPerEvent: (String?) -> Int
     let crashMaxPLReportLength: () -> NSNumber?
+    let optOut: () -> Bool
     var appImageInfo: () -> [AnyHashable: Any] = { MPApplication_PRIVATE.appImageInfo() }
 
     @objc public init(
         maxBytesPerEvent: @escaping (String?) -> Int,
-        crashMaxPLReportLength: @escaping () -> NSNumber?
+        crashMaxPLReportLength: @escaping () -> NSNumber?,
+        optOut: @escaping () -> Bool
     ) {
         self.maxBytesPerEvent = maxBytesPerEvent
         self.crashMaxPLReportLength = crashMaxPLReportLength
+        self.optOut = optOut
         super.init()
     }
 }
@@ -102,14 +105,19 @@ public final class MPBackendErrorReporter: NSObject {
     ///
     /// The report is base64-encoded, then truncated if the assembled message exceeds the
     /// per-event byte budget, and saved directly rather than through the message writer — a crash
-    /// message must not update the current session or trigger an upload.
-    /// Returns the text the caller reports.
+    /// message must not update the current session or trigger an upload. Because the save skips
+    /// the message writer, the opt-out check the writer makes is made here: a crash logged while
+    /// the user is opted out is not stored, so it cannot be uploaded after the user opts back in.
+    /// Returns nil only on opt-out; otherwise returns the text the caller reports.
     @objc(logCrashWithMessage:stackTrace:plCrashReport:)
     public func logCrash(
         message: String?,
         stackTrace: String?,
         plCrashReport: String?
     ) -> String? {
+        if errors.optOut() { return nil }
+        let reportedMessage = message ?? "Crash Report"
+
         var messageInfo: [AnyHashable: Any] = [
             kMPCrashingSeverity: "fatal",
             kMPCrashWasHandled: "false"
@@ -137,7 +145,7 @@ public final class MPBackendErrorReporter: NSObject {
             messageInfo: messageInfo,
             context: dependencies.makeMessageContext()
         )
-        guard let crashMessage = builder?.build() else { return message ?? "Crash Report" }
+        guard let crashMessage = builder?.build() else { return reportedMessage }
 
         let bytesToRetain = MPBackendMessageInfo.crashReportBytesToRetain(
             messageLength: crashMessage.messageData?.count ?? 0,
@@ -148,8 +156,7 @@ public final class MPBackendErrorReporter: NSObject {
             crashMessage.truncateMessageDataProperty(kMPPLCrashReport, toLength: bytesToRetain.intValue)
         }
         dependencies.persistence()?.objectiveCSaveMessage(crashMessage)
-
-        return message ?? "Crash Report"
+        return reportedMessage
     }
 
     /// The first recoverable session that is not the one running now, or `nil` when there is none.
