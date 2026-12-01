@@ -93,6 +93,28 @@ final class MPKitFilterEngineTests: XCTestCase {
         XCTAssertTrue(attributeDecision.allowedTransactionAttributeKeys?.contains("transaction_id") == true)
     }
 
+    func testCommerceDecisionKeepsAnEmptyResultWhenEveryAttributeIsBlocked() {
+        let engine = MPKitFilterEngine(hasher: hasher)
+        let eventType: UInt = 16
+        let filters: [String: Any] = ["cea": [hasher.hashString("\(eventType)Coupon Code"): 0,
+                                              hasher.hashString("\(eventType)coupon"): 0]]
+
+        let decision = engine.filterCommerceEvent(
+            type: eventType,
+            kind: 1,
+            customAttributes: ["coupon": "private"],
+            beautifiedAttributes: ["Coupon Code": "private"],
+            transactionAttributes: nil,
+            configuration: configuration(filters: filters)
+        )
+
+        XCTAssertTrue(decision.hasAttributeFilters)
+        XCTAssertNotNil(decision.filteredBeautifiedAttributes)
+        XCTAssertEqual(decision.filteredBeautifiedAttributes?.count, 0)
+        XCTAssertNotNil(decision.filteredCustomAttributes)
+        XCTAssertEqual(decision.filteredCustomAttributes?.count, 0)
+    }
+
     func testCCPAConsentTakesPrecedenceOverGDPR() {
         let engine = MPKitFilterEngine(hasher: hasher)
         let gdprRegulation = hasher.hashConsentPurpose("1", purpose: "")
