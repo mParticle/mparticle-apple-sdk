@@ -219,7 +219,9 @@ static __weak MPKitAdobe *_sharedInstance = nil;
                       audienceManagerServer:_audienceManagerServer
                                  completion:^(NSString *marketingCloudId, NSString *locationHint, NSString *blob, NSError *error) {
         if (error) {
-            NSLog(@"mParticle -> Adobe kit request failed with error: %@", error);
+            if ([MParticle sharedInstance].logLevel >= MPILogLevelError) {
+                NSLog(@"mParticle -> Adobe kit request failed with error: %@", error.userInfo[MPIAdobeErrorKey] ?: error.domain);
+            }
             return;
         }
         
