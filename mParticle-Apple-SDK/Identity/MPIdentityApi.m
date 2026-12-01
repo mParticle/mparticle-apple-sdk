@@ -45,6 +45,7 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
 @interface MParticle ()
 
 + (dispatch_queue_t)messageQueue;
++ (void)executeOnMessage:(void(^)(void))block;
 @property (nonatomic, strong, nonnull) MPBackendController_PRIVATE *backendController;
 @property (nonatomic, strong, nullable) NSString *dataPlanId;
 @property (nonatomic, strong, nullable) NSNumber *dataPlanVersion;
@@ -268,6 +269,12 @@ static NSInteger MPIdentityRequestsInFlight = 0;
     [userDefaults synchronize];
     
     [[MParticle sharedInstance].persistenceAdapter moveContentFromMpidZeroToMpid:httpResponse.mpid];
+    // User-attribute deletions recorded while the user id was 0 belong to the user that content
+    // moved to. No batch is ever built for user 0, so they would otherwise never be sent.
+    NSNumber *newMpid = httpResponse.mpid;
+    [MParticle executeOnMessage:^{
+        [[MParticle sharedInstance].backendController moveDeletedUserAttributesFromMpidZeroToMpid:newMpid];
+    }];
     
     if (newUser) {
         NSDictionary *userInfo = nil;

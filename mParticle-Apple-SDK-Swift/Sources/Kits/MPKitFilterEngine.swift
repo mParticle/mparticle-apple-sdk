@@ -336,14 +336,16 @@ public final class MPKitFilterEngine: NSObject {
             isBlocked(hasher.hashString("\(type)\(key)"), by: attributeFilters)
         }
 
+        // An empty result stays empty, never nil: the commerce event rebuilds its beautified
+        // attributes from the unfiltered event when they are nil, which would forward every
+        // blocked attribute.
         func filtered(_ attributes: [String: Any]?) -> [String: Any]? {
             guard let attributes else { return nil }
-            let result = attributes.reduce(into: [String: Any]()) { result, element in
+            return attributes.reduce(into: [String: Any]()) { result, element in
                 if !isAttributeBlocked(element.key) {
                     result[element.key] = element.value
                 }
             }
-            return result.isEmpty ? nil : result
         }
 
         let allowedTransactionKeys = Set(transactionAttributes?.keys.filter { !isAttributeBlocked($0) } ?? [])

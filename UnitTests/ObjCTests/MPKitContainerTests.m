@@ -1993,6 +1993,59 @@ static atomic_bool gKitsInitializedBlockReturned;
     
 }
 
+// The filter engine returns an empty result when every attribute is blocked. The adapter must hand
+// that empty result to the forwarded event, never nil: a nil result makes the event rebuild its
+// beautified attributes from its own fields, which would forward every blocked attribute.
+- (void)testFilterCommerceEvent_EveryAttributeBlockedForwardsNoAttributes {
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@1 price:@4.32];
+    MPCommerceEvent *commerceEvent = [[MPCommerceEvent alloc] initWithAction:MPCommerceEventActionAddToCart product:product];
+    commerceEvent.checkoutOptions = @"option 1";
+    commerceEvent.currency = @"AUD";
+    commerceEvent.customAttributes = @{@"key_string": @"val_string"};
+    XCTAssertEqualObjects(commerceEvent.beautifiedAttributes[kMPExpCECheckoutOptions], @"option 1");
+    XCTAssertEqualObjects(commerceEvent.beautifiedAttributes[kMPExpCECurrency], @"AUD");
+
+    MPLog *logger = [[MPLog alloc] initWithLogLevel:MPILogLevelSwiftNone];
+    MPIHasher *hasher = [[MPIHasher alloc] initWithLogger:logger];
+    NSString *(^attributeHash)(NSString *) = ^NSString *(NSString *key) {
+        return [hasher hashString:[NSString stringWithFormat:@"%@%@", @(commerceEvent.type), key]];
+    };
+    NSArray *configurations = @[
+                                @{
+                                    @"id":@(42),
+                                    @"as":@{
+                                            @"secretKey":@"MySecretKey",
+                                            @"sendTransactionData":@"true"
+                                            },
+                                    @"hs":@{
+                                            @"cea":@{attributeHash(kMPExpCECheckoutOptions):@0,
+                                                     attributeHash(kMPExpCECurrency):@0,
+                                                     attributeHash(@"key_string"):@0
+                                                     }
+                                            }
+                                    }
+                                ];
+
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:configurations];
+
+    NSSet<id<MPExtensionProtocol>> *registeredKits = [MPKitContainer_PRIVATE registeredKits];
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == 42"];
+    id registeredKit = [[registeredKits filteredSetUsingPredicate:predicate] anyObject];
+
+    MPKitFilter *kitFilter = [kitContainer filter:registeredKit forCommerceEvent:commerceEvent];
+
+    XCTAssertNotNil(kitFilter);
+    XCTAssertFalse(kitFilter.shouldFilter);
+    MPCommerceEvent *forwardCommerceEvent = kitFilter.forwardCommerceEvent;
+    XCTAssertNotNil(forwardCommerceEvent);
+    XCTAssertNotNil(forwardCommerceEvent.beautifiedAttributes);
+    XCTAssertEqual(forwardCommerceEvent.beautifiedAttributes.count, 0);
+    XCTAssertNil(forwardCommerceEvent.beautifiedAttributes[kMPExpCECheckoutOptions]);
+    XCTAssertNil(forwardCommerceEvent.beautifiedAttributes[kMPExpCECurrency]);
+    XCTAssertEqual(forwardCommerceEvent.customAttributes.count, 0);
+}
+
 - (void)testForwardAppsFlyerEvent {
     [self setUserAttributesAndIdentities];
     

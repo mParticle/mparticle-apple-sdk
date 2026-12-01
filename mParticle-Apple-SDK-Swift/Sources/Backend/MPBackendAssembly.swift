@@ -140,11 +140,18 @@ final class MPBackendAssembly {
                     uploadSettings: settings, context: context
                 )
                 let userAttributes = attributeWriter.userAttributes(forUserId: group.mpid) as? [String: Any] ?? [:]
-                _ = builder?.withUserAttributes(userAttributes, deletedUserAttributes: attributeWriter.deletedUserAttributes)
+                let deletedKeys = attributeWriter.deletedUserAttributes(forUserId: group.mpid)
+                _ = builder?.withUserAttributes(userAttributes, deletedUserAttributes: deletedKeys)
                 _ = builder?.withUserIdentities(identities.userIdentities(forUserId: group.mpid) as? [NSDictionary] ?? [])
                 return builder
             },
-            clearDeletedAttributes: { attributeWriter.clearDeletedUserAttributes() },
+            clearDeletedAttributes: { group, hasUploads in
+                // The builder sends deletions only in a batch with a session id and at least one
+                // built upload, so a group without either leaves its user's keys pending for that
+                // user's next session batch.
+                guard group.sessionId != nil, hasUploads else { return }
+                attributeWriter.clearDeletedUserAttributes(forUserId: group.mpid)
+            },
             limits: host.uploadBatchLimits(),
             dependencies: MPBackendUploadDependencies(
                 network: { [weak owner] in owner?.uploadNetworking() },

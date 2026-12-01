@@ -32,7 +32,7 @@ public final class MPBackendUserAttributeDependencies: NSObject {
 }
 
 /// Owns the user-attribute dictionary: the stored form, the five public mutations, and the
-/// set of keys deleted since the last upload.
+/// keys deleted for each user id since that user's last upload.
 @objc(MPBackendUserAttributeWriter)
 public final class MPBackendUserAttributeWriter: NSObject {
     private let state: MPBackendSessionState
@@ -40,13 +40,15 @@ public final class MPBackendUserAttributeWriter: NSObject {
     private let writer: MPBackendMessageWriter
     private let attributes: MPBackendUserAttributeDependencies
 
-    /// Keys removed since the last upload, which the upload builder sends as deletions.
-    /// Cleared by the upload coordinator once a batch carries them.
+    /// Keys removed since the last upload, by the user id they were removed for. The upload
+    /// builder sends a user's keys as deletions in that user's batches only, and the upload
+    /// coordinator clears them once a batch for that user carries them. Keys removed while the
+    /// user id is still 0 move to the id the first identity response assigns.
     ///
     /// Unsynchronised by design: every writer and every reader runs on the serial message queue.
-    /// `MParticleUser` dispatches each attribute call there, and `prepareBatchesForUpload` is only
-    /// ever reached from it.
-    @objc public private(set) var deletedUserAttributes: NSMutableSet?
+    /// `MParticleUser` dispatches each attribute call there, `MPIdentityApi` runs the move there,
+    /// and `prepareBatchesForUpload` is only ever reached from it.
+    private var deletedUserAttributesByUserId: [NSNumber: NSMutableSet] = [:]
 
     @objc public init(
         state: MPBackendSessionState,
@@ -61,8 +63,36 @@ public final class MPBackendUserAttributeWriter: NSObject {
         super.init()
     }
 
-    @objc public func clearDeletedUserAttributes() {
-        deletedUserAttributes = nil
+    /// The keys removed for `userId` since its last upload, or `nil` when there are none.
+    func deletedUserAttributes(forUserId userId: NSNumber) -> NSSet? {
+        deletedUserAttributesByUserId[userId]
+    }
+
+    /// Forgets the keys removed for `userId`, once a batch for that user has carried them.
+    func clearDeletedUserAttributes(forUserId userId: NSNumber) {
+        deletedUserAttributesByUserId[userId] = nil
+    }
+
+    /// Moves pending deletions after persistence has moved user 0's content. An attribute
+    /// already stored for `mpid` takes precedence over an anonymous deletion of the same key.
+    func moveDeletedUserAttributesFromMpidZero(to mpid: NSNumber) {
+        let zero: NSNumber = 0
+        guard mpid != zero, let pending = deletedUserAttributesByUserId.removeValue(forKey: zero) else {
+            return
+        }
+        let destinationAttributes = userAttributes(forUserId: mpid)
+        let keysToMove = pending.allObjects.filter { entry in
+            guard let key = entry as? String else { return false }
+            return !destinationAttributes.allKeys.contains { storedKey in
+                guard let storedKey = storedKey as? String else { return false }
+                return key.caseInsensitiveCompare(storedKey) == .orderedSame
+            }
+        }
+        guard !keysToMove.isEmpty else { return }
+
+        let destinationDeletions = deletedUserAttributesByUserId[mpid] ?? NSMutableSet()
+        destinationDeletions.addObjects(from: keysToMove)
+        deletedUserAttributesByUserId[mpid] = destinationDeletions
     }
 
     // MARK: - Reading
@@ -199,7 +229,8 @@ public final class MPBackendUserAttributeWriter: NSObject {
             return MPBackendUserAttributeOutcome(key: change.key, value: change.value, status: .optOut)
         }
 
-        let stored = userAttributes(forUserId: attributes.currentUserId())
+        let userId = attributes.currentUserId()
+        let stored = userAttributes(forUserId: userId)
         // The `?? change.key` never fires — `caseInsensitiveKey` already falls back to the
         // requested key — and exists only so the helper can keep the optional return type that
         // documents the unreachable branch in `incrementUserAttribute`.
@@ -211,13 +242,24 @@ public final class MPBackendUserAttributeWriter: NSObject {
         ) {
         case .store:
             stored[localKey] = change.value
+            if let pendingDeletes = deletedUserAttributesByUserId[userId] {
+                for existingKey in pendingDeletes.allObjects {
+                    if let keyString = existingKey as? String,
+                       keyString.caseInsensitiveCompare(localKey) == .orderedSame {
+                        pendingDeletes.remove(existingKey)
+                    }
+                }
+                if pendingDeletes.anyObject() == nil {
+                    deletedUserAttributesByUserId[userId] = nil
+                }
+            }
         case .delete:
             change.deleted = true
             stored.removeObject(forKey: localKey)
-            if deletedUserAttributes == nil {
-                deletedUserAttributes = NSMutableSet(capacity: 1)
+            if deletedUserAttributesByUserId[userId] == nil {
+                deletedUserAttributesByUserId[userId] = NSMutableSet(capacity: 1)
             }
-            deletedUserAttributes?.add(change.key)
+            deletedUserAttributesByUserId[userId]?.add(change.key)
         case .reject:
             return MPBackendUserAttributeOutcome(
                 key: change.key, value: change.value, status: .invalidDataType
