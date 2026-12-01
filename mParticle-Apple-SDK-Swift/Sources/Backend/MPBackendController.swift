@@ -400,6 +400,13 @@ public final class MPBackendController_PRIVATE: NSObject, MPBackendAssemblyOwner
         report(userAttributeWriter.removeUserAttribute(key, timestamp: timestamp), to: completionHandler)
     }
 
+    /// Moves the user-attribute deletions recorded while the user id was 0 to `mpid`. The identity
+    /// layer calls it on the message queue when it moves user 0's stored content to a new user id.
+    @objc(moveDeletedUserAttributesFromMpidZeroToMpid:)
+    public func moveDeletedUserAttributesFromMpidZero(to mpid: NSNumber) {
+        userAttributeWriter.moveDeletedUserAttributesFromMpidZero(to: mpid)
+    }
+
     @discardableResult
     @objc(incrementUserAttribute:byValue:)
     public func incrementUserAttribute(_ key: Any?, byValue value: Any?) -> NSNumber? {
