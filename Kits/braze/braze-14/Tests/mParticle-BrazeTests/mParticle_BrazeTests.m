@@ -20,6 +20,8 @@
 + (id<BrazeInAppMessageUIDelegate>)inAppMessageControllerDelegate;
 - (void)setEnableTypeDetection:(BOOL)enableTypeDetection;
 + (BOOL)shouldDisableNotificationHandling;
++ (nullable NSString *)declinedNotificationLogMessage:(nonnull NSString *)kind;
++ (void)logDeclinedNotification:(nonnull NSString *)kind;
 + (Braze *)brazeInstance;
 - (MPKitExecStatus *)updateUser:(FilteredMParticleUser *)user request:(NSDictionary<NSNumber *,NSString *> *)userIdentities;
 - (MPKitExecStatus *)setUserAttribute:(NSString *)key value:(NSString *)value;
@@ -1293,5 +1295,36 @@ static NSString *const kBrazeTestIdHash = @"3355";
     XCTAssertEqual(execStatus.forwardCount, 0);
     [mockClient stopMocking];
 }
+
+#if TARGET_OS_IOS
+- (void)testDeclinedNotificationLogMessageFollowsLogLevelAndOmitsContents {
+    id mockMParticle = OCMClassMock([MParticle class]);
+    OCMStub([mockMParticle sharedInstance]).andReturn(mockMParticle);
+
+    OCMStub([mockMParticle logLevel]).andReturn(MPILogLevelWarning);
+    XCTAssertNil([MPKitBraze declinedNotificationLogMessage:@"Remote notification"]);
+    [mockMParticle stopMocking];
+
+    mockMParticle = OCMClassMock([MParticle class]);
+    OCMStub([mockMParticle sharedInstance]).andReturn(mockMParticle);
+    OCMStub([mockMParticle logLevel]).andReturn(MPILogLevelDebug);
+    NSString *message = [MPKitBraze declinedNotificationLogMessage:@"Remote notification"];
+    XCTAssertEqualObjects(message, @"mParticle -> Remote notification not handled by Braze; its contents are not logged");
+    [mockMParticle stopMocking];
+}
+
+- (void)testDeclinedNotificationIsHandledWithoutLoggingPayload {
+    [MPKitBraze setShouldDisableNotificationHandling:NO];
+    id mockKitClass = OCMClassMock([MPKitBraze class]);
+    MPKitBraze *kit = [[MPKitBraze alloc] init];
+    NSDictionary *userInfo = @{@"aps": @{@"alert": @"Your code is 123456"}, @"provider": @"other"};
+
+    MPKitExecStatus *execStatus = [kit receivedUserNotification:userInfo];
+
+    XCTAssertEqual(execStatus.returnCode, MPKitReturnCodeSuccess);
+    OCMVerify(ClassMethod([mockKitClass logDeclinedNotification:@"Remote notification"]));
+    [mockKitClass stopMocking];
+}
+#endif
 
 @end
