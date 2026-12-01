@@ -28,6 +28,10 @@
 
 #define DEFAULT_ALLOCATION_FOR_KITS 2
 
+@interface MPCommerceEvent (MPWithheldFields)
+- (void)mp_setCurrencyWithheld:(BOOL)withheld;
+@end
+
 static NSString *const kitFileExtension = @"eks";
 
 /// Reads a numeric field out of a server-supplied configuration. NSNumber and NSString both answer
@@ -1198,6 +1202,23 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     if (decision.hasAttributeFilters) {
         [forwardCommerceEvent setBeautifiedAttributes:[decision.filteredBeautifiedAttributes mutableCopy]];
         [forwardCommerceEvent setCustomAttributes:decision.filteredCustomAttributes];
+
+        // Kits also read these event-level fields through typed accessors, which do not read the
+        // beautified attributes, so a blocked one is withheld from the forwarded event as well.
+        NSDictionary *allowedAttributes = decision.filteredBeautifiedAttributes;
+        if (decision.currencyIsBlocked) {
+            forwardCommerceEvent.currency = nil;
+            [forwardCommerceEvent mp_setCurrencyWithheld:YES];
+        }
+        if (!allowedAttributes[kMPExpCECheckoutOptions]) {
+            forwardCommerceEvent.checkoutOptions = nil;
+        }
+        if (!allowedAttributes[kMPExpCEProductListName]) {
+            forwardCommerceEvent.productListName = nil;
+        }
+        if (!allowedAttributes[kMPExpCEProductListSource]) {
+            forwardCommerceEvent.productListSource = nil;
+        }
 
         MPTransactionAttributes *source = forwardCommerceEvent.transactionAttributes;
         MPTransactionAttributes *filtered = [[MPTransactionAttributes alloc] init];
