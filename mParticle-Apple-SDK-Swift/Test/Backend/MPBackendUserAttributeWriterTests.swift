@@ -62,11 +62,14 @@ final class MPBackendUserAttributeWriterTests: MPBackendWorkflowTestCase {
         }
 
         XCTAssertNil(stored()["Height"])
-        XCTAssertEqual(writer.deletedUserAttributes?.count, 1)
-        XCTAssertTrue(try XCTUnwrap(writer.deletedUserAttributes).contains("Height"))
+        let deleted = try XCTUnwrap(writer.deletedUserAttributes(forUserId: fixture.userID))
+        XCTAssertEqual(deleted.count, 1)
+        XCTAssertTrue(deleted.contains("Height"))
+        // The deletion is recorded for the user it was made for, and no other.
+        XCTAssertNil(writer.deletedUserAttributes(forUserId: 2))
 
-        writer.clearDeletedUserAttributes()
-        XCTAssertNil(writer.deletedUserAttributes)
+        writer.clearDeletedUserAttributes(forUserId: fixture.userID)
+        XCTAssertNil(writer.deletedUserAttributes(forUserId: fixture.userID))
     }
 
     func testRemovingAnAbsentAttributeIsRejected() throws {
@@ -76,8 +79,83 @@ final class MPBackendUserAttributeWriterTests: MPBackendWorkflowTestCase {
             XCTAssertEqual(writer.removeUserAttribute("Nothing", timestamp: nil).status, .invalidDataType)
         }
 
-        XCTAssertNil(writer.deletedUserAttributes)
+        XCTAssertNil(writer.deletedUserAttributes(forUserId: fixture.userID))
+        XCTAssertNil(writer.deletedUserAttributes(forUserId: 2))
         XCTAssertTrue(stored().isEmpty)
+    }
+
+    private func storeAttribute(_ key: String, value: String, forUserId userId: NSNumber) {
+        fixture.defaults.setMPObject([key: value], forKey: MessageKeys.kMPUserAttributeKey, userId: userId)
+    }
+
+    func testDeletionsMadeBeforeTheFirstIdentityMoveToTheAssignedUser() throws {
+        storeAttribute("Height", value: "183", forUserId: 0)
+        fixture.userID = 0
+        fixture.validationResult = .nilValue
+
+        try onMessageQueue { [self] in
+            XCTAssertEqual(writer.removeUserAttribute("Height", timestamp: nil).status, .success)
+            writer.moveDeletedUserAttributesFromMpidZero(to: 5)
+        }
+
+        // No upload batch is ever built for user 0, so the key has to move with user 0's content.
+        XCTAssertNil(writer.deletedUserAttributes(forUserId: 0))
+        let moved = try XCTUnwrap(writer.deletedUserAttributes(forUserId: 5))
+        XCTAssertEqual(moved.count, 1)
+        XCTAssertTrue(moved.contains("Height"))
+    }
+
+    func testMovedDeletionsJoinTheAssignedUsersOwn() throws {
+        storeAttribute("Height", value: "183", forUserId: 0)
+        storeAttribute("Weight", value: "80", forUserId: 5)
+        fixture.validationResult = .nilValue
+
+        try onMessageQueue { [self] in
+            fixture.userID = 0
+            XCTAssertEqual(writer.removeUserAttribute("Height", timestamp: nil).status, .success)
+            fixture.userID = 5
+            XCTAssertEqual(writer.removeUserAttribute("Weight", timestamp: nil).status, .success)
+            writer.moveDeletedUserAttributesFromMpidZero(to: 5)
+        }
+
+        XCTAssertNil(writer.deletedUserAttributes(forUserId: 0))
+        let deleted = try XCTUnwrap(writer.deletedUserAttributes(forUserId: 5))
+        XCTAssertEqual(deleted.count, 2)
+        XCTAssertTrue(deleted.contains("Height"))
+        XCTAssertTrue(deleted.contains("Weight"))
+    }
+
+    func testMovingOnlyConflictingDeletionsLeavesNoPendingKeys() {
+        // Sigma and final sigma match under caseInsensitiveCompare but not lowercased().
+        storeAttribute("Σ", value: "red", forUserId: 0)
+        storeAttribute("ς", value: "blue", forUserId: 5)
+        fixture.userID = 0
+        fixture.validationResult = .nilValue
+
+        onMessageQueue { [self] in
+            XCTAssertEqual(writer.removeUserAttribute("Σ", timestamp: nil).status, .success)
+            writer.moveDeletedUserAttributesFromMpidZero(to: 5)
+
+            XCTAssertNil(writer.deletedUserAttributes(forUserId: 0))
+            XCTAssertNil(writer.deletedUserAttributes(forUserId: 5))
+            XCTAssertEqual(writer.userAttributes(forUserId: 5)["ς"] as? String, "blue")
+        }
+    }
+
+    func testSettingARemovedAttributeClearsItsPendingDeletion() throws {
+        storeAttribute("Height", value: "183", forUserId: fixture.userID)
+
+        try onMessageQueue { [self] in
+            fixture.validationResult = .nilValue
+            XCTAssertEqual(writer.removeUserAttribute("Height", timestamp: nil).status, .success)
+            XCTAssertNotNil(writer.deletedUserAttributes(forUserId: fixture.userID))
+
+            fixture.validationResult = .valid
+            XCTAssertEqual(writer.setUserAttribute("height", value: "190", timestamp: nil).status, .success)
+        }
+
+        XCTAssertEqual(stored()["height"] as? String, "190")
+        XCTAssertNil(writer.deletedUserAttributes(forUserId: fixture.userID))
     }
 
     func testAFailedValidationRejectsWithoutWritingOrLogging() throws {

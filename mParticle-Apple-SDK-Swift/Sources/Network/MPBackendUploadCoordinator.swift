@@ -34,7 +34,7 @@ public final class MPBackendUploadCoordinator: NSObject {
     private let makeContext: () -> MPUploadBuilderContext?
     private let makeBuilder: (MPUploadMessageGroup, [MPMessagePRIVATE], NSObject, MPUploadBuilderContext)
         -> MPUploadBuilderPRIVATE?
-    private let clearDeletedAttributes: () -> Void
+    private let clearDeletedAttributes: (MPUploadMessageGroup, Bool) -> Void
     private let limits: MPUploadBatchLimits
     private let dependencies: MPBackendUploadDependencies
     private let currentSettings: () -> NSObject
@@ -45,7 +45,7 @@ public final class MPBackendUploadCoordinator: NSObject {
         makeContext: @escaping () -> MPUploadBuilderContext?,
         makeBuilder: @escaping (MPUploadMessageGroup, [MPMessagePRIVATE], NSObject, MPUploadBuilderContext)
         -> MPUploadBuilderPRIVATE?,
-        clearDeletedAttributes: @escaping () -> Void,
+        clearDeletedAttributes: @escaping (MPUploadMessageGroup, Bool) -> Void,
         limits: MPUploadBatchLimits,
         dependencies: MPBackendUploadDependencies,
         currentSettings: @escaping () -> NSObject
@@ -169,10 +169,10 @@ public final class MPBackendUploadCoordinator: NSObject {
                 let saved = persistence.objectiveCSaveUploads(
                     uploads, deleteMessages: group.messages, optedOut: stateMachine().optOut
                 )
-                // A rolled-back save leaves the source messages to be retried, so the pending
-                // deletions have to survive until the transaction carrying them is durable.
+                // A rolled-back save leaves the source messages to be retried, so the group's
+                // pending deletions have to survive until the transaction carrying them is durable.
                 if saved {
-                    clearDeletedAttributes()
+                    clearDeletedAttributes(group, !uploads.isEmpty)
                 }
             }
         }

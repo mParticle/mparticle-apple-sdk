@@ -785,6 +785,187 @@
     OCMVerifyAll(replacementStore);
 }
 
+- (void)setAndRemoveUserAttribute:(NSString *)key forUserId:(NSNumber *)userId backend:(MPBackendController_PRIVATE *)backend {
+    [MPPersistenceUtilities setMpid:userId];
+    [backend setUserAttribute:key value:@"value" timestamp:[NSDate date] completionHandler:nil];
+    [backend removeUserAttribute:key timestamp:[NSDate date] completionHandler:nil];
+}
+
+- (NSDictionary *)uploadGroupWithSessionId:(NSNumber *)sessionId eventName:(NSString *)eventName {
+    MPMessage *message = [[[MPMessageBuilder alloc] initWithMessageType:MPMessageTypeEvent
+        session:nil messageInfo:@{@"n": eventName} context:self.messageBuilderContext] build];
+    return @{sessionId: @{@"0": @{@0: @[message]}}};
+}
+
+// Stubs the store's enrichment reads, then records each saved batch's deleted user-attribute keys
+// by the batch's user id, NSNull for none.
+- (NSMutableDictionary *)recordDeletedUserAttributesSavedTo:(id)store attributesByUser:(NSMutableDictionary *)attributesByUser {
+    OCMStub([store appAndDeviceInfoForSessionId:[OCMArg any]]).andReturn(@{});
+    OCMStub([store fetchForwardRecords]).andReturn(nil);
+    OCMStub([store fetchIntegrationAttributes]).andReturn(nil);
+    NSMutableDictionary *deletedKeysByUser = [NSMutableDictionary dictionary];
+    OCMStub([store saveUploads:[OCMArg checkWithBlock:^BOOL(NSArray<MPUpload *> *uploads) {
+        for (MPUpload *upload in uploads) {
+            NSDictionary *batch = [upload dictionaryRepresentation];
+            deletedKeysByUser[batch[@"mpid"]] = batch[@"uad"] ?: [NSNull null];
+            attributesByUser[batch[@"mpid"]] = batch[@"ua"];
+        }
+        return YES;
+    }] deleteMessages:[OCMArg any] optedOut:NO]).andReturn(YES);
+    return deletedKeysByUser;
+}
+
+- (NSMutableDictionary *)recordDeletedUserAttributesSavedTo:(id)store {
+    return [self recordDeletedUserAttributesSavedTo:store attributesByUser:nil];
+}
+
+// A key one user removed must not be sent as a deletion in another user's batch.
+- (void)testPrepareBatchesSendsEachUsersDeletedAttributesOnlyInThatUsersBatch {
+    id injectedStore = OCMClassMock([MPPersistenceStorePRIVATE class]);
+    MPBackendController_PRIVATE *backend = [[MPBackendController_PRIVATE alloc]
+        initWithDelegate:nil persistence:injectedStore];
+    [self setAndRemoveUserAttribute:@"user one key" forUserId:@1 backend:backend];
+    [self setAndRemoveUserAttribute:@"user two key" forUserId:@2 backend:backend];
+    [MPPersistenceUtilities setMpid:@1];
+
+    NSMutableDictionary *groups = [@{@1: [self uploadGroupWithSessionId:@11 eventName:@"user one event"],
+                                     @2: [self uploadGroupWithSessionId:@22 eventName:@"user two event"]} mutableCopy];
+    OCMStub([injectedStore fetchMessagesForUploading]).andReturn(groups);
+    NSMutableDictionary *deletedKeysByUser = [self recordDeletedUserAttributesSavedTo:injectedStore];
+
+    [backend prepareBatchesForUpload:[[MPUploadSettings alloc] init]];
+
+    XCTAssertEqualObjects(deletedKeysByUser[@1], @[@"user one key"]);
+    XCTAssertEqualObjects(deletedKeysByUser[@2], @[@"user two key"]);
+}
+
+// Saving one user's batch clears that user's pending deletions only; another user's stay
+// pending until a batch of that user's own carries them.
+- (void)testSavingOneUsersBatchKeepsAnotherUsersDeletedAttributes {
+    id injectedStore = OCMClassMock([MPPersistenceStorePRIVATE class]);
+    MPBackendController_PRIVATE *backend = [[MPBackendController_PRIVATE alloc]
+        initWithDelegate:nil persistence:injectedStore];
+    [self setAndRemoveUserAttribute:@"user one key" forUserId:@1 backend:backend];
+    [self setAndRemoveUserAttribute:@"user two key" forUserId:@2 backend:backend];
+    [MPPersistenceUtilities setMpid:@1];
+
+    __block NSMutableDictionary *pending = [@{@1: [self uploadGroupWithSessionId:@11 eventName:@"user one event"]} mutableCopy];
+    OCMStub([injectedStore fetchMessagesForUploading]).andDo(^(NSInvocation *invocation) {
+        NSMutableDictionary *groups = pending;
+        [invocation setReturnValue:&groups];
+    });
+    NSMutableDictionary *deletedKeysByUser = [self recordDeletedUserAttributesSavedTo:injectedStore];
+    MPUploadSettings *uploadSettings = [[MPUploadSettings alloc] init];
+
+    [backend prepareBatchesForUpload:uploadSettings];
+    XCTAssertEqualObjects(deletedKeysByUser[@1], @[@"user one key"]);
+
+    pending = [@{@2: [self uploadGroupWithSessionId:@22 eventName:@"user two event"]} mutableCopy];
+    [backend prepareBatchesForUpload:uploadSettings];
+    XCTAssertEqualObjects(deletedKeysByUser[@2], @[@"user two key"]);
+
+    pending = [@{@1: [self uploadGroupWithSessionId:@11 eventName:@"user one second event"]} mutableCopy];
+    [backend prepareBatchesForUpload:uploadSettings];
+    XCTAssertEqualObjects(deletedKeysByUser[@1], [NSNull null], @"User one's deletions were not cleared after its batch was saved");
+}
+
+// A batch with no session id carries no deletions, so saving it must leave the user's keys pending
+// for that user's next batch with a session.
+- (void)testSavingABatchWithNoSessionKeepsThatUsersDeletedAttributes {
+    id injectedStore = OCMClassMock([MPPersistenceStorePRIVATE class]);
+    MPBackendController_PRIVATE *backend = [[MPBackendController_PRIVATE alloc]
+        initWithDelegate:nil persistence:injectedStore];
+    [self setAndRemoveUserAttribute:@"user one key" forUserId:@1 backend:backend];
+
+    // -1 is the store's marker for messages recorded outside a session.
+    __block NSMutableDictionary *pending = [@{@1: [self uploadGroupWithSessionId:@-1 eventName:@"no session event"]} mutableCopy];
+    OCMStub([injectedStore fetchMessagesForUploading]).andDo(^(NSInvocation *invocation) {
+        NSMutableDictionary *groups = pending;
+        [invocation setReturnValue:&groups];
+    });
+    NSMutableDictionary *deletedKeysByUser = [self recordDeletedUserAttributesSavedTo:injectedStore];
+    MPUploadSettings *uploadSettings = [[MPUploadSettings alloc] init];
+
+    [backend prepareBatchesForUpload:uploadSettings];
+    XCTAssertEqualObjects(deletedKeysByUser[@1], [NSNull null]);
+
+    pending = [@{@1: [self uploadGroupWithSessionId:@11 eventName:@"session event"]} mutableCopy];
+    [backend prepareBatchesForUpload:uploadSettings];
+    XCTAssertEqualObjects(deletedKeysByUser[@1], @[@"user one key"], @"Saving the batch with no session dropped the pending deletion");
+}
+
+// Only nonconflicting deletions move to the assigned user's batch after identification.
+- (void)testOnlyNonconflictingAnonymousDeletionsAreSentInTheAssignedUsersBatch {
+    id injectedStore = OCMClassMock([MPPersistenceStorePRIVATE class]);
+    MPBackendController_PRIVATE *backend = [[MPBackendController_PRIVATE alloc]
+        initWithDelegate:nil persistence:injectedStore];
+    [self setAndRemoveUserAttribute:@"anonymous key" forUserId:@0 backend:backend];
+    [self setAndRemoveUserAttribute:@"Color" forUserId:@0 backend:backend];
+    [self setAndRemoveUserAttribute:@"SIZE" forUserId:@0 backend:backend];
+    [self setAndRemoveUserAttribute:@"assigned key" forUserId:@5 backend:backend];
+    [backend setUserAttribute:@"Color" value:@"blue" timestamp:[NSDate date] completionHandler:nil];
+    [backend setUserAttribute:@"Size" value:@"large" timestamp:[NSDate date] completionHandler:nil];
+    [backend moveDeletedUserAttributesFromMpidZeroToMpid:@5];
+
+    __block NSMutableDictionary *pending = [@{@5: [self uploadGroupWithSessionId:@55 eventName:@"assigned user event"]} mutableCopy];
+    OCMStub([injectedStore fetchMessagesForUploading]).andDo(^(NSInvocation *invocation) {
+        NSMutableDictionary *groups = pending;
+        [invocation setReturnValue:&groups];
+    });
+    NSMutableDictionary *attributesByUser = [NSMutableDictionary dictionary];
+    NSMutableDictionary *deletedKeysByUser = [self recordDeletedUserAttributesSavedTo:injectedStore attributesByUser:attributesByUser];
+    MPUploadSettings *uploadSettings = [[MPUploadSettings alloc] init];
+
+    [backend prepareBatchesForUpload:uploadSettings];
+    NSDictionary *assignedAttributes = attributesByUser[@5];
+    XCTAssertEqualObjects(assignedAttributes[@"Color"], @"blue");
+    XCTAssertEqualObjects(assignedAttributes[@"Size"], @"large");
+    NSArray *deletedKeys = deletedKeysByUser[@5];
+    NSSet *expectedDeletions = [NSSet setWithArray:@[@"anonymous key", @"assigned key"]];
+    XCTAssertEqualObjects([deletedKeys isKindOfClass:NSArray.class] ? [NSSet setWithArray:deletedKeys] : nil, expectedDeletions);
+
+    pending = [@{@5: [self uploadGroupWithSessionId:@55 eventName:@"assigned user second event"]} mutableCopy];
+    [backend prepareBatchesForUpload:uploadSettings];
+    XCTAssertEqualObjects(deletedKeysByUser[@5], [NSNull null], @"The moved deletions were not cleared after the batch was saved");
+}
+
+// A session group whose batches are all dropped (for example by onCreateBatch returning nil)
+// builds no uploads, so saving it must leave the user's deleted keys pending for the next upload.
+- (void)testSavingASessionGroupWithNoBuiltUploadsKeepsThatUsersDeletedAttributes {
+    id injectedStore = OCMClassMock([MPPersistenceStorePRIVATE class]);
+    MPBackendController_PRIVATE *backend = [[MPBackendController_PRIVATE alloc]
+        initWithDelegate:nil persistence:injectedStore];
+    [self setAndRemoveUserAttribute:@"user one key" forUserId:@1 backend:backend];
+
+    __block NSMutableDictionary *pending = [@{@1: [self uploadGroupWithSessionId:@11 eventName:@"dropped session event"]} mutableCopy];
+    OCMStub([injectedStore fetchMessagesForUploading]).andDo(^(NSInvocation *invocation) {
+        NSMutableDictionary *groups = pending;
+        [invocation setReturnValue:&groups];
+    });
+    NSMutableDictionary *deletedKeysByUser = [self recordDeletedUserAttributesSavedTo:injectedStore];
+    MPUploadSettings *uploadSettings = [[MPUploadSettings alloc] init];
+
+    MParticle *mparticle = [MParticle sharedInstance];
+    MParticleOptions *originalOptions = mparticle.options;
+    MParticleOptions *options = originalOptions ?: [[MParticleOptions alloc] init];
+    NSDictionary * _Nullable (^originalHook)(NSDictionary * _Nonnull) = options.onCreateBatch;
+    mparticle.options = options;
+    @try {
+        options.onCreateBatch = ^NSDictionary * _Nullable(NSDictionary * _Nonnull batch) {
+            return nil;
+        };
+        [backend prepareBatchesForUpload:uploadSettings];
+    } @finally {
+        options.onCreateBatch = originalHook;
+        mparticle.options = originalOptions;
+    }
+    XCTAssertNil(deletedKeysByUser[@1]);
+
+    pending = [@{@1: [self uploadGroupWithSessionId:@11 eventName:@"next session event"]} mutableCopy];
+    [backend prepareBatchesForUpload:uploadSettings];
+    XCTAssertEqualObjects(deletedKeysByUser[@1], @[@"user one key"], @"Saving a session group with no uploads dropped the pending deletion");
+}
+
 - (void)testUploadWithDifferentUser {
     MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
     

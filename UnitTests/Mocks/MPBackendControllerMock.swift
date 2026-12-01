@@ -32,6 +32,12 @@ class MPBackendControllerMock: NSObject, MPBackendControllerProtocol {
         return userAttributesReturnValue
     }
 
+    var moveDeletedUserAttributesFromMpidZeroParam: NSNumber?
+
+    func moveDeletedUserAttributesFromMpidZero(to mpid: NSNumber) {
+        moveDeletedUserAttributesFromMpidZeroParam = mpid
+    }
+
     // MARK: - Start
 
     var startCalled = false

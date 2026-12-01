@@ -47,7 +47,9 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     
 @interface MParticle ()
 
++ (void)executeOnMessage:(void(^)(void))block;
 @property (nonatomic, strong) MPKitContainer_PRIVATE *kitContainer_PRIVATE;
+@property (nonatomic, strong, nonnull) MPBackendController_PRIVATE *backendController;
 @property (nonatomic, strong) id<MPPersistenceAdapting> persistenceAdapter;
 @property (nonatomic, strong, readonly) MPStateMachine_PRIVATE *stateMachine;
 
@@ -610,6 +612,9 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     id mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
     [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
     [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+    // The user id changes, so the identity layer queues a message-queue block. Run it in place so
+    // it does not outlive this test's mocks.
+    OCMStub(ClassMethod([mockInstance executeOnMessage:[OCMArg invokeBlock]]));
     
     id mockUser = OCMClassMock([MParticleUser class]);
     
@@ -642,6 +647,9 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     id mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
     [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
     [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+    // The user id changes, so the identity layer queues a message-queue block. Run it in place so
+    // it does not outlive this test's mocks.
+    OCMStub(ClassMethod([mockInstance executeOnMessage:[OCMArg invokeBlock]]));
         
     id mockUser = OCMClassMock([MParticleUser class]);
     
@@ -674,6 +682,9 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     id mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
     [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
     [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+    // The user id changes, so the identity layer queues a message-queue block. Run it in place so
+    // it does not outlive this test's mocks.
+    OCMStub(ClassMethod([mockInstance executeOnMessage:[OCMArg invokeBlock]]));
     
     id mockUser = OCMClassMock([MParticleUser class]);
     
@@ -859,6 +870,9 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
     [[[mockInstance stub] andReturn:mockPersistenceAdapter] persistenceAdapter];
     [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+    // The user id changes, so the identity layer queues a message-queue block. Run it in place so
+    // it does not outlive this test's mocks.
+    OCMStub(ClassMethod([mockInstance executeOnMessage:[OCMArg invokeBlock]]));
     
     id mockUser = OCMClassMock([MParticleUser class]);
     
@@ -882,6 +896,37 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
     [identityMock onIdentityRequestComplete:request identityRequestType:MPIdentityRequestLogin httpResponse:httpResponse completion:nil error:error];
     
     [mockPersistenceAdapter verifyWithDelay:0.2];
+}
+
+- (void)testMPIdZeroToMPIdMovesPendingUserAttributeDeletions {
+    id mockPersistenceUtilities = OCMClassMock([MPPersistenceUtilities class]);
+    [(id<MPPersistenceUtilitiesMocking>)[[mockPersistenceUtilities stub] andReturn:@"0"] mpId];
+    id mockPersistenceAdapter = OCMProtocolMock(@protocol(MPPersistenceAdapting));
+    id mockBackendController = OCMClassMock([MPBackendController_PRIVATE class]);
+
+    id mockInstance = OCMClassMock([MParticle class]);
+    id mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[mockInstance stub] andReturn:mockContainer] kitContainer_PRIVATE];
+    [[[mockInstance stub] andReturn:mockPersistenceAdapter] persistenceAdapter];
+    [[[mockInstance stub] andReturn:mockBackendController] backendController];
+    [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+    // Runs the message-queue block in place, as it runs when the response is handled on that queue.
+    OCMStub(ClassMethod([mockInstance executeOnMessage:[OCMArg invokeBlock]]));
+
+    id mockUser = OCMClassMock([MParticleUser class]);
+    MPIdentityApi *identity = [[MPIdentityApi alloc] init];
+    id identityMock = OCMPartialMock(identity);
+    [[[identityMock stub] andReturn:mockUser] currentUser];
+
+    MPIdentityHTTPSuccessResponse *httpResponse = [[MPIdentityHTTPSuccessResponse alloc] init];
+    httpResponse.mpid = @42;
+
+    // User-attribute deletions recorded under user 0 move to the new user with user 0's content.
+    OCMExpect([mockBackendController moveDeletedUserAttributesFromMpidZeroToMpid:@42]);
+
+    [identityMock onIdentityRequestComplete:[[MPIdentityApiRequest alloc] init] identityRequestType:MPIdentityRequestLogin httpResponse:httpResponse completion:nil error:nil];
+
+    [mockBackendController verifyWithDelay:0.2];
 }
 
 - (void)testModifyRequestComplete {

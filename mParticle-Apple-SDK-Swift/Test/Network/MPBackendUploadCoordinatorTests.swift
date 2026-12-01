@@ -23,6 +23,9 @@ final class MPBackendUploadCoordinatorTests: XCTestCase {
         )
         XCTAssertTrue(fixture.groups.contains { $0.sessionId == nil && $0.dataPlanId == nil })
         XCTAssertEqual(fixture.clears, 3)
+        // Each saved group hands its own user id and upload presence to the clear.
+        XCTAssertEqual(fixture.clearedUserIds.sorted { $0.intValue < $1.intValue }, [1, 2, 2])
+        XCTAssertEqual(fixture.clearedHasUploads, [true, true, true])
         XCTAssertEqual(fixture.persistence.cleanupCount, 1)
         XCTAssertEqual(fixture.persistence.separateSaves, 0)
         XCTAssertEqual(fixture.persistence.separateDeletes, 0)
@@ -38,6 +41,7 @@ final class MPBackendUploadCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.persistence.transactions.first?.messages.map(\.messageId), [1, 2])
         XCTAssertEqual(fixture.persistence.transactions.first?.uploads.count, 0)
         XCTAssertEqual(fixture.clears, 1)
+        XCTAssertEqual(fixture.clearedHasUploads, [false])
     }
 
     func testFailedTransactionRetriesOriginalMessagesWithoutCommittedDuplicate() {
@@ -138,6 +142,8 @@ final class MPUploadCoordinatorFixture {
     var scheduled: [() -> Void] = []
     var delays: [TimeInterval] = []
     var clears = 0
+    var clearedUserIds: [NSNumber] = []
+    var clearedHasUploads: [Bool] = []
     var contextCreations = 0
     var groups: [MPUploadMessageGroup] = []
     lazy var coordinator = MPBackendUploadCoordinator(
@@ -158,7 +164,11 @@ final class MPUploadCoordinatorFixture {
                 settings: settings
             )
         },
-        clearDeletedAttributes: { [unowned self] in clears += 1 },
+        clearDeletedAttributes: { [unowned self] group, hasUploads in
+            clears += 1
+            clearedUserIds.append(group.mpid)
+            clearedHasUploads.append(hasUploads)
+        },
         limits: MPUploadBatchLimits(
             maxMessages: 2,
             maxBatchBytes: 1000,
