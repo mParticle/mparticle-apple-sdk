@@ -613,7 +613,7 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
         dispatch_semaphore_wait(self->kitsSemaphore, DISPATCH_TIME_FOREVER);
         BOOL kitHeldBack = NO;
         for (id<MPExtensionKitProtocol> kitRegister in [MPKitContainer_PRIVATE registeredKits]) {
-            MPKitConfiguration *kitConfiguration = kitRegister.code ? self.kitConfigurations[kitRegister.code] : nil;
+            MPKitConfiguration *kitConfiguration = kitRegister.code != nil ? self.kitConfigurations[kitRegister.code] : nil;
             if (kitConfiguration.excludeAnonymousUsers && !MPKitIsStarted(kitRegister.wrapperInstance)) {
                 kitHeldBack = YES;
                 break;
