@@ -1657,6 +1657,55 @@ static atomic_bool gKitsInitializedBlockReturned;
     [kitWrapperMock verifyWithDelay:5.0];
 }
 
+- (void)testFilterCommerceEventDefaultsToUSDOnlyWhenCurrencyIsUnspecifiedAndAllowed {
+    MPKitRegister *kitRegister = [[MPKitRegister alloc] initWithName:@"AppsFlyer" className:@"MPKitAppsFlyerTest"];
+    MPIHasher *hasher = [[kitContainer valueForKey:@"executionAdapter"] valueForKey:@"hasher"];
+    NSSet<Class> *archiveClasses = [NSSet setWithArray:@[[MPCommerceEvent class], [MPTransactionAttributes class],
+                                                       [NSDictionary class], [NSDate class], [NSString class]]];
+
+    for (NSNumber *action in @[@(MPCommerceEventActionPurchase), @(MPCommerceEventActionRefund)]) {
+        MPCommerceEvent *event = [[MPCommerceEvent alloc] initWithAction:action.integerValue];
+        event.checkoutOptions = @"Gift wrap";
+        MPEventTypeSwift eventType = (MPEventTypeSwift)event.type;
+        NSString *currencyHash = [hasher hashCommerceEventAttribute:eventType key:kMPExpCECurrency];
+        NSString *checkoutHash = [hasher hashCommerceEventAttribute:eventType key:kMPExpCECheckoutOptions];
+
+        for (NSString *blockedHash in @[currencyHash, checkoutHash]) {
+            kitContainer.kitConfigurations[kitRegister.code] = [[MPKitConfiguration alloc] initWithDictionary:@{
+                @"id": kitRegister.code, @"as": @{}, @"hs": @{@"cea": @{blockedHash: @0}}
+            }];
+            BOOL currencyIsBlocked = [blockedHash isEqualToString:currencyHash];
+            for (NSNumber *hasCurrency in @[@NO, @YES]) {
+                NSString *sourceCurrency = hasCurrency.boolValue ? @"EUR" : nil;
+                event.currency = sourceCurrency;
+                MPKitFilter *filter = [kitContainer filter:kitRegister forCommerceEvent:event];
+                XCTAssertFalse(filter.shouldFilter);
+                XCTAssertNotNil(filter.forwardCommerceEvent);
+                XCTAssertEqualObjects(filter.forwardCommerceEvent.checkoutOptions, currencyIsBlocked ? @"Gift wrap" : nil);
+                XCTAssertEqualObjects(filter.forwardCommerceEvent.currency, currencyIsBlocked ? nil : sourceCurrency);
+                XCTAssertEqualObjects(event.currency, sourceCurrency);
+
+                NSArray<MPCommerceEventInstruction *> *instructions = [filter.forwardCommerceEvent expandedInstructions];
+                XCTAssertEqual(instructions.count, 1U);
+                XCTAssertTrue([instructions.lastObject.event.name hasSuffix:@"Total"]);
+                NSString *expected = currencyIsBlocked ? nil : (sourceCurrency ?: @"USD");
+                XCTAssertEqualObjects(instructions.lastObject.event.customAttributes[kMPExpCECurrency], expected);
+
+                NSError *error = nil;
+                NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:filter.forwardCommerceEvent requiringSecureCoding:YES error:&error];
+                XCTAssertNotNil(archive, @"%@", error);
+                MPCommerceEvent *restored = archive ? [NSKeyedUnarchiver unarchivedObjectOfClasses:archiveClasses fromData:archive error:&error] : nil;
+                XCTAssertNotNil(restored, @"%@", error);
+                NSArray<MPCommerceEventInstruction *> *restoredInstructions = [restored expandedInstructions];
+                XCTAssertEqual(restoredInstructions.count, 1U);
+                XCTAssertTrue([restoredInstructions.lastObject.event.name hasSuffix:@"Total"]);
+                XCTAssertEqualObjects(restored.currency, currencyIsBlocked ? nil : sourceCurrency);
+                XCTAssertEqualObjects(restoredInstructions.lastObject.event.customAttributes[kMPExpCECurrency], expected);
+            }
+        }
+    }
+}
+
 - (void)testForwardErrorAndExceptionApplyErrorMessageTypeFilter {
     MPKitRegister *kitRegister = [[MPKitRegister alloc] initWithName:@"AppsFlyer" className:@"MPKitAppsFlyerTest"];
     id kitWrapperMock = OCMProtocolMock(@protocol(MPKitProtocol));
@@ -4582,6 +4631,194 @@ static atomic_bool gKitsInitializedBlockReturned;
     XCTAssertEqualObjects(kitFilter.forwardCommerceEvent.transactionAttributes.shipping, @3);
     XCTAssertEqualObjects(kitFilter.forwardCommerceEvent.transactionAttributes.tax, @4.56);
     XCTAssertEqualObjects(kitFilter.forwardCommerceEvent.transactionAttributes.transactionId, @"42");
+}
+
+- (void)testFilterCommerceEvent_AttributeFilterWithholdsTypedFieldsForSideloadedKit {
+    MPKitTestClassSideloaded *sideloadedKitInstance1 = [[MPKitTestClassSideloaded alloc] init];
+    MPSideloadedKit *sideloadedKit1 = [[MPSideloadedKit alloc] initWithKitInstance:sideloadedKitInstance1];
+    [sideloadedKit1 addCommerceEventAttributeFilterWithEventType:MPEventTypeAddToCart eventAttributeKey:@"Currency Code"];
+    [sideloadedKit1 addCommerceEventAttributeFilterWithEventType:MPEventTypeAddToCart eventAttributeKey:@"Checkout Options"];
+    kitContainer.sideloadedKits = @[sideloadedKit1];
+    [kitContainer initializeKits];
+    
+    NSSet<id<MPExtensionProtocol>> *registeredKits = [MPKitContainer_PRIVATE registeredKits];
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == 1000000000"];
+    id registeredKit = [[registeredKits filteredSetUsingPredicate:predicate] anyObject];
+    
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@1 price:@4.32];
+    MPCommerceEvent *commerceEvent = [[MPCommerceEvent alloc] initWithAction:MPCommerceEventActionAddToCart product:product];
+    commerceEvent.currency = @"EUR";
+    commerceEvent.checkoutOptions = @"option 1";
+    commerceEvent.productListName = @"Summer";
+    commerceEvent.productListSource = @"Search";
+    
+    MPKitFilter *kitFilter = [kitContainer filter:registeredKit forCommerceEvent:commerceEvent];
+    
+    MPCommerceEvent *forwardCommerceEvent = kitFilter.forwardCommerceEvent;
+    XCTAssertNotNil(forwardCommerceEvent);
+    XCTAssertNil(forwardCommerceEvent.currency);
+    XCTAssertNil(forwardCommerceEvent.checkoutOptions);
+    XCTAssertNil(forwardCommerceEvent.beautifiedAttributes[@"Currency Code"]);
+    XCTAssertNil(forwardCommerceEvent.beautifiedAttributes[@"Checkout Options"]);
+    XCTAssertEqualObjects(forwardCommerceEvent.productListName, @"Summer");
+    XCTAssertEqualObjects(forwardCommerceEvent.productListSource, @"Search");
+    
+    // The event the SDK keeps for itself is unchanged.
+    XCTAssertEqualObjects(commerceEvent.currency, @"EUR");
+    XCTAssertEqualObjects(commerceEvent.checkoutOptions, @"option 1");
+}
+
+- (void)testFilterCommerceEvent_AppFamilyFilterWithholdsTypedProductFieldsForSideloadedKit {
+    MPKitTestClassSideloaded *sideloadedKitInstance1 = [[MPKitTestClassSideloaded alloc] init];
+    MPSideloadedKit *sideloadedKit1 = [[MPSideloadedKit alloc] initWithKitInstance:sideloadedKitInstance1];
+    [sideloadedKit1 addCommerceEventAppFamilyAttributeFilterWithAttributeKey:@"Brand"];
+    [sideloadedKit1 addCommerceEventAppFamilyAttributeFilterWithAttributeKey:@"Category"];
+    kitContainer.sideloadedKits = @[sideloadedKit1];
+    [kitContainer initializeKits];
+    
+    NSSet<id<MPExtensionProtocol>> *registeredKits = [MPKitContainer_PRIVATE registeredKits];
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == 1000000000"];
+    id registeredKit = [[registeredKits filteredSetUsingPredicate:predicate] anyObject];
+    
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@1 price:@4.32];
+    product.brand = @"DLC";
+    product.category = @"Time Machine";
+    product.variant = @"It depends";
+    MPCommerceEvent *commerceEvent = [[MPCommerceEvent alloc] initWithAction:MPCommerceEventActionAddToCart product:product];
+    
+    MPKitFilter *kitFilter = [kitContainer filter:registeredKit forCommerceEvent:commerceEvent];
+    
+    MPProduct *forwardProduct = kitFilter.forwardCommerceEvent.products.firstObject;
+    XCTAssertNotNil(forwardProduct);
+    XCTAssertNil(forwardProduct.brand);
+    XCTAssertNil(forwardProduct.category);
+    XCTAssertEqualObjects(forwardProduct.variant, @"It depends");
+    XCTAssertEqualObjects(forwardProduct.name, @"DeLorean");
+    
+    // The product the SDK keeps for itself is unchanged.
+    XCTAssertEqualObjects(product.brand, @"DLC");
+    XCTAssertEqualObjects(product.category, @"Time Machine");
+}
+
+- (void)testFilterCommerceEvent_AppFamilyFilterWithholdsTypedPromotionFieldsForSideloadedKit {
+    MPKitTestClassSideloaded *sideloadedKitInstance1 = [[MPKitTestClassSideloaded alloc] init];
+    MPSideloadedKit *sideloadedKit1 = [[MPSideloadedKit alloc] initWithKitInstance:sideloadedKitInstance1];
+    [sideloadedKit1 addCommerceEventAppFamilyAttributeFilterWithAttributeKey:@"Creative"];
+    kitContainer.sideloadedKits = @[sideloadedKit1];
+    [kitContainer initializeKits];
+    
+    NSSet<id<MPExtensionProtocol>> *registeredKits = [MPKitContainer_PRIVATE registeredKits];
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == 1000000000"];
+    id registeredKit = [[registeredKits filteredSetUsingPredicate:predicate] anyObject];
+    
+    MPPromotion *promotion = [[MPPromotion alloc] init];
+    promotion.creative = @"ACME";
+    promotion.name = @"Bird Seed";
+    promotion.position = @"bottom";
+    promotion.promotionId = @"catch_a_roadrunner";
+    MPPromotionContainer *promotionContainer = [[MPPromotionContainer alloc] initWithAction:MPPromotionActionClick promotion:promotion];
+    MPCommerceEvent *commerceEvent = [[MPCommerceEvent alloc] initWithPromotionContainer:promotionContainer];
+    
+    MPKitFilter *kitFilter = [kitContainer filter:registeredKit forCommerceEvent:commerceEvent];
+    
+    MPPromotion *forwardPromotion = kitFilter.forwardCommerceEvent.promotionContainer.promotions.firstObject;
+    XCTAssertNotNil(forwardPromotion);
+    XCTAssertNil(forwardPromotion.creative);
+    XCTAssertEqualObjects(forwardPromotion.name, @"Bird Seed");
+    XCTAssertEqualObjects(forwardPromotion.position, @"bottom");
+    XCTAssertEqualObjects(forwardPromotion.promotionId, @"catch_a_roadrunner");
+    
+    // The promotion the SDK keeps for itself is unchanged.
+    XCTAssertEqualObjects(promotion.creative, @"ACME");
+}
+
+- (void)testFilterCommerceEvent_BlockedCurrencyDoesNotDefaultToUSDInExpandedInstructions {
+    MPKitTestClassSideloaded *sideloadedKitInstance1 = [[MPKitTestClassSideloaded alloc] init];
+    MPSideloadedKit *sideloadedKit1 = [[MPSideloadedKit alloc] initWithKitInstance:sideloadedKitInstance1];
+    [sideloadedKit1 addCommerceEventAttributeFilterWithEventType:MPEventTypePurchase eventAttributeKey:@"Currency Code"];
+    kitContainer.sideloadedKits = @[sideloadedKit1];
+    [kitContainer initializeKits];
+
+    NSSet<id<MPExtensionProtocol>> *registeredKits = [MPKitContainer_PRIVATE registeredKits];
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == 1000000000"];
+    id registeredKit = [[registeredKits filteredSetUsingPredicate:predicate] anyObject];
+
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"DMC-12" quantity:@1 price:@88.0];
+    MPCommerceEvent *commerceEvent = [[MPCommerceEvent alloc] initWithAction:MPCommerceEventActionPurchase product:product];
+    commerceEvent.currency = @"EUR";
+
+    MPKitFilter *kitFilter = [kitContainer filter:registeredKit forCommerceEvent:commerceEvent];
+    XCTAssertNil(kitFilter.forwardCommerceEvent.currency);
+
+    NSArray<MPCommerceEventInstruction *> *instructions = [kitFilter.forwardCommerceEvent expandedInstructions];
+    MPCommerceEventInstruction *totalInstruction = nil;
+    for (MPCommerceEventInstruction *instruction in instructions) {
+        if (instruction.instruction == MPCommerceInstructionEvent && [instruction.event.name hasSuffix:@"Total"]) {
+            totalInstruction = instruction;
+            break;
+        }
+    }
+    XCTAssertNotNil(totalInstruction);
+    XCTAssertNil(totalInstruction.event.customAttributes[kMPExpCECurrency]);
+    XCTAssertEqualObjects(commerceEvent.currency, @"EUR");
+}
+
+- (void)testFilterCommerceEvent_ImpressionProductsStayDistinctWhenWithheldFieldsMatch {
+    MPKitTestClassSideloaded *sideloadedKitInstance1 = [[MPKitTestClassSideloaded alloc] init];
+    MPSideloadedKit *sideloadedKit1 = [[MPSideloadedKit alloc] initWithKitInstance:sideloadedKitInstance1];
+    [sideloadedKit1 addCommerceEventAppFamilyAttributeFilterWithAttributeKey:@"Id"];
+    [sideloadedKit1 addCommerceEventAppFamilyAttributeFilterWithAttributeKey:@"Name"];
+    kitContainer.sideloadedKits = @[sideloadedKit1];
+    [kitContainer initializeKits];
+
+    NSSet<id<MPExtensionProtocol>> *registeredKits = [MPKitContainer_PRIVATE registeredKits];
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == 1000000000"];
+    id registeredKit = [[registeredKits filteredSetUsingPredicate:predicate] anyObject];
+
+    MPProduct *firstProduct = [[MPProduct alloc] initWithName:@"Widget A" sku:@"SKU-1" quantity:@1 price:@10.0];
+    MPProduct *secondProduct = [[MPProduct alloc] initWithName:@"Widget B" sku:@"SKU-2" quantity:@1 price:@10.0];
+    MPCommerceEvent *commerceEvent = [[MPCommerceEvent alloc] initWithImpressionName:@"Featured" product:firstProduct];
+    [commerceEvent addImpression:secondProduct listName:@"Featured"];
+
+    MPKitFilter *kitFilter = [kitContainer filter:registeredKit forCommerceEvent:commerceEvent];
+    MPCommerceEvent *forwarded = kitFilter.forwardCommerceEvent;
+    NSSet<MPProduct *> *filteredImpressions = forwarded.impressions[@"Featured"];
+    XCTAssertEqual(filteredImpressions.count, 2U);
+    for (MPProduct *filteredProduct in filteredImpressions) {
+        XCTAssertEqualObjects(filteredProduct.sku, @"");
+        XCTAssertEqualObjects(filteredProduct.name, @"");
+    }
+
+    MPCommerceEvent *copy = [forwarded copy];
+    MPProduct *thirdProduct = [[MPProduct alloc] initWithName:@"Widget C" sku:@"SKU-3" quantity:@1 price:@10.0];
+    [forwarded addImpression:thirdProduct listName:@"Featured"];
+    [forwarded addImpression:[thirdProduct copy] listName:@"Featured"];
+    XCTAssertTrue([forwarded.impressions[@"Featured"] containsObject:thirdProduct]);
+    XCTAssertEqual(forwarded.impressions[@"Featured"].count, 3U);
+    XCTAssertEqual(copy.impressions[@"Featured"].count, 2U);
+
+    NSMutableSet<MPProduct *> *mutableImpressions = [forwarded.impressions[@"Featured"] mutableCopy];
+    XCTAssertEqual(mutableImpressions.count, 3U);
+    [mutableImpressions removeObject:thirdProduct];
+    XCTAssertEqual(mutableImpressions.count, 2U);
+    NSSet<MPProduct *> *immutableCopy = [mutableImpressions copy];
+    XCTAssertEqual(immutableCopy.count, 2U);
+    [mutableImpressions addObject:thirdProduct];
+    XCTAssertEqual(mutableImpressions.count, 3U);
+
+    NSArray<MPProduct *> *filteredPair = filteredImpressions.allObjects;
+    [mutableImpressions removeObject:filteredPair.lastObject];
+    XCTAssertEqual(mutableImpressions.count, 2U);
+    XCTAssertEqual([mutableImpressions.allObjects indexOfObjectIdenticalTo:filteredPair.lastObject], NSNotFound);
+    XCTAssertNotEqual([mutableImpressions.allObjects indexOfObjectIdenticalTo:filteredPair.firstObject], NSNotFound);
+    XCTAssertEqual(forwarded.impressions[@"Featured"].count, 3U);
+
+    MPProduct *fourthProduct = [[MPProduct alloc] initWithName:@"Widget D" sku:@"SKU-4" quantity:@1 price:@10.0];
+    [copy addImpression:fourthProduct listName:@"Featured"];
+    XCTAssertEqual(copy.impressions[@"Featured"].count, 3U);
+    XCTAssertTrue([copy.impressions[@"Featured"] containsObject:fourthProduct]);
+    XCTAssertFalse([forwarded.impressions[@"Featured"] containsObject:fourthProduct]);
+    XCTAssertEqual(commerceEvent.impressions[@"Featured"].count, 2U);
 }
 
 #endif

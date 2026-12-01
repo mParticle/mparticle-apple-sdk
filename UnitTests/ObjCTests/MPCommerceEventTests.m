@@ -243,6 +243,94 @@
     }
 }
 
+- (void)testProductHashedFilterWithholdsTypedFields {
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@2 price:@4.32];
+    product.brand = @"DLC";
+    product.variant = @"It depends";
+    product.position = 3;
+
+    // The hashes of "Brand", "Variant", "Position", "Name", "Id" and "Item Price"
+    NSDictionary *hashedMap = @{@"93997959":@0, @"236785797":@0, @"747804969":@0,
+                                @"3373707":@0, @"3355":@0, @"536503804":@0};
+    MPProduct *filteredProduct = [product copyMatchingHashedProperties:hashedMap];
+
+    XCTAssertNil(filteredProduct.brand);
+    XCTAssertNil(filteredProduct.variant);
+    XCTAssertNil(filteredProduct.price);
+    XCTAssertEqual(filteredProduct.position, 0);
+    // name and sku are nonnull, so a withheld one reads as empty
+    XCTAssertEqualObjects(filteredProduct.name, @"");
+    XCTAssertEqualObjects(filteredProduct.sku, @"");
+    XCTAssertEqualObjects(filteredProduct.quantity, @2);
+
+    NSDictionary *dictionary = [filteredProduct dictionaryRepresentation];
+    XCTAssertNil(dictionary[@"br"]);
+    XCTAssertNil(dictionary[@"va"]);
+    XCTAssertNil(dictionary[@"ps"]);
+    XCTAssertNil(dictionary[@"pr"]);
+    XCTAssertNil(dictionary[@"tpa"]);
+    XCTAssertEqualObjects(dictionary[@"nm"], @"");
+    XCTAssertEqualObjects(dictionary[@"id"], @"");
+
+    NSDictionary *beautified = [filteredProduct beautifiedDictionaryRepresentation];
+    for (NSString *key in @[@"Brand", @"Variant", @"Position", @"Name", @"Id", @"Item Price", @"Total Product Amount"]) {
+        XCTAssertNil(beautified[key], @"%@ should have been withheld", key);
+    }
+
+    // The original product is unchanged
+    XCTAssertEqualObjects(product.brand, @"DLC");
+    XCTAssertEqualObjects(product.name, @"DeLorean");
+    XCTAssertEqualObjects(product.sku, @"OutATime");
+    XCTAssertNotNil(product.price);
+    XCTAssertEqual(product.position, 3);
+}
+
+- (void)testProductHashedFilterWithholdsQuantity {
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@5 price:@4.32];
+
+    // -1285004149 is the hash of "Quantity"
+    MPProduct *filteredProduct = [product copyMatchingHashedProperties:@{@"-1285004149":@0}];
+
+    // quantity is nonnull, so a withheld one reads as the initializer's default, and the total,
+    // price times quantity, is withheld with it
+    XCTAssertEqualObjects(filteredProduct.quantity, @1);
+    XCTAssertNotNil(filteredProduct.price);
+    XCTAssertNil([filteredProduct dictionaryRepresentation][@"tpa"]);
+    XCTAssertNil([filteredProduct beautifiedDictionaryRepresentation][@"Quantity"]);
+    XCTAssertNil([filteredProduct beautifiedDictionaryRepresentation][@"Total Product Amount"]);
+    XCTAssertEqualObjects(product.quantity, @5);
+}
+
+- (void)testPromotionHashedFilterWithholdsTypedFields {
+    MPPromotion *promotion = [[MPPromotion alloc] init];
+    promotion.creative = @"ACME";
+    promotion.name = @"Bird Seed";
+    promotion.position = @"bottom";
+    promotion.promotionId = @"catch_a_roadrunner";
+
+    // 1820422063 is the hash of "Creative" and 747804969 of "Position"
+    MPPromotion *filteredPromotion = [promotion copyMatchingHashedProperties:@{@"1820422063":@0, @"747804969":@0}];
+    XCTAssertNil(filteredPromotion.creative);
+    XCTAssertNil(filteredPromotion.position);
+    XCTAssertEqualObjects(filteredPromotion.name, @"Bird Seed");
+    XCTAssertEqualObjects(filteredPromotion.promotionId, @"catch_a_roadrunner");
+
+    NSDictionary *dictionary = [filteredPromotion dictionaryRepresentation];
+    XCTAssertNil(dictionary[@"cr"]);
+    XCTAssertNil(dictionary[@"ps"]);
+    XCTAssertEqualObjects(dictionary[@"nm"], @"Bird Seed");
+    XCTAssertEqualObjects(dictionary[@"id"], @"catch_a_roadrunner");
+
+    // The original promotion is unchanged
+    XCTAssertEqualObjects(promotion.creative, @"ACME");
+    XCTAssertEqualObjects(promotion.position, @"bottom");
+
+    MPPromotionContainer *promotionContainer = [[MPPromotionContainer alloc] initWithAction:MPPromotionActionClick promotion:promotion];
+    MPPromotion *forwardPromotion = [[promotionContainer copyMatchingHashedProperties:@{@"1820422063":@0}].promotions firstObject];
+    XCTAssertNil(forwardPromotion.creative);
+    XCTAssertEqualObjects(forwardPromotion.position, @"bottom");
+}
+
 - (void)testTransactionAttributes {
     MPTransactionAttributes *transactionAttributes = [[MPTransactionAttributes alloc] init];
     XCTAssertNotNil(transactionAttributes, @"Transaction attributes should not have been nil.");

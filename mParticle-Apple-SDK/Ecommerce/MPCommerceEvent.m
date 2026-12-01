@@ -41,8 +41,147 @@ const NSUInteger kMPNumberOfCommerceEventActions = 10;
 
 static NSArray *actionNames;
 
+@interface MPFilteredProductSet : NSSet<MPProduct *> {
+    NSArray<MPProduct *> *_products;
+}
+- (instancetype)initWithProducts:(NSArray<MPProduct *> *)products;
+@end
+
+// A standard mutable set would merge impressions that became equal after filtering.
+@interface MPMutableFilteredProductSet : NSMutableSet<MPProduct *> {
+    NSMutableArray<MPProduct *> *_products;
+}
+- (instancetype)initWithProducts:(NSArray<MPProduct *> *)products;
+@end
+
+@implementation MPFilteredProductSet
+
+- (instancetype)init {
+    return [self initWithProducts:@[]];
+}
+
+- (instancetype)initWithObjects:(const id _Nonnull [_Nullable])objects count:(NSUInteger)cnt {
+    NSArray<MPProduct *> *products = (objects && cnt > 0) ? [[NSArray alloc] initWithObjects:objects count:cnt] : @[];
+    return [self initWithProducts:products];
+}
+
+- (instancetype)initWithProducts:(NSArray<MPProduct *> *)products {
+    self = [super init];
+    if (self) {
+        _products = [products copy] ?: @[];
+    }
+    return self;
+}
+
+- (NSUInteger)count {
+    return _products.count;
+}
+
+- (id)member:(id)object {
+    for (MPProduct *product in _products) {
+        if (product == object || [product isEqual:object]) {
+            return product;
+        }
+    }
+    return nil;
+}
+
+- (NSEnumerator<MPProduct *> *)objectEnumerator {
+    return [_products objectEnumerator];
+}
+
+- (NSArray<MPProduct *> *)allObjects {
+    return [_products copy];
+}
+
+- (NSSet<MPProduct *> *)setByAddingObject:(MPProduct *)product {
+    if ([self member:product]) {
+        return self;
+    }
+
+    // Do not rebuild the existing entries as a regular set: filtered products can compare equal.
+    return [[MPFilteredProductSet alloc] initWithProducts:[_products arrayByAddingObject:product]];
+}
+
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained _Nullable [_Nonnull])buffer count:(NSUInteger)len {
+    return [_products countByEnumeratingWithState:state objects:buffer count:len];
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    return self;
+}
+
+- (id)mutableCopyWithZone:(NSZone *)zone {
+    return [[MPMutableFilteredProductSet allocWithZone:zone] initWithProducts:_products];
+}
+
+@end
+
+@implementation MPMutableFilteredProductSet
+
+- (instancetype)initWithCapacity:(NSUInteger)capacity {
+    self = [super init];
+    if (self) {
+        _products = [[NSMutableArray alloc] initWithCapacity:capacity];
+    }
+    return self;
+}
+
+- (instancetype)initWithProducts:(NSArray<MPProduct *> *)products {
+    self = [self initWithCapacity:products.count];
+    if (self) {
+        [_products addObjectsFromArray:products];
+    }
+    return self;
+}
+
+- (NSUInteger)count {
+    return _products.count;
+}
+
+- (id)member:(id)object {
+    NSUInteger index = [_products indexOfObject:object];
+    return index == NSNotFound ? nil : _products[index];
+}
+
+- (NSEnumerator<MPProduct *> *)objectEnumerator {
+    return [_products objectEnumerator];
+}
+
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained _Nullable [_Nonnull])buffer count:(NSUInteger)len {
+    return [_products countByEnumeratingWithState:state objects:buffer count:len];
+}
+
+- (void)addObject:(MPProduct *)product {
+    if (![self member:product]) {
+        [_products addObject:product];
+    }
+}
+
+- (void)removeObject:(MPProduct *)product {
+    // Prefer the exact occurrence when more than one filtered entry compares equal.
+    NSUInteger index = [_products indexOfObjectIdenticalTo:product];
+    if (index == NSNotFound) {
+        index = [_products indexOfObject:product];
+    }
+    if (index != NSNotFound) {
+        [_products removeObjectAtIndex:index];
+    }
+}
+
+- (id)copyWithZone:(NSZone *)zone {
+    return [[MPFilteredProductSet allocWithZone:zone] initWithProducts:_products];
+}
+
+- (id)mutableCopyWithZone:(NSZone *)zone {
+    return [[MPMutableFilteredProductSet allocWithZone:zone] initWithProducts:_products];
+}
+
+@end
+
 @interface MPCommerceEvent() {
     MPCommerceEventKind commerceEventKind;
+    BOOL _currencyWithheld;
 }
 
 @property (nonatomic, strong) NSMutableDictionary *productActionAttributes;
@@ -318,6 +457,7 @@ static NSArray *actionNames;
         copyObject.transactionAttributes = [_transactionAttributes copy];
         copyObject->commerceEventKind = commerceEventKind;
         copyObject->_currency = [_currency copy];
+        copyObject->_currencyWithheld = _currencyWithheld;
     }
     
     return copyObject;
@@ -362,6 +502,9 @@ static NSArray *actionNames;
     
     if (_currency) {
         [coder encodeObject:_currency forKey:@"currency"];
+    }
+    if (_currencyWithheld) {
+        [coder encodeBool:YES forKey:@"currencyWithheld"];
     }
     
     if (_screenName) {
@@ -416,6 +559,7 @@ static NSArray *actionNames;
     
     self.timestamp = [coder decodeObjectOfClass:[NSDate class] forKey:@"timestamp"];
     self->_currency = [coder decodeObjectOfClass:[NSString class] forKey:@"currency"];
+    self->_currencyWithheld = [coder decodeBoolForKey:@"currencyWithheld"];
     self->_screenName = [coder decodeObjectOfClass:[NSString class] forKey:@"screenName"];
     self->_nonInteractive = [coder decodeBoolForKey:@"nonInteractive"];
     
@@ -623,7 +767,9 @@ static NSArray *actionNames;
                 event.shouldUploadEvent = self.shouldUploadEvent;
                 
                 eventInfo = [[NSMutableDictionary alloc] initWithCapacity:4];
-                eventInfo[kMPExpCECurrency] = self.currency ? : @"USD";
+                if (!self->_currencyWithheld) {
+                    eventInfo[kMPExpCECurrency] = self.currency ? : @"USD";
+                }
                 eventInfo[kMPExpCEProductCount] = @(productCount);
                 
                 NSDictionary *transactionDictionary = [_transactionAttributes beautifiedDictionaryRepresentation];
@@ -762,7 +908,7 @@ static NSArray *actionNames;
     __block NSMutableDictionary<NSString *, __kindof NSSet<MPProduct *> *> *copyProductImpressions = [[NSMutableDictionary alloc] init];
     
     [_productImpressions enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSMutableSet *listedProducts, BOOL *stop) {
-        __block NSMutableSet<MPProduct *> *filteredProducts = [[NSMutableSet alloc] init];
+        __block NSMutableArray<MPProduct *> *filteredProducts = [[NSMutableArray alloc] initWithCapacity:listedProducts.count];
         
         [listedProducts enumerateObjectsUsingBlock:^(MPProduct *product, BOOL *stop) {
             MPProduct *filteredProduct = [product copyMatchingHashedProperties:hashedMap];
@@ -772,7 +918,9 @@ static NSArray *actionNames;
             }
         }];
         
-        copyProductImpressions[key] = filteredProducts;
+        // Preserve distinct source impression products even when withheld fields make their
+        // filtered dictionaries equal.
+        copyProductImpressions[key] = [[MPFilteredProductSet alloc] initWithProducts:filteredProducts];
     }];
     
     return copyProductImpressions;
@@ -796,6 +944,13 @@ static NSArray *actionNames;
 
 - (void)setCurrency:(NSString *)currency {
     _currency = currency;
+    if (currency != nil) {
+        _currencyWithheld = NO;
+    }
+}
+
+- (void)mp_setCurrencyWithheld:(BOOL)withheld {
+    _currencyWithheld = withheld;
 }
 
 - (NSDictionary<NSString *, __kindof NSSet<MPProduct *> *> *)impressions {
@@ -875,15 +1030,13 @@ static NSArray *actionNames;
         return;
     }
 
-    NSMutableSet *listedProducts = self.productImpressions[listName];
-    
-    if (listedProducts) {
-        [listedProducts addObject:product];
+    NSSet<MPProduct *> *listedProducts = self.productImpressions[listName];
+    if ([listedProducts isKindOfClass:[NSMutableSet class]]) {
+        [(NSMutableSet<MPProduct *> *)listedProducts addObject:product];
+    } else if (listedProducts) {
+        self.productImpressions[listName] = [listedProducts setByAddingObject:product];
     } else {
-        listedProducts = [[NSMutableSet alloc] initWithCapacity:1];
-        [listedProducts addObject:product];
-        
-        self.productImpressions[listName] = listedProducts;
+        self.productImpressions[listName] = [NSMutableSet setWithObject:product];
     }
 }
 

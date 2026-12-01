@@ -155,6 +155,14 @@ MPIHasher* _hasher;
 - (MPPromotion *)copyMatchingHashedProperties:(NSDictionary *)hashedMap {
     __block MPPromotion *copyPromotion = [self copy];
     NSNumber *const zero = @0;
+    // The typed accessors and dictionaryRepresentation read _attributes, so a blocked field is
+    // withheld there too, under its short key.
+    NSDictionary<NSString *, NSString *> *builtInKeys = @{
+        kMPExpPMCreative: kMPPMCreative,
+        kMPExpPMName: kMPPMName,
+        kMPExpPMPosition: kMPPMPosition,
+        kMPExpPMPromotionId: kMPPMPromotionId
+    };
     
     [_beautifiedAttributes enumerateKeysAndObjectsUsingBlock:^(NSString *key, id obj, BOOL *stop) {
         NSString *hashedKey = [[self hasher] hashString:key];
@@ -163,6 +171,11 @@ MPIHasher* _hasher;
         // isEqual: because hashedMap values can be of any type; see MPProduct copyMatchingHashedProperties:.
         if ([hashedValue isEqual:zero]) {
             [copyPromotion->_beautifiedAttributes removeObjectForKey:key];
+
+            NSString *shortKey = builtInKeys[key];
+            if (shortKey) {
+                [copyPromotion->_attributes removeObjectForKey:shortKey];
+            }
         }
     }];
     

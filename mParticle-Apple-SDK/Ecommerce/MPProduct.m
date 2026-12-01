@@ -298,11 +298,43 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     }
 }
 
+// Withholds a built-in field from the typed accessors and the dictionary representations, which
+// read _objectDictionary, so a kit sees the field blocked whichever way it reads the product.
+- (void)withholdBuiltInFieldWithKey:(NSString *)shortKey {
+    if ([shortKey isEqualToString:kMPProductName] || [shortKey isEqualToString:kMPProductSKU]) {
+        // name and sku are nonnull in the public header, so a withheld one reads as empty.
+        _objectDictionary[shortKey] = @"";
+    } else if ([shortKey isEqualToString:kMPProductQuantity]) {
+        // quantity is nonnull too, so a withheld one reads as the default the initializer uses.
+        _objectDictionary[shortKey] = @1;
+    } else {
+        [_objectDictionary removeObjectForKey:shortKey];
+    }
+
+    if ([shortKey isEqualToString:kMPProductUnitPrice] || [shortKey isEqualToString:kMPProductQuantity]) {
+        // The total is price times quantity, so it would give a withheld factor away.
+        [_objectDictionary removeObjectForKey:kMPProductTotalAmount];
+        [_beautifiedAttributes removeObjectForKey:kMPExpProductTotalAmount];
+    }
+}
+
 - (MPProduct *)copyMatchingHashedProperties:(NSDictionary *)hashedMap {
     __block MPProduct *copyProduct = [self copy];
     __block NSString *hashedKey;
     __block id hashedValue;
     NSNumber *const zero = @0;
+    NSDictionary<NSString *, NSString *> *builtInKeys = @{
+        kMPExpProductBrand: kMPProductBrand,
+        kMPExpProductName: kMPProductName,
+        kMPExpProductSKU: kMPProductSKU,
+        kMPExpProductUnitPrice: kMPProductUnitPrice,
+        kMPExpProductQuantity: kMPProductQuantity,
+        kMPExpProductCategory: kMPProductCategory,
+        kMPExpProductCouponCode: kMPProductCouponCode,
+        kMPExpProductVariant: kMPProductVariant,
+        kMPExpProductPosition: kMPProductPosition,
+        kMPExpProductTotalAmount: kMPProductTotalAmount
+    };
     
     MParticle* mparticle = MParticle.sharedInstance;
     MPLog* logger = [[MPLog alloc] initWithLogLevel:[MPLog fromRawValue:mparticle.logLevel]];
@@ -317,6 +349,11 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
         
         if ([hashedValue isEqual:zero]) {
             [copyProduct->_beautifiedAttributes removeObjectForKey:key];
+
+            NSString *shortKey = builtInKeys[key];
+            if (shortKey) {
+                [copyProduct withholdBuiltInFieldWithKey:shortKey];
+            }
         }
     }];
     

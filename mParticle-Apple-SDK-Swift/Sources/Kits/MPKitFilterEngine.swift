@@ -128,6 +128,8 @@ public final class MPKitCommerceFilterDecision: NSObject {
     @objc public let filteredCustomAttributes: [String: Any]?
     /// Transaction attribute keys that remain after filtering.
     @objc public let allowedTransactionAttributeKeys: Set<String>?
+    /// Whether the currency filter blocks even the default currency on expanded events.
+    @objc public let currencyIsBlocked: Bool
     /// Whether commerce attribute filters were configured.
     @objc public let hasAttributeFilters: Bool
 
@@ -137,6 +139,7 @@ public final class MPKitCommerceFilterDecision: NSObject {
                      filteredBeautifiedAttributes: [String: Any]? = nil,
                      filteredCustomAttributes: [String: Any]? = nil,
                      allowedTransactionAttributeKeys: Set<String>? = nil,
+                     currencyIsBlocked: Bool = false,
                      hasAttributeFilters: Bool = false) {
         self.shouldFilter = shouldFilter
         self.entityAction = entityAction
@@ -144,6 +147,7 @@ public final class MPKitCommerceFilterDecision: NSObject {
         self.filteredBeautifiedAttributes = filteredBeautifiedAttributes
         self.filteredCustomAttributes = filteredCustomAttributes
         self.allowedTransactionAttributeKeys = allowedTransactionAttributeKeys
+        self.currencyIsBlocked = currencyIsBlocked
         self.hasAttributeFilters = hasAttributeFilters
         super.init()
     }
@@ -328,22 +332,23 @@ public final class MPKitFilterEngine: NSObject {
                                                appFamilyFilter: appFamilyFilters)
         }
 
+        func isAttributeBlocked(_ key: String) -> Bool {
+            isBlocked(hasher.hashString("\(type)\(key)"), by: attributeFilters)
+        }
+
         // An empty result stays empty, never nil: the commerce event rebuilds its beautified
         // attributes from the unfiltered event when they are nil, which would forward every
         // blocked attribute.
         func filtered(_ attributes: [String: Any]?) -> [String: Any]? {
             guard let attributes else { return nil }
             return attributes.reduce(into: [String: Any]()) { result, element in
-                let hash = hasher.hashString("\(type)\(element.key)")
-                if !isBlocked(hash, by: attributeFilters) {
+                if !isAttributeBlocked(element.key) {
                     result[element.key] = element.value
                 }
             }
         }
 
-        let allowedTransactionKeys = Set(transactionAttributes?.keys.filter { key in
-            !isBlocked(hasher.hashString("\(type)\(key)"), by: attributeFilters)
-        } ?? [])
+        let allowedTransactionKeys = Set(transactionAttributes?.keys.filter { !isAttributeBlocked($0) } ?? [])
 
         return MPKitCommerceFilterDecision(
             shouldFilter: false,
@@ -351,6 +356,7 @@ public final class MPKitFilterEngine: NSObject {
             filteredBeautifiedAttributes: filtered(beautifiedAttributes),
             filteredCustomAttributes: filtered(customAttributes),
             allowedTransactionAttributeKeys: allowedTransactionKeys,
+            currencyIsBlocked: isAttributeBlocked("Currency Code"),
             hasAttributeFilters: true
         )
     }
