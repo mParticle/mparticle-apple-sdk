@@ -251,6 +251,41 @@ final class MPKitAdobeTests: XCTestCase {
         session.dataTaskCompletionHandlerParam?(data, URLResponse(), nil)
     }
 
+    /// A failed request's error carries the request URL, whose query holds the user's identities,
+    /// so the kit's error description names the inner error by its domain and code alone.
+    func testCompletionCallback_requestFailed_descriptionOmitsTheRequestURL() throws {
+        let sut = MPIAdobe(session: session)!
+        var completionError: NSError?
+        sut.sendRequest(
+            withMarketingCloudId: "marketingCloudId",
+            advertiserId: "",
+            pushToken: "",
+            organizationId: "organizationId",
+            userIdentities: [NSNumber(value: MPUserIdentity.email.rawValue): "user@example.com"],
+            audienceManagerServer: ""
+        ) { _, _, _, error in
+            completionError = error as NSError?
+        }
+
+        let requestURL = try XCTUnwrap(session.dataTaskRequestParam?.url)
+        XCTAssertTrue(requestURL.absoluteString.contains("example.com"), "The fixture must put the identity in the URL")
+        let transportError = NSError(domain: NSURLErrorDomain,
+                                     code: NSURLErrorNotConnectedToInternet,
+                                     userInfo: [NSURLErrorFailingURLErrorKey: requestURL,
+                                                NSURLErrorFailingURLStringErrorKey: requestURL.absoluteString])
+        session.dataTaskCompletionHandlerParam?(nil, nil, transportError)
+
+        let error = try XCTUnwrap(completionError)
+        let adobeError = try XCTUnwrap(error.userInfo[MPIAdobeErrorKey] as? MPIAdobeError)
+        XCTAssertEqual(adobeError.code, .clientFailedRequestError)
+        XCTAssertEqual(adobeError.innerError as NSError?, transportError, "Callers still get the inner error")
+        for description in [adobeError.description, error.description] {
+            XCTAssertFalse(description.contains("example.com"))
+            XCTAssertFalse(description.contains("d_cid_ic"))
+            XCTAssertTrue(description.contains(NSURLErrorDomain))
+        }
+    }
+
     func testCompletionCallback_topLevelEmptyArray_reportsSerializationError() throws {
         assertSerializationError(forTopLevelJSONObject: [])
     }

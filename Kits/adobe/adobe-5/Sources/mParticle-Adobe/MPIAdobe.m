@@ -75,7 +75,14 @@ static NSString *MPIAdobeHost(NSString *audienceManagerServer) {
     NSMutableString *description = [[NSMutableString alloc] initWithString:@"MPIAdobeError {\n"];
     [description appendFormat:@"  code: %@\n", @(_code)];
     [description appendFormat:@"  message: %@\n", _message];
-    [description appendFormat:@"  inner error: %@\n", _innerError];
+    // The inner error is named by its domain and code alone. A failed request's error carries the
+    // request URL in its userInfo, and that URL's query holds the user's identities; a server
+    // error carries the response body. A description reaches logs, so neither belongs in it.
+    if (_innerError) {
+        [description appendFormat:@"  inner error: %@ %ld\n", _innerError.domain, (long)_innerError.code];
+    } else {
+        [description appendString:@"  inner error: none\n"];
+    }
     [description appendString:@"}"];
     return description;
 }
