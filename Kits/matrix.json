@@ -175,6 +175,42 @@
     ]
   },
   {
+    "name": "braze-18",
+    "local_path": "Kits/braze/braze-18",
+    "podspec": "Kits/braze/braze-18/mParticle-Braze-18.podspec",
+    "dest_repo": "mparticle-apple-integration-braze-18",
+    "schemes": [
+      {
+        "scheme": "mParticle-Braze",
+        "module": "mParticle_Braze",
+        "destination": "iOS"
+      },
+      {
+        "scheme": "mParticle-Braze-tvOS",
+        "module": "mParticle_Braze",
+        "destination": "tvOS"
+      }
+    ]
+  },
+  {
+    "name": "braze-19",
+    "local_path": "Kits/braze/braze-19",
+    "podspec": "Kits/braze/braze-19/mParticle-Braze-19.podspec",
+    "dest_repo": "mparticle-apple-integration-braze-19",
+    "schemes": [
+      {
+        "scheme": "mParticle-Braze",
+        "module": "mParticle_Braze",
+        "destination": "iOS"
+      },
+      {
+        "scheme": "mParticle-Braze-tvOS",
+        "module": "mParticle_Braze",
+        "destination": "tvOS"
+      }
+    ]
+  },
+  {
     "name": "clevertap-7",
     "local_path": "Kits/clevertap/clevertap-7",
     "podspec": "Kits/clevertap/clevertap-7/mParticle-CleverTap-7.podspec",
