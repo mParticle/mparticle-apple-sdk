@@ -116,6 +116,21 @@ final class MPBackendErrorReporterTests: MPBackendWorkflowTestCase {
         XCTAssertEqual(fixture.uploads, 0)
     }
 
+    func testCrashReportIsNotStoredWhileOptedOut() throws {
+        _ = fixture.session()
+        fixture.machine.optOut = true
+
+        var reported: String? = "not called"
+        try onMessageQueue { [self] in
+            reported = fixture.reporter.logCrash(
+                message: "fatal", stackTrace: "frame0", plCrashReport: "REPORT"
+            )
+        }
+
+        XCTAssertNil(reported)
+        XCTAssertTrue(fixture.persistence.savedMessages.isEmpty)
+    }
+
     func testCrashReportWithoutAMessageReportsTheDefaultText() throws {
         var reported: String?
         try onMessageQueue { [self] in

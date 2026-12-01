@@ -45,6 +45,19 @@ final class MPBackendSessionAttributeWriterTests: XCTestCase {
         XCTAssertEqual(updates, 0)
     }
 
+    func testNothingIsStoredWhileOptedOut() {
+        _ = writer.setAttribute(session, key: "Visits", value: NSNumber(value: 2))
+        fixture.machine.optOut = true
+
+        XCTAssertEqual(writer.setAttribute(session, key: "Plan", value: "basic"), .optOut)
+        XCTAssertNil(writer.incrementAttribute(session, key: "Visits", byValue: NSNumber(value: 3)))
+        XCTAssertNil(writer.incrementAttribute(session, key: "Absent", byValue: NSNumber(value: 1)))
+
+        fixture.drainMessageQueue()
+        XCTAssertEqual(session.attributesDictionary as? [String: NSNumber], ["Visits": 2])
+        XCTAssertEqual(updates, 1)
+    }
+
     func testIncrementingAnAbsentAttributeSetsIt() {
         XCTAssertEqual(writer.incrementAttribute(session, key: "Visits", byValue: NSNumber(value: 2)), 2)
 

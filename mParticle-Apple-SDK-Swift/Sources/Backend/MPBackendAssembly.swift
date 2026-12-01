@@ -79,7 +79,8 @@ final class MPBackendAssembly {
         let identities = MPBackendIdentityWriter(state: state, dependencies: dependencies, writer: writer, host: host)
         let errors = MPBackendErrorDependencies(
             maxBytesPerEvent: { MPPersistenceSchemaPRIVATE.maxBytesPerEvent(for: $0) },
-            crashMaxPLReportLength: { host.crashMaxPLReportLength() }
+            crashMaxPLReportLength: { host.crashMaxPLReportLength() },
+            optOut: { host.optOut() }
         )
         let sessionLifecycle = MPBackendSessionLifecycleDependencies(
             automaticSessionTracking: { host.automaticSessionTracking() },

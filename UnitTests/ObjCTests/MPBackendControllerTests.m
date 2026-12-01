@@ -1894,6 +1894,80 @@
     [self waitForExpectationsWithTimeout:DEFAULT_TIMEOUT handler:nil];
 }
 
+- (void)submitWithOptOut:(BOOL)submissionOptOut executeWithOptOut:(BOOL)executionOptOut work:(dispatch_block_t)work {
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    dispatch_queue_t queue = [MParticle messageQueue];
+    dispatch_sync(queue, ^{});
+    BOOL previousOptOut = stateMachine.optOut;
+    @try {
+        dispatch_suspend(queue);
+        @try {
+            // Only change the synchronous flag here, not the queued opt-out notification.
+            stateMachine.optOut = submissionOptOut;
+            work();
+            stateMachine.optOut = executionOptOut;
+        } @finally {
+            dispatch_resume(queue);
+        }
+        dispatch_sync(queue, ^{});
+    } @finally {
+        stateMachine.optOut = previousOptOut;
+    }
+}
+
+- (void)testPublicSessionAttributesSubmittedWhileOptedOutAreDroppedAfterOptIn {
+    MParticle *instance = [MParticle sharedInstance];
+    MPSession *session = [[MPSession alloc] init];
+    session.attributesDictionary[@"existing-counter"] = @4;
+    MPSession *previousSession = instance.stateMachine.currentSession;
+    instance.stateMachine.currentSession = session;
+    @try {
+        [self submitWithOptOut:YES executeWithOptOut:NO work:^{
+            [instance setSessionAttribute:@"new-attribute" value:@"test-value"];
+            XCTAssertEqualObjects([instance incrementSessionAttribute:@"existing-counter" byValue:@3], @0);
+            XCTAssertEqualObjects([instance incrementSessionAttribute:@"new-counter" byValue:@3], @0);
+        }];
+        XCTAssertNil(session.attributesDictionary[@"new-attribute"]);
+        XCTAssertEqualObjects(session.attributesDictionary[@"existing-counter"], @4);
+        XCTAssertNil(session.attributesDictionary[@"new-counter"]);
+    } @finally {
+        instance.stateMachine.currentSession = previousSession;
+    }
+}
+
+- (void)testPublicSessionAttributeRejectedAtExecutionDoesNotLogItsContents {
+    MParticle *instance = [MParticle sharedInstance];
+    MPSession *session = [[MPSession alloc] init];
+    MPSession *previousSession = instance.stateMachine.currentSession;
+    MPILogLevel previousLogLevel = instance.logLevel;
+    void (^previousLogger)(NSString *) = [instance.customLogger copy];
+    NSString *key = @"test-attribute-key";
+    NSString *value = @"test-attribute-value";
+    __block BOOL loggedContents = NO;
+    instance.stateMachine.currentSession = session;
+    @try {
+        instance.logLevel = MPILogLevelError;
+        instance.customLogger = ^(NSString *message) {
+            if ([message containsString:key] || [message containsString:value]) {
+                loggedContents = YES;
+            }
+        };
+        dispatch_block_t submit = ^{
+            [instance setSessionAttribute:key value:value];
+        };
+        [self submitWithOptOut:NO executeWithOptOut:YES work:submit];
+        XCTAssertNil(session.attributesDictionary[key]);
+
+        instance.stateMachine.currentSession = nil;
+        [self submitWithOptOut:NO executeWithOptOut:YES work:submit];
+        XCTAssertFalse(loggedContents);
+    } @finally {
+        instance.customLogger = previousLogger;
+        instance.logLevel = previousLogLevel;
+        instance.stateMachine.currentSession = previousSession;
+    }
+}
+
 - (void)testSessionAttributesAndIncrement {
     MPSession *session = [[MPSession alloc] init];
     [self.backendController setSessionAttribute:session key:@"foo-session-attribute-1" value:@"foo-session-value-1"];
@@ -2282,6 +2356,36 @@
 #endif
 
 #pragma mark Error, Exception, and Crash Handling Tests
+
+- (void)testPublicCrashSubmittedWhileOptedOutIsNotForwardedAfterOptIn {
+    MParticle *instance = [MParticle sharedInstance];
+    id backend = OCMPartialMock(self.backendController);
+    __block BOOL forwarded = NO;
+    OCMStub([backend logCrash:[OCMArg any] stackTrace:[OCMArg any] plCrashReport:[OCMArg any] completionHandler:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+        forwarded = YES;
+    });
+    @try {
+        [self submitWithOptOut:YES executeWithOptOut:NO work:^{
+            [instance logCrash:@"test-crash" stackTrace:nil plCrashReport:@"test-report"];
+        }];
+        XCTAssertFalse(forwarded);
+    } @finally {
+        [backend stopMocking];
+    }
+}
+
+- (void)testCrashDroppedWhileOptedOutReportsOptOut {
+    __block BOOL completed = NO;
+    [self submitWithOptOut:YES executeWithOptOut:YES work:^{
+        [self.backendController logCrash:@"test-crash" stackTrace:nil plCrashReport:@"test-report"
+                       completionHandler:^(NSString * _Nullable message, MPExecStatus status) {
+            XCTAssertEqual(status, MPExecStatusOptOut);
+            XCTAssertNil(message);
+            completed = YES;
+        }];
+    }];
+    XCTAssertTrue(completed);
+}
 
 - (void)testLogCrash {
     dispatch_sync([MParticle messageQueue], ^{

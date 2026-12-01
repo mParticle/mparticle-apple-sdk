@@ -31,7 +31,8 @@ final class MPBackendSessionFixture {
     lazy var errors: MPBackendErrorDependencies = {
         let bag = MPBackendErrorDependencies(
             maxBytesPerEvent: { [unowned self] _ in maxBytesPerEvent },
-            crashMaxPLReportLength: { [unowned self] in crashMaxPLReportLength }
+            crashMaxPLReportLength: { [unowned self] in crashMaxPLReportLength },
+            optOut: { [unowned self] in optOutValue || (replacementStateMachine ?? machine).optOut }
         )
         bag.appImageInfo = { [unowned self] in appImage }
         return bag
