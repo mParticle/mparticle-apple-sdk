@@ -149,6 +149,7 @@ public final class MPRoktKitImplementation: NSObject {
         static let mapping = "placementAttributesMapping"
         static let mappingSource = "map"
         static let mappingDestination = "value"
+        static let consentMapping = "consentMappingSDK"
         static let hashedEmailIdentity = "hashedEmailUserIdentityType"
         static let stripePublishableKey = "stripePublishableKey"
         static let emailSHA256 = "emailsha256"
@@ -172,8 +173,20 @@ public final class MPRoktKitImplementation: NSObject {
     private static let activeInstanceLock = NSLock()
     private static var didRegisterGlobalEvents = false
 
-    @objc public var configuration: [AnyHashable: Any]?
+    @objc public var configuration: [AnyHashable: Any]? {
+        didSet {
+            let previous = consentMappings
+            consentMappings = parsedConsentMappings(configuration?[Constants.consentMapping])
+            // A changed mapping applies now, so clearing it also lifts a $NoTargeting that consent set.
+            if started, !previous.elementsEqual(consentMappings, by: ==) {
+                syncNoTargetingAfterIdentityChange(currentFilteredUser(fallback: nil))
+            }
+        }
+    }
     @objc public private(set) var started = false
+    // GDPR purposes, trimmed and lowercased as core stores them, and the privacy flag each declines.
+    private(set) var consentMappings: [(purpose: String, flag: String)] = []
+    private var reportedConsentMappingProblems: Set<String> = []
 
     // These closures bridge operations that are intentionally kept at the Objective-C boundary:
     // variadic kit logging, the core message queue, and access to the connection-filtered user.
@@ -277,7 +290,8 @@ public final class MPRoktKitImplementation: NSObject {
     }
 
     /// Re-syncs `$NoTargeting` for the user an identity call switched to, from that user's own
-    /// sources: the profile `noTargeting` key and that user's last placement call in this process.
+    /// sources: the profile `noTargeting` key, that user's last placement call in this process and
+    /// that user's mapped GDPR consent.
     /// A callback for a user who is no longer current is ignored; the newer change syncs instead.
     @objc public func syncNoTargetingAfterIdentityChange(_ filteredUser: FilteredMParticleUser?) {
         guard let filteredUser,
@@ -296,8 +310,16 @@ public final class MPRoktKitImplementation: NSObject {
             effectivePrivacyAttributes: sources,
             filteredUser: nil,
             targetUser: user,
+            consentOptedOut: consentPrivacyAttributes(filteredUser)[Constants.noTargeting] != nil,
             recordsPlacementResult: false
         )
+    }
+
+    /// Re-syncs `$NoTargeting` for the current user after a consent change. Without a consent
+    /// mapping consent has no effect on the kit, so nothing is written.
+    @objc public func syncNoTargetingAfterConsentChange() {
+        guard !consentMappings.isEmpty else { return }
+        syncNoTargetingAfterIdentityChange(currentFilteredUser(fallback: nil))
     }
 
     /// Ends the current workspace and removes all workspace- and user-scoped state.
@@ -557,7 +579,7 @@ public final class MPRoktKitImplementation: NSObject {
             mapped: mapped,
             filteredProfile: resolvedUser?.userAttributes,
             filteredUser: resolvedUser
-        )
+        ).merging(consentPrivacyAttributes(resolvedUser)) { _, consent in consent }
         var normalized = Self.applyingPrivacyAttributes(
             effectivePrivacyAttributes,
             to: mapped
@@ -683,10 +705,13 @@ public final class MPRoktKitImplementation: NSObject {
             for (key, value) in claimedPrivacyAttributes where identifyPrivacyAttributes[key]?.lowercased() != "true" {
                 identifyPrivacyAttributes[key] = value
             }
+            let consentUser = self.currentFilteredUser(fallback: nil)
             self.syncNoTargetingAttribute(
                 effectivePrivacyAttributes: identifyPrivacyAttributes,
                 filteredUser: nil,
-                targetUser: identifiedUser
+                targetUser: identifiedUser,
+                consentOptedOut: consentUser?.userId == targetUserID &&
+                    self.consentPrivacyAttributes(consentUser)[Constants.noTargeting] != nil
             )
         }
         let willIdentify: () -> Void = { [weak self] in self?.recordIdentifyFired(preparationSequence) }
@@ -733,10 +758,15 @@ public final class MPRoktKitImplementation: NSObject {
                     filteredProfile: filteredProfile,
                     filteredUser: refreshedUser
                 )
+                let consentPrivacyAttributes = self.consentPrivacyAttributes(refreshedUser)
                 self.syncNoTargetingAttribute(
                     effectivePrivacyAttributes: effectivePrivacyAttributes,
-                    filteredUser: refreshedUser
+                    filteredUser: refreshedUser,
+                    consentOptedOut: consentPrivacyAttributes[Constants.noTargeting] != nil
                 )
+                let requestPrivacyAttributes = effectivePrivacyAttributes.merging(consentPrivacyAttributes) { _, consent in
+                    consent
+                }
 
                 let sentMapped = persistableMapped.merging(roktOnlyMapped) { _, roktOnly in roktOnly }
                 for key in self.blockedAttributeKeys(mapped: sentMapped, filteredProfile: filteredProfile) {
@@ -751,10 +781,10 @@ public final class MPRoktKitImplementation: NSObject {
                     stringProfile[Constants.sandbox] = explicitSandbox
                 }
                 stringProfile = Self.applyingPrivacyAttributes(
-                    effectivePrivacyAttributes,
+                    requestPrivacyAttributes,
                     to: stringProfile
                 )
-                if effectivePrivacyAttributes[Constants.noTargeting]?.lowercased() == "true" {
+                if requestPrivacyAttributes[Constants.noTargeting]?.lowercased() == "true" {
                     stringProfile[Constants.noTargetingUserAttribute] = "true"
                 } else {
                     stringProfile = stringProfile.filter {
@@ -1298,16 +1328,73 @@ public final class MPRoktKitImplementation: NSObject {
         return effectivePrivacyAttributes
     }
 
+    /// Reads the consent mapping setting, a JSON array of `{"map": <GDPR purpose>, "value": <flag>}`
+    /// whose quotes may arrive HTML-escaped. Flag names match in any letter case.
+    private func parsedConsentMappings(_ setting: Any?) -> [(purpose: String, flag: String)] {
+        guard let setting = setting as? String, !setting.isEmpty else { return [] }
+        guard let data = setting.replacingOccurrences(of: "&quot;", with: "\"").data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) else {
+            warnOnce("Rokt consent mapping is invalid and was ignored.")
+            return []
+        }
+        let flags = [Constants.noTargeting, Constants.noFunctional, Constants.doNotShareOrSell]
+        var mappings: [(purpose: String, flag: String)] = []
+        for case let entry as [String: Any] in json as? [Any] ?? [] {
+            guard let map = entry[Constants.mappingSource] as? String,
+                  let value = entry[Constants.mappingDestination] as? String else {
+                continue
+            }
+            let wanted = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let flag = flags.first(where: { $0.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+                warnOnce("Rokt consent mapping value \"\(value)\" is not a privacy flag and was ignored.")
+                continue
+            }
+            let purpose = map.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !purpose.isEmpty {
+                mappings.append((purpose, flag))
+            }
+        }
+        return mappings
+    }
+
+    /// The flags the user's GDPR consent opts out of through the mapping, each `"true"`. A grant or a
+    /// purpose with no decision adds nothing, so consent can only add an opt-out, never lift one.
+    private func consentPrivacyAttributes(_ user: FilteredMParticleUser?) -> [String: String] {
+        // Older cores do not expose consent on the filtered user; consent then adds nothing, rather
+        // than reading the unfiltered user state.
+        guard !consentMappings.isEmpty,
+              let user,
+              user.responds(to: NSSelectorFromString("consentState")),
+              let gdpr = (user.value(forKey: "consentState") as? MPConsentState)?.gdprConsentState() else {
+            return [:]
+        }
+        let declined = Set(gdpr.compactMap { purpose, consent in
+            consent.consented ? nil : purpose.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        })
+        var result: [String: String] = [:]
+        for mapping in consentMappings where declined.contains(mapping.purpose) {
+            result[mapping.flag] = "true"
+        }
+        return result
+    }
+
+    private func warnOnce(_ message: String) {
+        guard reportedConsentMappingProblems.insert(message).inserted else { return }
+        warning(message)
+    }
+
     /// Sets `$NoTargeting` when the effective `noTargeting` is true and removes it otherwise, as web
     /// does, so a tag no source asks for does not stay on the profile.
     private func syncNoTargetingAttribute(
         effectivePrivacyAttributes: [String: String],
         filteredUser: FilteredMParticleUser?,
         targetUser: MParticleUser? = nil,
+        consentOptedOut: Bool = false,
         recordsPlacementResult: Bool = true
     ) {
         let resolvedUser = targetUser ?? identityClient.currentUser
-        let optedOut = effectivePrivacyAttributes[Constants.noTargeting]?.lowercased() == "true"
+        let placementOptedOut = effectivePrivacyAttributes[Constants.noTargeting]?.lowercased() == "true"
+        let optedOut = placementOptedOut || consentOptedOut
         let userID = resolvedUser?.userId ?? filteredUser?.userId
         // Core applies attribute writes later on its queue, so the stored profile can lag behind the
         // kit's own last write. Decide from that write as well, so a queued opposite write never wins.
@@ -1316,8 +1403,9 @@ public final class MPRoktKitImplementation: NSObject {
             preparationQueueLock.lock()
             lastRequested = requestedNoTargetingTagByUserID[userID]
             requestedNoTargetingTagByUserID[userID] = optedOut
+            // Consent is re-read on every sync, so remembering it here would outlive a later grant.
             if recordsPlacementResult {
-                placementNoTargetingByUserID[userID] = optedOut
+                placementNoTargetingByUserID[userID] = placementOptedOut
             }
             preparationQueueLock.unlock()
         }
