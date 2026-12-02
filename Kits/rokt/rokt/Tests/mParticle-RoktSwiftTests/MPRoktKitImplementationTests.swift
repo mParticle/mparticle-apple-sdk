@@ -189,11 +189,27 @@ private final class TestUser: MParticleUser {
 private final class TestFilteredUser: FilteredMParticleUser {
     let testUserID: NSNumber
     let testAttributes: [String: Any]
+    var testConsentState: MPConsentState?
 
-    init(userID: NSNumber = 123, attributes: [String: Any] = [:]) {
+    init(userID: NSNumber = 123, attributes: [String: Any] = [:], consent: [String: Bool]? = nil) {
         testUserID = userID
         testAttributes = attributes
         super.init()
+        setConsent(consent)
+    }
+
+    /// Records each GDPR purpose as consented (true) or declined (false); nil clears consent.
+    func setConsent(_ decisions: [String: Bool]?) {
+        testConsentState = decisions.map { decisions in
+            let state = MPConsentState()
+            for (purpose, consented) in decisions {
+                let consent = MPGDPRConsent()
+                consent.consented = consented
+                consent.timestamp = Date()
+                state.addGDPRConsentState(consent, purpose: purpose)
+            }
+            return state
+        }
     }
 
     override var userId: NSNumber { testUserID }
@@ -201,6 +217,7 @@ private final class TestFilteredUser: FilteredMParticleUser {
         [NSNumber(value: MPIdentity.email.rawValue): "ada@example.com"]
     }
     override var userAttributes: [String: Any] { testAttributes }
+    override var consentState: MPConsentState? { testConsentState }
 }
 
 private final class MockKitAPI: MPKitAPI {
@@ -223,6 +240,23 @@ private final class MockKitAPI: MPKitAPI {
 
     override func removeUserAttribute(_ key: String, for filteredUser: FilteredMParticleUser) {
         removedAttributeKeys.append(key)
+    }
+}
+
+/// Holds the owner and kit API the implementation references only weakly, so it can resolve the
+/// current filtered user as it does in production.
+private final class ConsentFixture {
+    let client = MockRoktSDKClient()
+    let owner = MPKitRokt()
+    let kitAPI: MockKitAPI
+    let implementation: MPRoktKitImplementation
+
+    init(filteredUser: FilteredMParticleUser, identityClient: MPRoktIdentityClient, mapping: String) {
+        kitAPI = MockKitAPI(filteredUser: filteredUser)
+        implementation = MPRoktKitImplementation(roktClient: client, identityClient: identityClient)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        implementation.filterUserAttributes = { attributes, _ in attributes }
+        implementation.configuration = ["consentMappingSDK": mapping]
     }
 }
 
@@ -405,6 +439,277 @@ struct MPRoktKitImplementationTests {
 
         #expect(currentUser.removedAttributeKeys.isEmpty)
         #expect(currentUser.setAttributes.isEmpty)
+    }
+
+    // MARK: - Consent mapping
+
+    private let consentMapping = """
+        [{"map": "targeted_advertising", "value": "noTargeting"},
+         {"map": "functional", "value": "noFunctional"},
+         {"map": "sale_of_data", "value": "doNotShareOrSell"}]
+        """
+
+    private func makeConsentFixture(
+        currentUser: TestUser,
+        filteredUser: TestFilteredUser,
+        identityClient: MockIdentityClient = MockIdentityClient(),
+        mapping: String? = nil
+    ) -> ConsentFixture {
+        identityClient.currentUser = currentUser
+        return ConsentFixture(
+            filteredUser: filteredUser,
+            identityClient: identityClient,
+            mapping: mapping ?? consentMapping
+        )
+    }
+
+    @Test func withoutConsentMappingADeclineChangesNothing() {
+        func run(consent: [String: Bool]?) -> ([String: String]?, TestUser) {
+            let currentUser = TestUser(userID: 7)
+            let filteredUser = TestFilteredUser(userID: 7, consent: consent)
+            let (implementation, client) = makeNoTargetingImplementation(
+                currentUser: currentUser,
+                filteredUser: filteredUser
+            )
+            selectPlacements(implementation, attributes: ["shippingcountry": "US"], filteredUser: filteredUser)
+            implementation.syncNoTargetingAfterConsentChange()
+            return (client.selectedAttributes, currentUser)
+        }
+
+        let (baseline, _) = run(consent: nil)
+        let (declined, declinedUser) = run(consent: ["targeted_advertising": false, "sale_of_data": false])
+
+        #expect(declined != nil)
+        #expect(declined == baseline)
+        #expect(declinedUser.setAttributes.isEmpty)
+        #expect(declinedUser.removedAttributeKeys.isEmpty)
+    }
+
+    @Test func consentMappingParsesPurposesAndFlagsLikeTheWebKit() {
+        let implementation = MPRoktKitImplementation(roktClient: MockRoktSDKClient())
+        var warnings: [String] = []
+        implementation.warningHandler = { warnings.append($0) }
+        let mixed = """
+            [{"map": " Targeted_Advertising ", "value": " NOTARGETING "},
+             {"map": "functional", "value": "unknownFlag"},
+             {"map": "   ", "value": "noFunctional"},
+             {"map": 1, "value": "noFunctional"},
+             {"map": "sale_of_data", "value": ["doNotShareOrSell"]},
+             "not an entry"]
+            """
+
+        implementation.configuration = ["consentMappingSDK": mixed]
+        implementation.configuration = ["consentMappingSDK": mixed]
+
+        #expect(implementation.consentMappings.map { $0.purpose } == ["targeted_advertising"])
+        #expect(implementation.consentMappings.map { $0.flag } == ["noTargeting"])
+        #expect(warnings == ["Rokt consent mapping value \"unknownFlag\" is not a privacy flag and was ignored."])
+
+        implementation.configuration = [
+            "consentMappingSDK": "[{&quot;map&quot;:&quot;Functional&quot;,&quot;value&quot;:&quot;nofunctional&quot;}]"
+        ]
+        #expect(implementation.consentMappings.map { $0.purpose } == ["functional"])
+        #expect(implementation.consentMappings.map { $0.flag } == ["noFunctional"])
+
+        implementation.configuration = ["consentMappingSDK": "[{not json"]
+        implementation.configuration = ["consentMappingSDK": "[{not json"]
+        #expect(implementation.consentMappings.isEmpty)
+        #expect(warnings.count == 2)
+        #expect(warnings.last == "Rokt consent mapping is invalid and was ignored.")
+
+        for setting in [#"{"map": "functional", "value": "noFunctional"}"#, "", 1 as Any, NSNull()] as [Any] {
+            implementation.configuration = ["consentMappingSDK": setting]
+            #expect(implementation.consentMappings.isEmpty)
+        }
+        implementation.configuration = nil
+        #expect(implementation.consentMappings.isEmpty)
+    }
+
+    @Test func declinedMappedPurposesSendTrueFlags() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(
+            userID: 7,
+            consent: ["targeted_advertising": false, "functional": true, "sale_of_data": false]
+        )
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+
+        selectPlacements(fixture.implementation, attributes: ["shippingcountry": "US"], filteredUser: filteredUser)
+
+        #expect(fixture.client.selectedAttributes?["noTargeting"] == "true")
+        #expect(fixture.client.selectedAttributes?["doNotShareOrSell"] == "true")
+        #expect(fixture.client.selectedAttributes?["noFunctional"] == nil)
+        #expect(fixture.client.selectedAttributes?["$NoTargeting"] == "true")
+        // Only the tag is written; the derived flags themselves never reach the profile.
+        #expect(Array(currentUser.setAttributes.keys) == ["$NoTargeting"])
+    }
+
+    @Test func grantedOrUndecidedPurposesAddNoPrivacyKeys() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": true])
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+
+        selectPlacements(fixture.implementation, attributes: ["shippingcountry": "US"], filteredUser: filteredUser)
+
+        for key in ["noTargeting", "noFunctional", "doNotShareOrSell", "$NoTargeting"] {
+            #expect(fixture.client.selectedAttributes?[key] == nil, "\(key) should not have been sent")
+        }
+        #expect(currentUser.setAttributes.isEmpty)
+    }
+
+    @Test func perCallOptOutStaysTrueWhenConsentIsGranted() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(
+            userID: 7,
+            consent: ["targeted_advertising": true, "functional": true, "sale_of_data": true]
+        )
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+
+        selectPlacements(fixture.implementation, attributes: ["noTargeting": "true"], filteredUser: filteredUser)
+
+        #expect(fixture.client.selectedAttributes?["noTargeting"] == "true")
+        #expect(currentUser.storedAttributes["$NoTargeting"] as? String == "true")
+    }
+
+    @Test func anyDeclinedPurposeMappedToAFlagOptsOut() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(
+            userID: 7,
+            consent: ["targeted_advertising": true, "personalisation": false]
+        )
+        let fixture = makeConsentFixture(
+            currentUser: currentUser,
+            filteredUser: filteredUser,
+            mapping: """
+                [{"map": "targeted_advertising", "value": "noTargeting"},
+                 {"map": "personalisation", "value": "noTargeting"}]
+                """
+        )
+
+        selectPlacements(fixture.implementation, attributes: ["shippingcountry": "US"], filteredUser: filteredUser)
+
+        #expect(fixture.client.selectedAttributes?["noTargeting"] == "true")
+    }
+
+    @Test func consentChangeWithoutPlacementSetsThenRemovesNoTargeting() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": false])
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+        #expect(currentUser.storedAttributes["$NoTargeting"] as? String == "true")
+
+        filteredUser.setConsent(["targeted_advertising": true])
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+        #expect(currentUser.storedAttributes["$NoTargeting"] == nil)
+    }
+
+    @Test func changingTheMappingAfterStartAppliesItAndClearingItLiftsTheTag() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": false])
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser, mapping: "[]")
+        fixture.implementation.start()
+
+        fixture.implementation.configuration = ["consentMappingSDK": consentMapping]
+        #expect(currentUser.storedAttributes["$NoTargeting"] as? String == "true")
+
+        fixture.implementation.configuration = [:]
+        #expect(currentUser.storedAttributes["$NoTargeting"] == nil)
+    }
+
+    @Test func mappingSetBeforeStartOrUnchangedWritesNothing() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": false])
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+        fixture.implementation.start()
+
+        fixture.implementation.configuration = ["consentMappingSDK": consentMapping, "accountId": "1"]
+
+        #expect(currentUser.setAttributes.isEmpty)
+        #expect(currentUser.removedAttributeKeys.isEmpty)
+    }
+
+    @Test func consentGrantKeepsNoTargetingWhileProfileNoTargetingIsTrue() {
+        let currentUser = TestUser(userID: 7, attributes: ["noTargeting": "true"])
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": false])
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+        filteredUser.setConsent(["targeted_advertising": true])
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+
+        #expect(currentUser.storedAttributes["$NoTargeting"] as? String == "true")
+        #expect(currentUser.removedAttributeKeys.isEmpty)
+    }
+
+    @Test func identityChangeUsesTheNewUsersOwnConsent() {
+        let identityClient = MockIdentityClient()
+        // The kit's current filtered user still belongs to the previous user, who declined.
+        let fixture = makeConsentFixture(
+            currentUser: TestUser(userID: 7),
+            filteredUser: TestFilteredUser(userID: 7, consent: ["targeted_advertising": false]),
+            identityClient: identityClient
+        )
+
+        let grantedUser = TestUser(userID: 9, attributes: ["$NoTargeting": "true"])
+        identityClient.currentUser = grantedUser
+        fixture.implementation.syncNoTargetingAfterIdentityChange(
+            TestFilteredUser(userID: 9, consent: ["targeted_advertising": true])
+        )
+        #expect(grantedUser.removedAttributeKeys == ["$NoTargeting"])
+
+        let declinedUser = TestUser(userID: 10)
+        identityClient.currentUser = declinedUser
+        fixture.implementation.syncNoTargetingAfterIdentityChange(
+            TestFilteredUser(userID: 10, consent: ["targeted_advertising": false])
+        )
+        #expect(declinedUser.setAttributes["$NoTargeting"] as? String == "true")
+    }
+
+    @Test func repeatedConsentReplayWritesNothingNew() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": false])
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+        #expect(currentUser.setAttributes["$NoTargeting"] as? String == "true")
+        currentUser.setAttributes = [:]
+
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+
+        #expect(currentUser.setAttributes.isEmpty)
+        #expect(currentUser.removedAttributeKeys.isEmpty)
+    }
+
+    @Test func placementTimeDeclineDoesNotOutliveALaterGrant() {
+        let currentUser = TestUser(userID: 7)
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": false])
+        let fixture = makeConsentFixture(currentUser: currentUser, filteredUser: filteredUser)
+        selectPlacements(fixture.implementation, attributes: ["shippingcountry": "US"], filteredUser: filteredUser)
+        #expect(currentUser.storedAttributes["$NoTargeting"] as? String == "true")
+
+        filteredUser.setConsent(["targeted_advertising": true])
+        fixture.implementation.syncNoTargetingAfterConsentChange()
+        #expect(currentUser.storedAttributes["$NoTargeting"] == nil)
+
+        fixture.implementation.syncNoTargetingAfterIdentityChange(filteredUser)
+        #expect(currentUser.storedAttributes["$NoTargeting"] == nil)
+    }
+
+    @Test func placementIdentifyKeepsAConsentDeclinedTag() {
+        let identityClient = DeferredIdentityClient()
+        let user = TestUser(userID: 7, identities: [NSNumber(value: MPIdentity.email.rawValue): "old@example.com"])
+        identityClient.currentUser = user
+        let filteredUser = TestFilteredUser(userID: 7, consent: ["targeted_advertising": false])
+        let fixture = ConsentFixture(filteredUser: filteredUser, identityClient: identityClient, mapping: consentMapping)
+
+        selectPlacements(fixture.implementation, attributes: ["email": "new@example.com"], filteredUser: filteredUser)
+        #expect(user.storedAttributes["$NoTargeting"] as? String == "true")
+        withExtendedLifetime(fixture) {
+            identityClient.complete(user: user)
+        }
+
+        #expect(user.removedAttributeKeys.isEmpty)
+        #expect(user.storedAttributes["$NoTargeting"] as? String == "true")
     }
 
     @Test func mapsConfiguredPlacementAttributes() throws {

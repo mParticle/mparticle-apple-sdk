@@ -203,6 +203,19 @@ static NSDictionary<NSString *, RoktEmbeddedView *> *MPRoktValidEmbeddedViews(NS
     return [self.implementation setWrapperSdk:wrapperSdk version:wrapperSdkVersion];
 }
 
+#pragma mark - Consent
+
+- (BOOL)supportsConsentStateReplay {
+    return YES;
+}
+
+// Core also forwards a state set on a user who is not current, so the kit re-reads the current
+// user's consent instead of applying the state it is handed.
+- (MPKitExecStatus *)setConsentState:(MPConsentState *)state {
+    [self.implementation syncNoTargetingAfterConsentChange];
+    return [[MPKitExecStatus alloc] initWithSDKCode:[[self class] kitCode] returnCode:MPKitReturnCodeSuccess];
+}
+
 #pragma mark - Identity
 
 // $NoTargeting belongs to an MPID, so every identity change re-syncs it for the user it switched to.

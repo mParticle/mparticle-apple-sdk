@@ -154,4 +154,12 @@
     XCTAssertEqual([kit setSession:notASession].returnCode, MPKitReturnCodeSuccess);
 }
 
+- (void)testKitOptsIntoConsentStateReplay {
+    MPKitRokt *kit = [[MPKitRokt alloc] init];
+
+    XCTAssertTrue([kit supportsConsentStateReplay]);
+    XCTAssertEqual([kit setConsentState:[[MPConsentState alloc] init]].returnCode, MPKitReturnCodeSuccess);
+    XCTAssertEqual([kit setConsentState:nil].returnCode, MPKitReturnCodeSuccess);
+}
+
 @end
