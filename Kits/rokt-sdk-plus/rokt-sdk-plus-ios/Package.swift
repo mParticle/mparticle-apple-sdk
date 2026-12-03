@@ -3,7 +3,7 @@
 import Foundation
 import PackageDescription
 
-let version = "9.7.6"
+let version = "9.8.0"
 
 let useLocalVersion = ProcessInfo.processInfo.environment["USE_LOCAL_VERSION"] != nil
 
