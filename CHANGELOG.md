@@ -20,6 +20,82 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.8.0] - 2026-12-03
+
+### Core
+
+#### Fixed
+
+- Withhold filtered commerce fields from kit typed accessors ([#1242](https://github.com/mParticle/mparticle-apple-sdk/pull/1242))
+- Keep pending deletions scoped to each user ([#1243](https://github.com/mParticle/mparticle-apple-sdk/pull/1243))
+- Keep an empty commerce attribute result when all are blocked ([#1241](https://github.com/mParticle/mparticle-apple-sdk/pull/1241))
+- Drop session attributes and crash reports while opted out ([#1240](https://github.com/mParticle/mparticle-apple-sdk/pull/1240))
+- Hold back kits that exclude anonymous users until login ([#1239](https://github.com/mParticle/mparticle-apple-sdk/pull/1239))
+- Apply error message-type filter to logError and logException ([#1223](https://github.com/mParticle/mparticle-apple-sdk/pull/1223))
+
+### Kits
+
+#### Kits
+
+##### Added
+
+- Add Braze 18 and 19 iOS kit tracks ([#1246](https://github.com/mParticle/mparticle-apple-sdk/pull/1246))
+
+#### Adobe
+
+##### Fixed
+
+- Stop logging the failed request URL with identities ([#1244](https://github.com/mParticle/mparticle-apple-sdk/pull/1244))
+
+#### Apptimize
+
+##### Fixed
+
+- Validate server configuration types ([#1222](https://github.com/mParticle/mparticle-apple-sdk/pull/1222))
+
+#### Braze
+
+##### Fixed
+
+- Stop logging notification payloads Braze declines ([#1245](https://github.com/mParticle/mparticle-apple-sdk/pull/1245))
+
+#### Clevertap
+
+##### Fixed
+
+- Switch the CleverTap profile on logout ([#1224](https://github.com/mParticle/mparticle-apple-sdk/pull/1224))
+
+#### Leanplum
+
+##### Fixed
+
+- Move the Leanplum user off a logged-out user ([#1220](https://github.com/mParticle/mparticle-apple-sdk/pull/1220))
+
+#### Localytics
+
+##### Fixed
+
+- Clear customer ID, email and identifiers on logout ([#1225](https://github.com/mParticle/mparticle-apple-sdk/pull/1225))
+
+#### Rokt
+
+##### Added
+
+- Map GDPR consent to privacy flags ([#1249](https://github.com/mParticle/mparticle-apple-sdk/pull/1249))
+
+##### Fixed
+
+- Remove $NoTargeting like web and sync it on identity changes ([#1232](https://github.com/mParticle/mparticle-apple-sdk/pull/1232))
+- Supersede identify privacy syncs per user and privacy key ([#1231](https://github.com/mParticle/mparticle-apple-sdk/pull/1231))
+- Keep paypalpayerid off the user profile ([#1217](https://github.com/mParticle/mparticle-apple-sdk/pull/1217))
+- Exempt privacy attributes from persistence and filters and sync $NoTargeting ([#1216](https://github.com/mParticle/mparticle-apple-sdk/pull/1216))
+
+#### Urbanairship
+
+##### Fixed
+
+- Clear the Airship named user and identifiers on logout ([#1221](https://github.com/mParticle/mparticle-apple-sdk/pull/1221))
+
 ## [9.7.6] - 2026-11-16
 
 ### Core
@@ -2929,7 +3005,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.6...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.0...HEAD
+[9.8.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.6...v9.8.0
 [9.7.6]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.5...v9.7.6
 [9.7.5]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.4...v9.7.5
 [9.7.4]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.3...v9.7.4
