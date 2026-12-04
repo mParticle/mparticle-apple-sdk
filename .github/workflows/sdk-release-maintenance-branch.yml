@@ -37,6 +37,7 @@ jobs:
     name: Perform manual release
     runs-on: macOS-15
     needs: confirm-workstation-branch
+    environment: release
     steps:
       - name: Checkout workstation branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,6 +45,14 @@ jobs:
           fetch-depth: 0
           repository: ${{ github.repository }}
           persist-credentials: false
+
+      # This workflow publishes no binaries; a branch whose Package.swift fetches them needs its own release workflow.
+      - name: Confirm Package.swift builds from source
+        run: |
+          if grep -q 'binaryTarget' Package.swift; then
+            echo "::error::Package.swift declares binary targets, which this workflow does not publish. Use this branch's own release workflow."
+            exit 1
+          fi
 
       - name: Get previous tag for changelog and bump baseline
         id: previous-tag
@@ -101,16 +110,10 @@ jobs:
 
       - name: Validate environment
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.MP_IOS_SDK_S3_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.MP_IOS_SDK_S3_SECRET }}
-          AWS_DEFAULT_REGION: ${{ secrets.MP_IOS_SDK_S3_REGION }}
           BUILD_CERTIFICATE_BASE64: ${{ secrets.MP_IOS_SIGNING_CERTIFICATE_P12 }}
           P12_PASSWORD: ${{ secrets.MP_IOS_SIGNING_CERTIFICATE_PASS }}
           KEYCHAIN_PASSWORD: ${{ secrets.MP_IOS_SIGNING_CERTIFICATE_PASS }}
         run: |
-          env | grep -q '^AWS_ACCESS_KEY_ID=' || (echo "Required environment variable AWS_ACCESS_KEY_ID is not set" && exit 1)
-          env | grep -q '^AWS_SECRET_ACCESS_KEY=' || (echo "Required environment variable AWS_SECRET_ACCESS_KEY is not set" && exit 1)
-          env | grep -q '^AWS_DEFAULT_REGION=' || (echo "Required environment variable AWS_DEFAULT_REGION is not set" && exit 1)
           env | grep -q '^BUILD_CERTIFICATE_BASE64=' || (echo "Required environment variable BUILD_CERTIFICATE_BASE64 is not set" && exit 1)
           env | grep -q '^P12_PASSWORD=' || (echo "Required environment variable P12_PASSWORD is not set" && exit 1)
           env | grep -q '^KEYCHAIN_PASSWORD=' || (echo "Required environment variable KEYCHAIN_PASSWORD is not set" && exit 1)
@@ -120,9 +123,21 @@ jobs:
           git config user.email "developers@mparticle.com"
           git config user.name "mParticle Automation"
 
+      # A short-lived GitHub App token, scoped to this repository, pushes the release branch and opens the PR.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: mparticle-apple-sdk
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Delete existing release branch if present
         env:
-          GH_TOKEN: ${{ secrets.MP_SEMANTIC_RELEASE_BOT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           gh auth setup-git
           # Delete remote branch if it exists (ignore errors if it doesn't)
@@ -239,33 +254,19 @@ jobs:
         run: |
           ./Scripts/update_mapping_versions.sh "${VERSION}"
 
-      - name: Update Package.swift URLs (before building)
-        run: |
-          # Update URLs to point to new version (checksums will be updated after building)
-          sed -i '' "s|https://static.mparticle.com/sdk/ios/v[^/]*/mParticle_Apple_SDK.xcframework.zip|https://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK.xcframework.zip|g" Package.swift
-          sed -i '' "s|https://static.mparticle.com/sdk/ios/v[^/]*/mParticle_Apple_SDK_NoLocation.xcframework.zip|https://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK_NoLocation.xcframework.zip|g" Package.swift
-
       - name: Build framework artifacts
         run: |
           chmod +x ./Scripts/make_artifacts.sh
           chmod +x ./Scripts/xcframework.sh
           ./Scripts/make_artifacts.sh
 
-      - name: Compute checksums and update Package.swift
-        run: |
-          # Compute checksums for the built xcframeworks
-          SDK_CHECKSUM=$(swift package compute-checksum mParticle_Apple_SDK.xcframework.zip)
-          SDK_NOLOCATION_CHECKSUM=$(swift package compute-checksum mParticle_Apple_SDK_NoLocation.xcframework.zip)
-
-          echo "SDK Checksum: $SDK_CHECKSUM"
-          echo "SDK NoLocation Checksum: $SDK_NOLOCATION_CHECKSUM"
-
-          # Update Package.swift with the correct checksums
-          sed -i '' "s/let mParticle_Apple_SDK_Checksum = \"[^\"]*\"/let mParticle_Apple_SDK_Checksum = \"${SDK_CHECKSUM}\"/" Package.swift
-          sed -i '' "s/let mParticle_Apple_SDK_NoLocation_Checksum = \"[^\"]*\"/let mParticle_Apple_SDK_NoLocation_Checksum = \"${SDK_NOLOCATION_CHECKSUM}\"/" Package.swift
-
-          echo "Updated Package.swift:"
-          head -15 Package.swift
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts-v${{ env.VERSION }}
+          path: "*.xcframework.zip"
+          if-no-files-found: error
+          overwrite: true
 
       - name: Commit version changes
         run: |
@@ -273,7 +274,6 @@ jobs:
           git add \
             CHANGELOG.md \
             Framework/Info.plist \
-            Package.swift \
             mParticle-Apple-SDK.podspec \
             mParticle-Apple-SDK/MPConstants.swift \
             mParticle-Apple-SDK/MPIConstants.m \
@@ -284,7 +284,6 @@ jobs:
           Updates version to ${VERSION} in:
           - CHANGELOG.md
           - Framework/Info.plist
-          - Package.swift
           - mParticle-Apple-SDK.podspec
           - mParticle-Apple-SDK/MPConstants.swift
           - mParticle-Apple-SDK/MPIConstants.m
@@ -292,41 +291,23 @@ jobs:
 
       - name: Push release branch
         env:
-          GH_TOKEN: ${{ secrets.MP_SEMANTIC_RELEASE_BOT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           gh auth setup-git
           git push origin chore/release-v${VERSION}
 
-      - name: Upload xcframeworks to S3
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.MP_IOS_SDK_S3_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.MP_IOS_SDK_S3_SECRET }}
-          AWS_DEFAULT_REGION: ${{ secrets.MP_IOS_SDK_S3_REGION }}
-        run: |
-          aws s3 cp mParticle_Apple_SDK.xcframework.zip s3://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK.xcframework.zip
-          aws s3 cp mParticle_Apple_SDK_NoLocation.xcframework.zip s3://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK_NoLocation.xcframework.zip
-
-          echo "Uploaded xcframeworks to S3:"
-          echo "  - s3://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK.xcframework.zip"
-          echo "  - s3://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK_NoLocation.xcframework.zip"
-
       - name: Create Pull Request
         env:
           SAFE_GITHUB_REF_NAME: ${{ github.ref_name }}
-          GH_TOKEN: ${{ secrets.MP_SEMANTIC_RELEASE_BOT }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           PR_BODY="## Release v${VERSION}
 
           This PR contains the version bump and changelog updates for release ${VERSION}.
 
-          ### XCFrameworks uploaded to S3
-          - \`s3://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK.xcframework.zip\`
-          - \`s3://static.mparticle.com/sdk/ios/v${VERSION}/mParticle_Apple_SDK_NoLocation.xcframework.zip\`
-
           ### Files Updated
           - \`CHANGELOG.md\`
           - \`Framework/Info.plist\`
-          - \`Package.swift\`
           - \`mParticle-Apple-SDK.podspec\`
           - \`mParticle-Apple-SDK/MPConstants.swift\`
           - \`mParticle-Apple-SDK/MPIConstants.m\`
@@ -350,34 +331,24 @@ jobs:
           - Select tag: \`v${VERSION}\`
           - Title: \`v${VERSION}\`
           - Copy release notes from CHANGELOG.md
-          - Attach the following artifacts (download from S3 or build locally):
-            - \`mParticle_Apple_SDK.framework.zip\`
+          - Attach the following artifacts (download them from this release workflow run's artifacts, or rebuild them with \`./Scripts/make_artifacts.sh\`):
             - \`mParticle_Apple_SDK.xcframework.zip\`
-            - \`mParticle_Apple_SDK_NoLocation.framework.zip\`
-            - \`mParticle_Apple_SDK_NoLocation.xcframework.zip\`
-            - \`generated-docs.zip\`
+            - \`mParticle_Apple_SDK_Swift.xcframework.zip\`
 
           Or use the GitHub CLI:
           \`\`\`bash
           gh release create v${VERSION} \\
             --title \"v${VERSION}\" \\
             --notes-file <(awk '/^# \\[${VERSION}\\]/{flag=1; next} /^# \\[/{flag=0} flag' CHANGELOG.md) \\
-            mParticle_Apple_SDK.framework.zip \\
             mParticle_Apple_SDK.xcframework.zip \\
-            mParticle_Apple_SDK_NoLocation.framework.zip \\
-            mParticle_Apple_SDK_NoLocation.xcframework.zip \\
-            generated-docs.zip
+            mParticle_Apple_SDK_Swift.xcframework.zip
           \`\`\`
 
           ### 3. Release to CocoaPods
           \`\`\`bash
           COCOAPODS_TRUNK_TOKEN={from 1Password}
           pod trunk push --allow-warnings
-          \`\`\`
-
-          ---
-
-          **Note:** The xcframeworks have already been uploaded to S3 for SPM binary targets."
+          \`\`\`"
 
           gh pr create \
             --base "${SAFE_GITHUB_REF_NAME}" \
