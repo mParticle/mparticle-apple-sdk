@@ -130,8 +130,18 @@ final class MPConnectorSwiftTests: XCTestCase {
     func testBundledCertificatesAreValidBase64() {
         let certificates = MPConnector.defaultPinnedCertificates()
 
-        XCTAssertEqual(certificates.count, 6)
+        XCTAssertEqual(certificates.count, 5)
         XCTAssertTrue(certificates.allSatisfy { Data(base64Encoded: $0) != nil })
+    }
+
+    func testBundledCertificatesAreSelfSignedRoots() throws {
+        for encodedCertificate in MPConnector.defaultPinnedCertificates() {
+            let certificateData = try XCTUnwrap(Data(base64Encoded: encodedCertificate))
+            let certificate = try XCTUnwrap(SecCertificateCreateWithData(nil, certificateData as CFData))
+            let subject = try XCTUnwrap(SecCertificateCopyNormalizedSubjectSequence(certificate) as Data?)
+            let issuer = try XCTUnwrap(SecCertificateCopyNormalizedIssuerSequence(certificate) as Data?)
+            XCTAssertEqual(subject, issuer, "\(SecCertificateCopySubjectSummary(certificate) as String? ?? "")")
+        }
     }
 
     func testInitialBufferCapacityIsCappedAndIgnoresUnknownOrNonPositiveLengths() {
