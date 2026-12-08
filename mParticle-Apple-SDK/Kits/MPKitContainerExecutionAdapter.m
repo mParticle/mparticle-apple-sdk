@@ -1724,7 +1724,13 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
 }
 
 - (BOOL)isActiveAndNotDisabled:(id<MPExtensionKitProtocol>)kitRegister {
-    BOOL active = MPKitIsStarted(kitRegister.wrapperInstance);
+    return [self kitRegister:kitRegister passesGatesWhenActive:MPKitIsStarted(kitRegister.wrapperInstance)];
+}
+
+// The gates isActiveAndNotDisabled: applies before a kit receives anything: the bracket, the consent
+// filter, the anonymous-user exclusion (eau) and disabledKits. active stands in for whether the kit
+// reports itself started, so configureKits: can ask the same gates of a kit it has just launched.
+- (BOOL)kitRegister:(id<MPExtensionKitProtocol>)kitRegister passesGatesWhenActive:(BOOL)active {
     MPBracket *bracket = [self bracketForKit:kitRegister.code];
     MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
     MPKitConfiguration *configuration = self.kitConfigurations[kitRegister.code];
@@ -1745,10 +1751,20 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
 - (void)configureKits:(NSArray<NSDictionary *> *)kitConfigurations {
     MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
     
+    // An applied server response with no kit section clears server-managed kits, just like an empty list.
+    if (MPIsNull(kitConfigurations)) {
+        kitConfigurations = @[];
+    }
     MPILogDebug(@"configureKits - received %lu kit configuration(s) from server", (unsigned long)kitConfigurations.count);
     
-    if (MPIsNull(kitConfigurations) || stateMachine.optOut) {
-        MPILogDebug(@"configureKits - null config or opted out, flushing kits");
+    if (stateMachine.optOut) {
+        // Opt-out alone is temporary, but a server clear must survive it.
+        if (kitConfigurations.count == 0) {
+            dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_FOREVER);
+            self.originalConfig = @[];
+            dispatch_semaphore_signal(kitsSemaphore);
+        }
+        MPILogDebug(@"configureKits - opted out, flushing kits");
         [self flushSerializedKits];
         self.kitsInitialized = YES;
         
@@ -1777,17 +1793,21 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
     NSDictionary *userAttributes = userDefaults[kMPUserAttributeKey];
     NSArray *userIdentities = userDefaults[kMPUserIdentityArrayKey];
     NSArray<NSNumber *> *supportedKits = [self supportedKits];
-    NSArray<id<MPExtensionKitProtocol>> *activeKitsRegistry = [self activeKitsRegistryWhenLocked];
     id<MPExtensionKitProtocol>kitRegister;
     id<MPKitProtocol> kitInstance;
     Class NSStringClass = [NSString class];
     Class NSNumberClass = [NSNumber class];
     Class NSArrayClass = [NSArray class];
     
-    // Adds all currently configured kits to a list
+    // Tear down server-managed kits that the server no longer names, even if a gate currently
+    // keeps them out of the active list. Sideloaded kits are configured locally.
     NSMutableArray<NSNumber *> *deactivateKits = [NSMutableArray array];
-    for (kitRegister in activeKitsRegistry) {
-        [deactivateKits addObject:kitRegister.code];
+    for (kitRegister in [MPKitContainer_PRIVATE registeredKits]) {
+        if (kitRegister.wrapperInstance != nil &&
+            !MPKitIsSideloadedKitCode(kitRegister.code) &&
+            ![deactivateKits containsObject:kitRegister.code]) {
+            [deactivateKits addObject:kitRegister.code];
+        }
     }
     
     // Configure kits according to server instructions
@@ -1795,15 +1815,16 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
         MPKitConfiguration *kitConfiguration = nil;
         
         NSNumber *integrationId = kitConfigurationDictionary[@"id"];
-        
-        // deactivateKits holds the running kits the server did not mention, and everything left in
-        // it is torn down after the loop. This entry mentions integrationId, so it is spared here
-        // rather than at the end of the body: whether its replacement configuration can be parsed
-        // is a separate question, and skipping an unusable entry must not silently stop a kit the
-        // server still wants running. isEqual: rather than isEqualToNumber: because a malformed
-        // entry can carry an id of any type, and only NSNumber answers the latter: raising here
-        // unwinds past the signal below and leaves kitsSemaphore held, so every later kit call
-        // blocks forever rather than failing.
+
+        if (MPKitIsSideloadedKitCode(integrationId)) {
+            MPILogError(@"configureKits - ignoring a server configuration for sideloaded kit code %@: sideloaded kits are configured locally", integrationId);
+            continue;
+        }
+
+        // Remove mentioned server-managed kits from the teardown list before parsing their entries.
+        // An unusable replacement must not stop a kit the server still names. Use isEqual: rather
+        // than isEqualToNumber: because a malformed entry can carry a nonnumeric id. An exception
+        // here would leave kitsSemaphore held.
         if (deactivateKits.count != 0) {
             for (NSUInteger i = 0; i < deactivateKits.count; i++) {
                 if ([deactivateKits[i] isEqual:integrationId]) {
@@ -1811,13 +1832,6 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
                     break;
                 }
             }
-        }
-
-        // The entry is ignored for configuration; the local configuration stands. It has already
-        // spared the kit from the teardown of unmentioned kits above, as before.
-        if (MPKitIsSideloadedKitCode(integrationId)) {
-            MPILogError(@"configureKits - ignoring a server configuration for sideloaded kit code %@: sideloaded kits are configured locally", integrationId);
-            continue;
         }
 
         predicate = [NSPredicate predicateWithFormat:@"SELF == %@", integrationId];
@@ -1903,8 +1917,16 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
                     }
                 }
                 
+                // The stored attributes and identities go only to a kit that every later forward could
+                // reach: the bracket, consent filter, anonymous-user exclusion and disabledKits gates
+                // apply here as they do in activeKitsRegistry. A kit detached above in this pass has no
+                // wrapperInstance and gets nothing. The attribute marker below is written only when
+                // the attributes are sent, so they follow at the first pass that passes the gates.
+                BOOL syncAllowed = kitRegister.wrapperInstance != nil &&
+                    [self kitRegister:kitRegister passesGatesWhenActive:YES];
+
                 NSArray *alreadySynchedUserAttributes = userDefaults[kMPSynchedUserAttributesKey];
-                if (userAttributes && ![alreadySynchedUserAttributes containsObject:integrationId]) {
+                if (syncAllowed && userAttributes && ![alreadySynchedUserAttributes containsObject:integrationId]) {
                     NSMutableArray *synchedUserAttributes = [[NSMutableArray alloc] initWithCapacity:alreadySynchedUserAttributes.count + 1];
                     [synchedUserAttributes addObjectsFromArray:alreadySynchedUserAttributes];
                     [synchedUserAttributes addObject:integrationId];
@@ -1938,7 +1960,7 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
                     }
                 }
                 
-                if (userIdentities && [kitInstance respondsToSelector:@selector(setUserIdentity:identityType:)]) {
+                if (syncAllowed && userIdentities && [kitInstance respondsToSelector:@selector(setUserIdentity:identityType:)]) {
                     for (NSDictionary *userIdentity in userIdentities) {
                         // The array is read back from storage; a malformed entry must not raise here.
                         if (![userIdentity isKindOfClass:[NSDictionary class]]) {

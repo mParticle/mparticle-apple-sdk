@@ -13,6 +13,7 @@
 #import "MPKitExecStatus.h"
 #import "MPKitFilter.h"
 #import "MPEvent.h"
+#import "MPIdentityApi.h"
 #import "MPKitTestClass.h"
 #import "FilteredMParticleUser.h"
 #import "FilteredMPIdentityApiRequest.h"
@@ -61,6 +62,14 @@ static NSDictionary<NSString *, NSString *> *MPOptionalMethodTypes(Protocol *pro
 @interface MParticleUser ()
 
 @property(readwrite) BOOL isLoggedIn;
+- (void)setUserId:(NSNumber *)userId;
+
+@end
+
+@interface MPIdentityApi ()
+
+@property (strong, readwrite, nonnull) MParticleUser *currentUser;
+- (MPNetworkCommunication_PRIVATE *)networkCommunication;
 
 @end
 
@@ -3598,6 +3607,124 @@ static atomic_bool gKitsInitializedBlockReturned;
     [userDefaults removeMPObjectForKey:kMPUserIdentityArrayKey];
 }
 
+- (MPKitRegister *)registerIdentityRecordingKitWithStoredIdentity {
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+    userDefaults[kMPUserIdentityArrayKey] = @[@{@"n":@(MPUserIdentityCustomerId),
+                                                @"i":@"12345",
+                                                @"dfs":MPCurrentEpochInMilliseconds,
+                                                @"f":@NO}];
+    userDefaults[kMPUserAttributeKey] = @{@"Dinosaur":@"T-Rex"};
+    [userDefaults removeMPObjectForKey:kMPSynchedUserAttributesKey];
+
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"IdentityRecordingTest" className:@"MPIdentityRecordingTestKit"];
+    self.identityTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+    return registration;
+}
+
+- (void)removeStoredIdentityAndAttributes {
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+    [userDefaults removeMPObjectForKey:kMPUserIdentityArrayKey];
+    [userDefaults removeMPObjectForKey:kMPUserAttributeKey];
+    [userDefaults removeMPObjectForKey:kMPSynchedUserAttributesKey];
+}
+
+- (void)testConfigureKitsSendsNoStoredUserDataToAKitThatExcludesTheAnonymousUser {
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    BOOL wasLoggedIn = currentUser.isLoggedIn;
+    currentUser.isLoggedIn = NO;
+    MPKitRegister *registration = [self registerIdentityRecordingKitWithStoredIdentity];
+
+    NSArray *includingAnonymous = @[@{@"id":@123459,
+                                      @"as":@{@"appId":@"MyAppId"}}];
+    NSArray *excludingAnonymous = @[@{@"id":@123459,
+                                      @"as":@{@"appId":@"MyAppId"},
+                                      @"eau":@true}];
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:includingAnonymous];
+
+    MPIdentityRecordingTestKit *kit = (MPIdentityRecordingTestKit *)registration.wrapperInstance;
+    XCTAssertNotNil(kit, @"Precondition: the kit holds an instance");
+    kit.receivedIdentities = nil;
+    kit.userAttributes = nil;
+    [MPUserDefaultsConnector.userDefaults removeMPObjectForKey:kMPSynchedUserAttributesKey];
+
+    [kitContainer configureKits:excludingAnonymous];
+
+    XCTAssertEqual(registration.wrapperInstance, kit, @"Precondition: the running instance is kept");
+    XCTAssertNil(kit.receivedIdentities, @"A kit that excludes anonymous users must not receive the anonymous user's identities.");
+    XCTAssertNil(kit.userAttributes, @"The kit must not receive the anonymous user's attributes.");
+    XCTAssertFalse([MPUserDefaultsConnector.userDefaults[kMPSynchedUserAttributesKey] containsObject:@123459],
+                   @"The attributes were not sent, so they must not be marked as sent.");
+
+    // Once the user is logged in the gate opens, and the next pass sends what was held back.
+    currentUser.isLoggedIn = YES;
+    [kitContainer configureKits:excludingAnonymous];
+
+    XCTAssertEqualObjects(kit.receivedIdentities[@(MPUserIdentityCustomerId)], @"12345");
+    XCTAssertEqualObjects(kit.userAttributes, (@{@"Dinosaur":@"T-Rex"}));
+    XCTAssertTrue([MPUserDefaultsConnector.userDefaults[kMPSynchedUserAttributesKey] containsObject:@123459]);
+
+    currentUser.isLoggedIn = wasLoggedIn;
+    [self removeStoredIdentityAndAttributes];
+}
+
+- (void)testConfigureKitsSendsNoStoredUserDataToAKitItDisablesInTheSamePass {
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    BOOL wasLoggedIn = currentUser.isLoggedIn;
+    currentUser.isLoggedIn = YES;
+    MPKitRegister *registration = [self registerIdentityRecordingKitWithStoredIdentity];
+
+    NSArray *configuration = @[@{@"id":@123459,
+                                 @"as":@{@"appId":@"MyAppId"}}];
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:configuration];
+
+    MPIdentityRecordingTestKit *kit = (MPIdentityRecordingTestKit *)registration.wrapperInstance;
+    XCTAssertEqualObjects(kit.receivedIdentities[@(MPUserIdentityCustomerId)], @"12345", @"Precondition: an enabled kit receives the identity");
+
+    kit.receivedIdentities = nil;
+    kitContainer.disabledKits = @[@123459];
+    [kitContainer configureKits:configuration];
+
+    XCTAssertNil(registration.wrapperInstance, @"Precondition: the pass detaches the disabled kit");
+    XCTAssertNil(kit.receivedIdentities, @"A kit detached as disabled must not receive identities in the same pass.");
+
+    kitContainer.disabledKits = nil;
+    currentUser.isLoggedIn = wasLoggedIn;
+    [self removeStoredIdentityAndAttributes];
+}
+
+- (void)testConfigureKitsTearsDownAGatedKitTheServerNoLongerNames {
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    BOOL wasLoggedIn = currentUser.isLoggedIn;
+    currentUser.isLoggedIn = NO;
+    MPKitRegister *registration = [self registerIdentityRecordingKitWithStoredIdentity];
+
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:@[@{@"id":@42, @"as":@{@"appId":@"MyAppId"}},
+                                  @{@"id":@123459, @"as":@{@"appId":@"MyAppId"}}]];
+    [kitContainer configureKits:@[@{@"id":@42, @"as":@{@"appId":@"MyAppId"}},
+                                  @{@"id":@123459, @"as":@{@"appId":@"MyAppId"}, @"eau":@true}]];
+
+    XCTAssertNotNil(registration.wrapperInstance, @"Precondition: the gated kit holds an instance");
+    XCTAssertFalse([[[kitContainer activeKitsRegistry] valueForKey:@"code"] containsObject:@123459],
+                   @"Precondition: the kit is gated for the anonymous user");
+
+    // The server stops naming the kit while it is gated.
+    [kitContainer configureKits:@[@{@"id":@42, @"as":@{@"appId":@"MyAppId"}}]];
+
+    XCTAssertNil(registration.wrapperInstance, @"A kit the server no longer names must be torn down even while it is gated.");
+
+    // Logging in opens the anonymous-user gate, and the removed kit must not come back.
+    currentUser.isLoggedIn = YES;
+    XCTAssertFalse([[[kitContainer activeKitsRegistry] valueForKey:@"code"] containsObject:@123459],
+                   @"A removed kit must not resume receiving data once its gate opens.");
+
+    currentUser.isLoggedIn = wasLoggedIn;
+    [self removeStoredIdentityAndAttributes];
+}
+
 #if TARGET_OS_IOS == 1
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -3948,11 +4075,194 @@ static atomic_bool gKitsInitializedBlockReturned;
     XCTAssertEqualObjects(configuration.filters, [sideloaded getKitFilters]);
     XCTAssertNil(configuration.configuration[@"injected"]);
 
-    // The entry still spares the kit from the teardown of kits the server did not mention: the
-    // register that holds this test's instance keeps it. The predicate names the instance, so the
-    // assertion does not depend on what the class-level registry holds from earlier tests.
+    // The predicate names this test's instance, not any register that an earlier test left behind.
     NSPredicate *predicate = [NSPredicate predicateWithFormat:@"code == %@ AND wrapperInstance == %@", sideloadedCode, sideloadedKit];
     XCTAssertEqual([[[MPKitContainer_PRIVATE registeredKits] filteredSetUsingPredicate:predicate] count], (NSUInteger)1);
+}
+
+- (void)testSameMpidLoginReplayKeepsSideloadedKitStartedAfterServerConfiguration {
+    MParticle *sdk = [MParticle sharedInstance];
+    MPIdentityApi *identity = sdk.identity;
+    MParticleUser *previousUser = identity.currentUser;
+    NSNumber *previousMpid = [MPPersistenceUtilities mpId];
+    BOOL previousOptOut = sdk.stateMachine.optOut;
+    NSNumber *mpid = @10043;
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+    id previousLastIdentifiedDate = [userDefaults mpObjectForKey:kMPLastIdentifiedDate userId:mpid];
+    [self addTeardownBlock:^{
+        [self->kitContainer removeAllSideloadedKits];
+        identity.currentUser = previousUser;
+        [MPPersistenceUtilities setMpid:previousMpid];
+        sdk.stateMachine.optOut = previousOptOut;
+        [userDefaults setMPObject:previousLastIdentifiedDate forKey:kMPLastIdentifiedDate userId:mpid];
+    }];
+    [MPPersistenceUtilities setMpid:mpid];
+    MParticleUser *anonymousUser = [[MParticleUser alloc] init];
+    [anonymousUser setUserId:mpid];
+    identity.currentUser = anonymousUser;
+    sdk.stateMachine.optOut = NO;
+
+    [kitContainer removeAllSideloadedKits];
+    [kitContainer configureKits:@[@{@"id":@42, @"as":@{@"appId":@"MyAppId"}, @"eau":@true}]];
+    NSPredicate *serverKitPredicate = [NSPredicate predicateWithFormat:@"code == %@", @42];
+    id<MPExtensionKitProtocol> serverRegister = [[[MPKitContainer_PRIVATE registeredKits] filteredSetUsingPredicate:serverKitPredicate] anyObject];
+    XCTAssertNil(serverRegister.wrapperInstance);
+
+    MPKitTestClassSideloaded *kit = [[MPKitTestClassSideloaded alloc] init];
+    MPSideloadedKit *sideloaded = [[MPSideloadedKit alloc] initWithKitInstance:kit];
+    [sideloaded addEventTypeFilterWithEventType:MPEventTypeClick];
+    kitContainer.sideloadedKits = @[sideloaded];
+    // Simulate startup reaching local kit initialization after the server config was applied.
+    kitContainer.kitsInitialized = NO;
+    [kitContainer initializeKits];
+
+    NSPredicate *predicate = [NSPredicate predicateWithFormat:@"wrapperInstance == %@", kit];
+    id<MPExtensionKitProtocol> registration = [[[kitContainer activeKitsRegistry] filteredArrayUsingPredicate:predicate] firstObject];
+    MPKitConfiguration *localConfiguration = kitContainer.kitConfigurations[kit.sideloadedKitCode];
+    MPKitConfiguration *serverConfiguration = kitContainer.kitConfigurations[@42];
+    XCTAssertNotNil(registration);
+    XCTAssertNotNil(serverConfiguration);
+    XCTAssertEqualObjects(localConfiguration.filters, [sideloaded getKitFilters]);
+
+    // Stub only the network so the actual login response drives the configuration replay.
+    MPIdentityHTTPSuccessResponse *response = [[MPIdentityHTTPSuccessResponse alloc] init];
+    response.mpid = mpid;
+    response.isLoggedIn = YES;
+    id network = OCMClassMock([MPNetworkCommunication_PRIVATE class]);
+    id identityMock = OCMPartialMock(identity);
+    OCMStub([identityMock networkCommunication]).andReturn(network);
+    OCMStub([(MPNetworkCommunication_PRIVATE *)network login:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+        void (^__unsafe_unretained completion)(MPIdentityHTTPBaseSuccessResponse *, NSError *) = nil;
+        [invocation getArgument:&completion atIndex:3];
+        completion(response, nil);
+    });
+    XCTestExpectation *loginComplete = [self expectationWithDescription:@"Same-MPID login completed"];
+    [identity login:[MPIdentityApiRequest requestWithEmptyUser] completion:^(MPIdentityApiResult *result, NSError *error) {
+        XCTAssertNil(error);
+        XCTAssertEqualObjects(result.user.userId, mpid);
+        XCTAssertTrue(result.user.isLoggedIn);
+        [loginComplete fulfill];
+    }];
+    [self waitForExpectations:@[loginComplete] timeout:DEFAULT_TIMEOUT];
+    [identityMock stopMocking];
+    [network stopMocking];
+    [self waitForKitConfigurationOnMain];
+
+    // Replay rebuilds the server configuration but must not detach or reconfigure the local kit.
+    XCTAssertNotNil(kitContainer.kitConfigurations[@42]);
+    XCTAssertNotEqual(kitContainer.kitConfigurations[@42], serverConfiguration);
+    XCTAssertNotNil(serverRegister.wrapperInstance);
+    XCTAssertEqual(registration.wrapperInstance, kit);
+    XCTAssertEqual(kitContainer.kitConfigurations[kit.sideloadedKitCode], localConfiguration);
+    XCTAssertTrue([[kitContainer activeKitsRegistry] containsObject:registration]);
+}
+
+- (void)waitForKitConfigurationOnMain {
+    XCTestExpectation *applied = [self expectationWithDescription:@"Kit configuration work on the main queue completed"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [applied fulfill]; });
+    [self waitForExpectations:@[applied] timeout:DEFAULT_TIMEOUT];
+}
+
+- (void)applyKitReplayTestConfiguration:(NSDictionary *)configuration fromServer:(BOOL)fromServer {
+    id<MPUserDefaultsConnectorProtocol> connector = (id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init];
+    XCTAssertNotNil([[MPResponseConfig alloc] initWithConfiguration:configuration dataReceivedFromServer:fromServer connector:connector]);
+    [self waitForKitConfigurationOnMain];
+}
+
+- (void)testServerConfigurationWithoutAKitListKeepsRemovedKitInactiveAfterLogin {
+    MParticle *sdk = [MParticle sharedInstance];
+    MPIdentityApi *identity = sdk.identity;
+    MParticleUser *previousUser = identity.currentUser;
+    NSNumber *previousMpid = [MPPersistenceUtilities mpId];
+    BOOL previousOptOut = sdk.stateMachine.optOut;
+    NSNumber *mpid = @10042;
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+    id previousLastIdentifiedDate = [userDefaults mpObjectForKey:kMPLastIdentifiedDate userId:mpid];
+    [self addTeardownBlock:^{
+        [self->kitContainer removeAllSideloadedKits];
+        identity.currentUser = previousUser;
+        [MPPersistenceUtilities setMpid:previousMpid];
+        sdk.stateMachine.optOut = previousOptOut;
+        [userDefaults setMPObject:previousLastIdentifiedDate forKey:kMPLastIdentifiedDate userId:mpid];
+    }];
+    [MPPersistenceUtilities setMpid:mpid];
+    MParticleUser *anonymousUser = [[MParticleUser alloc] init];
+    [anonymousUser setUserId:mpid];
+    identity.currentUser = anonymousUser;
+    sdk.stateMachine.optOut = NO;
+
+    [kitContainer removeAllSideloadedKits];
+    MPKitTestClassSideloaded *localKit = [[MPKitTestClassSideloaded alloc] init];
+    MPSideloadedKit *sideloaded = [[MPSideloadedKit alloc] initWithKitInstance:localKit];
+    [sideloaded addEventTypeFilterWithEventType:MPEventTypeClick];
+    kitContainer.sideloadedKits = @[sideloaded];
+    [kitContainer initializeKits];
+    MPKitConfiguration *localConfiguration = kitContainer.kitConfigurations[localKit.sideloadedKitCode];
+    XCTAssertNotNil(localConfiguration);
+    NSPredicate *localKitPredicate = [NSPredicate predicateWithFormat:@"wrapperInstance == %@", localKit];
+    id<MPExtensionKitProtocol> localRegister = [[[kitContainer activeKitsRegistry] filteredArrayUsingPredicate:localKitPredicate] firstObject];
+    XCTAssertNotNil(localRegister);
+
+    NSArray *serverKits = @[@{@"id": @42, @"as": @{@"appId": @"test-app"}}];
+    [self applyKitReplayTestConfiguration:@{kMPMessageTypeKey: @"ac", kMPRemoteConfigKitsKey: serverKits} fromServer:YES];
+    NSPredicate *serverKitPredicate = [NSPredicate predicateWithFormat:@"code == %@", @42];
+    id<MPExtensionKitProtocol> serverRegister = [[[MPKitContainer_PRIVATE registeredKits] filteredSetUsingPredicate:serverKitPredicate] anyObject];
+    XCTAssertNotNil(serverRegister.wrapperInstance);
+    XCTAssertNotNil([kitContainer launchConfigurationForKitCode:@42]);
+
+    NSDictionary *noKits = @{kMPMessageTypeKey: @"ac"};
+    [self applyKitReplayTestConfiguration:noKits fromServer:NO];
+    XCTAssertNotNil([kitContainer launchConfigurationForKitCode:@42], @"Restoring other settings is not a server update");
+
+    [self applyKitReplayTestConfiguration:noKits fromServer:YES];
+    XCTAssertNil(serverRegister.wrapperInstance);
+    XCTAssertNil([kitContainer launchConfigurationForKitCode:@42]);
+
+    MPIdentityHTTPSuccessResponse *response = [[MPIdentityHTTPSuccessResponse alloc] init];
+    response.mpid = mpid;
+    response.isLoggedIn = YES;
+    id network = OCMClassMock([MPNetworkCommunication_PRIVATE class]);
+    id identityMock = OCMPartialMock(identity);
+    OCMStub([identityMock networkCommunication]).andReturn(network);
+    OCMStub([(MPNetworkCommunication_PRIVATE *)network login:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+        void (^__unsafe_unretained completion)(MPIdentityHTTPBaseSuccessResponse *, NSError *) = nil;
+        [invocation getArgument:&completion atIndex:3];
+        completion(response, nil);
+    });
+
+    XCTestExpectation *loggedIn = [self expectationWithDescription:@"Same-user login completed"];
+    [identity login:[MPIdentityApiRequest requestWithEmptyUser] completion:^(MPIdentityApiResult *result, NSError *error) {
+        XCTAssertNil(error);
+        XCTAssertEqualObjects(result.user.userId, mpid);
+        XCTAssertTrue(result.user.isLoggedIn);
+        [loggedIn fulfill];
+    }];
+    // The login handler queues the replay before it queues the completion, both on main.
+    [self waitForExpectations:@[loggedIn] timeout:DEFAULT_TIMEOUT];
+    [identityMock stopMocking];
+    [network stopMocking];
+
+    XCTAssertNil(serverRegister.wrapperInstance);
+    XCTAssertEqual(localRegister.wrapperInstance, localKit);
+    XCTAssertTrue([[kitContainer activeKitsRegistry] containsObject:localRegister]);
+    XCTAssertEqual(kitContainer.kitConfigurations[localKit.sideloadedKitCode], localConfiguration);
+}
+
+- (void)testEmptyServerKitListClearsReplayConfigurationEvenWhileOptedOut {
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    BOOL previousOptOut = stateMachine.optOut;
+    [self addTeardownBlock:^{ stateMachine.optOut = previousOptOut; }];
+    stateMachine.optOut = NO;
+    [kitContainer configureKits:@[@{@"id": @42, @"as": @{@"appId": @"test-app"}}]];
+    XCTAssertNotNil([kitContainer launchConfigurationForKitCode:@42]);
+
+    stateMachine.optOut = YES;
+    [kitContainer reconfigureKits];
+    [self waitForKitConfigurationOnMain];
+    XCTAssertNotNil([kitContainer launchConfigurationForKitCode:@42], @"Opt-out alone is not a server clear");
+
+    [self applyKitReplayTestConfiguration:@{kMPMessageTypeKey: @"ac", kMPRemoteConfigKitsKey: @[]} fromServer:YES];
+    XCTAssertNil([kitContainer launchConfigurationForKitCode:@42]);
 }
 
 - (void)testCachedServerConfigurationCannotAddressASideloadedKit {
