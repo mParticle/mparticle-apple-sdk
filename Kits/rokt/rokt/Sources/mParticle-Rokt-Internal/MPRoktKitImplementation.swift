@@ -156,15 +156,34 @@ public final class MPRoktKitImplementation: NSObject {
         static let mpid = "mpid"
     }
 
-    /// Attributes Rokt receives with a placement that the kit never writes to the user's profile on
-    /// cores with candidate merge filtering (9.6.0+), so new placement calls do not fan them out to
-    /// the account's other outputs. Any value already stored on the profile by an earlier release, a
-    /// pre-9.6.0 core, or a direct `setUserAttribute` call remains until removed or overwritten by the app.
-    /// Matched in any letter case.
-    static let roktOnlyAttributes: Set<String> = ["paypalpayerid"]
+    /// Payment and order attributes that describe one placement call only. Rokt receives them only
+    /// on the call that passes them with a non-empty value and never from a stored value, so a later
+    /// call that omits one cannot carry an earlier order's value. With core 9.6.0+ the kit does not
+    /// save them to the profile; earlier cores save placement attributes themselves, and there the
+    /// kit also writes the mapped names so the connection filters apply. The kit removes nothing.
+    ///
+    /// Keys match after `normalizedAttributeKey`, so `paymentType`, `payment_type` and
+    /// `Payment-Type` are all `paymenttype`. Any key starting with `paymentserviceprovider` also
+    /// matches. The list is shared with the Android and web kits.
+    static let perCallAttributes: Set<String> = [
+        "paymenttype", "rawpaymenttype", "paymentmethod", "ccbin", "rawccbin", "paymentbinfirst6",
+        "cardtype", "last4", "paypalpayerid", "confirmationref", "confirmationnum",
+        "confirmationnumber", "orderid", "ordernumber", "transactionid", "amount", "totalprice",
+        "subtotal", "tax", "shipping", "discount", "currency", "cartitems", "quantity",
+        "conversiontype"
+    ]
+    static let perCallAttributePrefix = "paymentserviceprovider"
 
-    static func isRoktOnlyAttribute(_ key: String) -> Bool {
-        roktOnlyAttributes.contains(key.lowercased())
+    /// Lowercases `key` and keeps only `a-z`, `0-9` and `.`.
+    static func normalizedAttributeKey(_ key: String) -> String {
+        String(String.UnicodeScalarView(key.lowercased().unicodeScalars.filter { scalar in
+            ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) || scalar == "."
+        }))
+    }
+
+    static func isPerCallAttribute(_ key: String) -> Bool {
+        let normalized = normalizedAttributeKey(key)
+        return perCallAttributes.contains(normalized) || normalized.hasPrefix(perCallAttributePrefix)
     }
 
     // SwiftUI layout construction does not have an MPKitRokt instance, so it resolves the current
@@ -628,10 +647,11 @@ public final class MPRoktKitImplementation: NSObject {
     /// Processing order is deliberately significant:
     /// 1. fire identify for mismatched email identities without waiting for it;
     /// 2. apply dashboard key mapping;
-    /// 3. persist non-empty caller attributes;
+    /// 3. persist non-empty caller attributes, except per-call payment and order keys;
     /// 4. merge the profile and apply connection/data-plan filters;
-    /// 5. warn for caller keys removed by those filters; and
-    /// 6. append identities, MPID, and sandbox after filtering, with caller email values winning.
+    /// 5. warn for caller keys removed by those filters;
+    /// 6. send per-call keys only with this call's values, never stored ones; and
+    /// 7. append identities, MPID, and sandbox after filtering, with caller email values winning.
     func prepareAttributes(
         _ attributes: [String: String],
         filteredUser: FilteredMParticleUser,
@@ -727,17 +747,44 @@ public final class MPRoktKitImplementation: NSObject {
             let callerIdentities = mapped.filter {
                 ($0.key == "email" || $0.key == Constants.emailSHA256) && !$0.value.isEmpty
             }
+            let isPerCallKey = self.perCallKeyMatcher()
             let persistableMapped = mapped.filter {
-                !Self.isReservedKey($0.key) && !Self.isRoktOnlyAttribute($0.key) && !$0.value.isEmpty
+                !Self.isReservedKey($0.key) && !isPerCallKey($0.key) && !$0.value.isEmpty
             }
-            // Filtered and sent to Rokt like the persisted attributes, but never written to the profile.
-            let roktOnlyMapped = mapped.filter {
-                Self.isRoktOnlyAttribute($0.key) && !$0.value.isEmpty
+            // Filtered and sent to Rokt like the persisted attributes, but kept off the profile.
+            let perCallMapped = mapped.filter {
+                isPerCallKey($0.key) && !$0.value.isEmpty
             }
 
-            for (key, value) in persistableMapped {
-                if let kitAPI = self.kitAPI, let currentFilteredUser {
+            // Per-call values Rokt may receive, by name, always taken from this call and never from
+            // the profile. The filtered profile only decides whether each name is allowed.
+            var sendablePerCall = perCallMapped
+            // Core 9.6.0+ merges the call's names exactly, so its filter decision is per exact name.
+            // Earlier cores update an existing attribute under its stored casing, so there a name is
+            // looked up in any case.
+            var matchesStoredCasing = false
+
+            let persist: ([String: String]) -> Void = { attributes in
+                guard let kitAPI = self.kitAPI, let currentFilteredUser else { return }
+                for (key, value) in attributes {
                     kitAPI.setUserAttribute(key, value: value, for: currentFilteredUser)
+                }
+            }
+            persist(persistableMapped)
+            // Cores below 9.6.0 filter only what is stored, and save the caller's raw attributes
+            // themselves. The kit writes the mapped per-call names too, as earlier releases did, so
+            // the connection filters decide on them; the profile read supplies no per-call value.
+            // `paypalpayerid` keeps its earlier rule and is never written by the kit.
+            let prepareStoredProfileRead = {
+                matchesStoredCasing = true
+                persist(perCallMapped.filter {
+                    Self.normalizedAttributeKey($0.key) != "paypalpayerid"
+                })
+                // A raw name differing from a sent name only in case is the same stored attribute.
+                let sentNames = Set(perCallMapped.keys.map { $0.lowercased() })
+                for (key, value) in attributes where isPerCallKey(key) && !value.isEmpty
+                    && !sentNames.contains(key.lowercased()) {
+                    sendablePerCall[key] = value
                 }
             }
 
@@ -768,12 +815,23 @@ public final class MPRoktKitImplementation: NSObject {
                     consent
                 }
 
-                let sentMapped = persistableMapped.merging(roktOnlyMapped) { _, roktOnly in roktOnly }
-                for key in self.blockedAttributeKeys(mapped: sentMapped, filteredProfile: filteredProfile) {
+                let sentMapped = persistableMapped.merging(perCallMapped) { _, perCall in perCall }
+                for key in self.blockedAttributeKeys(
+                    mapped: sentMapped,
+                    filteredProfile: filteredProfile,
+                    ignoringCase: matchesStoredCasing
+                ) {
                     self.warning("attribute \"\(key)\" not forwarded to Rokt — blocked by data filter")
                 }
 
-                var stringProfile = Self.valuesAsStrings(filteredProfile)
+                // Stored per-call values belong to earlier calls, so every per-call key is dropped and
+                // only this call's values are put back, under names the filters kept.
+                var stringProfile = Self.valuesAsStrings(filteredProfile).filter { !isPerCallKey($0.key) }
+                let keptNames = Set(filteredProfile.keys.map { matchesStoredCasing ? $0.lowercased() : $0 })
+                for (key, value) in sendablePerCall
+                    where keptNames.contains(matchesStoredCasing ? key.lowercased() : key) {
+                    stringProfile[key] = value
+                }
                 if let explicitSandbox = Self.extractedSandboxValue(mapped) ?? Self.extractedSandboxValue(attributes) {
                     stringProfile = stringProfile.filter {
                         $0.key.caseInsensitiveCompare(Constants.sandbox) != .orderedSame
@@ -811,7 +869,7 @@ public final class MPRoktKitImplementation: NSObject {
                     clearedPrivacyKeys: optOutCallerKeys,
                     userID: currentFilteredUser.userId
                 )
-                let toFilter = pending.attributes.merging(roktOnlyMapped) { _, roktOnly in roktOnly }
+                let toFilter = pending.attributes.merging(perCallMapped) { _, perCall in perCall }
                 if let filteredProfile = filterUserAttributes(toFilter, currentFilteredUser) {
                     finishPreparation(filteredProfile, currentFilteredUser)
                     self.afterPendingAttributeWrites? {
@@ -825,12 +883,14 @@ public final class MPRoktKitImplementation: NSObject {
                         generation: pending.generation,
                         userID: currentFilteredUser.userId
                     )
+                    prepareStoredProfileRead()
                     self.finishAfterPendingWrites(
                         currentFilteredUser: currentFilteredUser,
                         finishPreparation: finishPreparation
                     )
                 }
             } else {
+                prepareStoredProfileRead()
                 self.finishAfterPendingWrites(
                     currentFilteredUser: currentFilteredUser,
                     finishPreparation: finishPreparation
@@ -933,7 +993,7 @@ public final class MPRoktKitImplementation: NSObject {
     /// The shell schedules this callback behind queued user-attribute writes, then returns to the
     /// main queue before Rokt is invoked. Cores below 9.6.0 already write placement attributes in
     /// `MPRokt.m` and filter them through `FilteredMParticleUser.userAttributes`, so this fallback
-    /// passes the filtered profile unchanged without restoring unchecked Rokt-only values.
+    /// passes the filtered profile without restoring unchecked per-call values.
     private func finishAfterPendingWrites(
         currentFilteredUser: FilteredMParticleUser?,
         finishPreparation: @escaping ([String: Any], FilteredMParticleUser?) -> Void
@@ -1016,37 +1076,78 @@ public final class MPRoktKitImplementation: NSObject {
     ///
     /// Invalid or incomplete mapping configuration is treated as no mapping.
     func mappedAttributes(_ attributes: [String: String]) -> [String: String] {
-        guard let encoded = configuration?[Constants.mapping] as? String else {
-            return attributes
-        }
-        guard let decoded = encoded.removingPercentEncoding,
-              let data = decoded.data(using: .utf8) else {
-            warning("Rokt placement attribute mapping is invalid and was ignored.")
-            return attributes
-        }
-
-        let json: Any
-        do {
-            json = try JSONSerialization.jsonObject(with: data)
-        } catch {
-            warning("Rokt placement attribute mapping is invalid and was ignored.")
-            return attributes
-        }
-        guard let mappings = json as? [[String: Any]] else {
-            warning("Rokt placement attribute mapping is invalid and was ignored.")
+        guard let mappings = placementMappings(warnIfInvalid: true) else {
             return attributes
         }
 
         var result = attributes
         for mapping in mappings {
-            guard let source = mapping[Constants.mappingSource] as? String,
-                  let destination = mapping[Constants.mappingDestination] as? String,
-                  let value = result.removeValue(forKey: source) else {
+            guard let value = result.removeValue(forKey: mapping.source) else {
                 continue
             }
-            result[destination] = value
+            result[mapping.destination] = value
         }
         return result
+    }
+
+    /// The `(map, value)` pairs of the dashboard mapping, or nil when none is configured or it is
+    /// invalid. Entries whose members are not strings are skipped.
+    private func placementMappings(warnIfInvalid: Bool) -> [(source: String, destination: String)]? {
+        guard let encoded = configuration?[Constants.mapping] as? String else {
+            return nil
+        }
+        guard let data = encoded.removingPercentEncoding?.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data),
+              let entries = json as? [[String: Any]] else {
+            if warnIfInvalid {
+                warning("Rokt placement attribute mapping is invalid and was ignored.")
+            }
+            return nil
+        }
+        return entries.compactMap { entry in
+            guard let source = entry[Constants.mappingSource] as? String,
+                  let destination = entry[Constants.mappingDestination] as? String else {
+                return nil
+            }
+            return (source, destination)
+        }
+    }
+
+    /// Matches per-call keys by their own name and by every name the dashboard mapping links to one:
+    /// a per-call key renamed to another name (through any chain of renames), and a caller name
+    /// renamed to a per-call key. Privacy keys and `sandbox` are never per-call.
+    func perCallKeyMatcher() -> (String) -> Bool {
+        let mappings = placementMappings(warnIfInvalid: false) ?? []
+        // Exact alias names, and their normalized forms. A name whose normalized form has no ASCII
+        // letter or digit (`支付`, `支付.方式`) would collide with unrelated names, so it matches by
+        // its exact form only.
+        var aliases: Set<String> = []
+        var normalizedAliases: Set<String> = []
+        let distinctiveForm = { (name: String) -> String? in
+            let normalized = Self.normalizedAttributeKey(name)
+            return normalized.unicodeScalars.contains { $0 != "." } ? normalized : nil
+        }
+        let isLinked = { (name: String) -> Bool in
+            if Self.isPerCallAttribute(name) || aliases.contains(name) {
+                return true
+            }
+            return distinctiveForm(name).map { normalizedAliases.contains($0) } ?? false
+        }
+        var changed = true
+        while changed {
+            changed = false
+            for mapping in mappings where isLinked(mapping.source) != isLinked(mapping.destination) {
+                let alias = isLinked(mapping.source) ? mapping.destination : mapping.source
+                aliases.insert(alias)
+                if let normalized = distinctiveForm(alias) {
+                    normalizedAliases.insert(normalized)
+                }
+                changed = true
+            }
+        }
+        return { key in
+            !Self.isReservedKey(key) && isLinked(key)
+        }
     }
 
     /// Adds filtered user identities and MPID, applies hashed-email precedence, and guarantees a
@@ -1437,10 +1538,12 @@ public final class MPRoktKitImplementation: NSObject {
 
     func blockedAttributeKeys(
         mapped: [String: String],
-        filteredProfile: [String: Any]
+        filteredProfile: [String: Any],
+        ignoringCase: Bool = false
     ) -> [String] {
-        mapped.keys
-            .filter { !Self.isReservedKey($0) && filteredProfile[$0] == nil }
+        let keptNames = Set(filteredProfile.keys.map { ignoringCase ? $0.lowercased() : $0 })
+        return mapped.keys
+            .filter { !Self.isReservedKey($0) && !keptNames.contains(ignoringCase ? $0.lowercased() : $0) }
             .sorted()
     }
 

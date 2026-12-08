@@ -9,15 +9,130 @@
 import Testing
 import SwiftUI
 import ObjectiveC.runtime
+import mParticle_Apple_SDK
 @testable import mParticle_Rokt
 @testable import mParticle_Rokt_Internal
 import Rokt_Widget
 import RoktContracts
 import mParticle_Rokt_Swift
 
+private final class LayoutRoktClient: MPRoktSDKClient {
+    func initialize(tagID: String, sdkVersion: String, kitVersion: String) {}
+    func setCustomBaseURL(_ url: URL) {}
+    func setLogLevel(_ level: RoktLogLevel) {}
+    func setFrameworkType(_ type: RoktFrameworkType) {}
+    func selectPlacements(
+        identifier: String,
+        attributes: [String: String],
+        placements: [String: RoktEmbeddedView]?,
+        config: RoktConfig?,
+        options: RoktPlacementOptions?,
+        onEvent: ((RoktEvent) -> Void)?
+    ) {}
+    func selectShoppableAds(
+        identifier: String,
+        attributes: [String: String],
+        config: RoktConfig?,
+        onEvent: ((RoktEvent) -> Void)?
+    ) {}
+    func registerPaymentExtension(_ paymentExtension: PaymentExtension, config: [String: String]) {}
+    func purchaseFinalized(identifier: String, catalogItemID: String, success: Bool) {}
+    func events(identifier: String, onEvent: ((RoktEvent) -> Void)?) {}
+    func globalEvents(onEvent: @escaping (RoktEvent) -> Void) {}
+    func close() {}
+    func setSession(_ session: RoktSession) {}
+    func getSession() -> RoktSession? { nil }
+    func setSessionID(_ sessionID: String) {}
+    func getSessionID() -> String? { nil }
+    func clearSession() {}
+    func handleURLCallback(_ url: URL) -> Bool { false }
+    func logMParticleAPICall(_ code: String) {}
+}
+
+private final class LayoutIdentityClient: MPRoktIdentityClient {
+    var currentUser: MParticleUser? { nil }
+    func identify(
+        _ request: MPIdentityApiRequest,
+        completion: @escaping (MPIdentityApiResult?, Error?) -> Void
+    ) {}
+}
+
+private final class LayoutProfileUser: FilteredMParticleUser {
+    var stored: [String: Any]
+
+    init(stored: [String: Any]) {
+        self.stored = stored
+        super.init()
+    }
+
+    override var userId: NSNumber { 123 }
+    override var userIdentities: [NSNumber: String] {
+        [NSNumber(value: MPIdentity.email.rawValue): "ada@example.com"]
+    }
+    override var userAttributes: [String: Any] { stored }
+}
+
+private final class LayoutProfileKitAPI: MPKitAPI {
+    let user: LayoutProfileUser
+    var removedKeys: [String] = []
+
+    init(user: LayoutProfileUser) {
+        self.user = user
+        super.init()
+    }
+
+    override func getCurrentUser(withKit kit: any MPKitProtocol) -> FilteredMParticleUser { user }
+
+    override func setUserAttribute(_ key: String, value: Any, for filteredUser: FilteredMParticleUser) {
+        user.stored[key] = value
+    }
+
+    override func removeUserAttribute(_ key: String, for filteredUser: FilteredMParticleUser) {
+        removedKeys.append(key)
+        user.stored.removeValue(forKey: key)
+    }
+}
+
 @Suite(.serialized)
 // swiftlint:disable:next type_name
 struct mParticle_Rokt_SwiftTests {
+
+    // The SwiftUI layout resolves the active kit instance, which only this serialized suite sets.
+    @Test func layoutConfirmationWithoutPaymentTypeDoesNotSendTheEarlierOrdersValue() {
+        let user = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let owner = MPKitRokt()
+        let implementation = MPRoktKitImplementation(
+            roktClient: LayoutRoktClient(),
+            identityClient: LayoutIdentityClient()
+        )
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer { implementation.stop() }
+        implementation.filterUserAttributes = { attributes, user in
+            user.userAttributes.merging(attributes) { _, call in call }
+        }
+
+        var payment: [String: String] = [:]
+        MPRoktKitImplementation.prepareAttributesForLayout(
+            ["paymenttype": "wallet", "confirmationref": "ORDER-1"]
+        ) { attributes, _ in
+            payment = attributes
+        }
+        var confirmation: [String: String] = [:]
+        MPRoktKitImplementation.prepareAttributesForLayout(["confirmationref": "ORDER-2"]) { attributes, _ in
+            confirmation = attributes
+        }
+
+        #expect(payment["paymenttype"] == "wallet")
+        #expect(confirmation["paymenttype"] == nil)
+        #expect(confirmation["confirmationref"] == "ORDER-2")
+        #expect(confirmation["firstname"] == "Ada")
+        #expect(confirmation["email"] == "ada@example.com")
+        #expect(user.stored.keys.sorted() == ["firstname"])
+        withExtendedLifetime(owner) {}
+    }
 
     @MainActor @available(iOS 15, *)
     @Test func testLayoutWithMalformedRoktConfiguration() throws {

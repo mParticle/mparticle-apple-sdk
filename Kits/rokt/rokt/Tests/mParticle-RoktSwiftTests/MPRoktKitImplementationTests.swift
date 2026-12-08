@@ -243,6 +243,111 @@ private final class MockKitAPI: MPKitAPI {
     }
 }
 
+/// A filtered user whose stored profile changes with the kit's writes, as core's does.
+private final class StoredProfileUser: FilteredMParticleUser {
+    var stored: [String: Any]
+
+    init(attributes: [String: Any] = [:]) {
+        stored = attributes
+        super.init()
+    }
+
+    override var userId: NSNumber { 123 }
+    override var userIdentities: [NSNumber: String] {
+        [NSNumber(value: MPIdentity.email.rawValue): "ada@example.com"]
+    }
+    override var userAttributes: [String: Any] { stored }
+}
+
+private final class StoredProfileKitAPI: MPKitAPI {
+    let user: StoredProfileUser
+    var setKeys: [String] = []
+    var removedKeys: [String] = []
+    /// When false, writes are recorded but not yet applied, as when core has them queued.
+    var appliesSets = true
+
+    init(user: StoredProfileUser) {
+        self.user = user
+        super.init()
+    }
+
+    override func getCurrentUser(withKit kit: any MPKitProtocol) -> FilteredMParticleUser { user }
+
+    override func setUserAttribute(_ key: String, value: Any, for filteredUser: FilteredMParticleUser) {
+        setKeys.append(key)
+        guard appliesSets else { return }
+        // Core updates an existing attribute under its stored casing.
+        let storedKey = user.stored.keys.first { $0.caseInsensitiveCompare(key) == .orderedSame } ?? key
+        user.stored[storedKey] = value
+    }
+
+    override func removeUserAttribute(_ key: String, for filteredUser: FilteredMParticleUser) {
+        removedKeys.append(key)
+        user.stored.removeValue(forKey: key)
+    }
+}
+
+/// Runs placements against a stored profile, with core's candidate filter (9.6.0+): the stored
+/// profile with the call's attributes laid over it.
+private final class StoredProfileFixture {
+    let client = MockRoktSDKClient()
+    let owner = MPKitRokt()
+    let user: StoredProfileUser
+    let kitAPI: StoredProfileKitAPI
+    let implementation: MPRoktKitImplementation
+
+    init(stored: [String: Any] = [:], configuration: [AnyHashable: Any]? = nil) {
+        user = StoredProfileUser(attributes: stored)
+        kitAPI = StoredProfileKitAPI(user: user)
+        implementation = MPRoktKitImplementation(roktClient: client, identityClient: MockIdentityClient())
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        implementation.configuration = configuration
+        implementation.filterUserAttributes = { attributes, user in
+            user.userAttributes.merging(attributes) { _, call in call }
+        }
+    }
+
+    /// Pending-write barriers, in order, when `useLegacyCore(deferBarriers: true)`.
+    var barriers: [() -> Void] = []
+
+    /// Makes the fixture behave like a core below 9.6.0, which cannot filter candidates and has
+    /// already written the call's raw attributes to the profile when the kit runs.
+    func useLegacyCore(deferBarriers: Bool = false) {
+        implementation.filterUserAttributes = { _, _ in nil }
+        if deferBarriers {
+            implementation.afterPendingAttributeWrites = { [unowned self] in self.barriers.append($0) }
+        } else {
+            implementation.afterPendingAttributeWrites = { $0() }
+        }
+    }
+
+    func selectPlacements(_ attributes: [String: String]) -> [String: String] {
+        client.selectedAttributes = nil
+        _ = implementation.selectPlacements(
+            identifier: "checkout",
+            attributes: attributes,
+            embeddedViews: nil,
+            config: nil,
+            onEvent: nil,
+            filteredUser: user,
+            options: nil
+        )
+        return client.selectedAttributes ?? [:]
+    }
+
+    func selectShoppableAds(_ attributes: [String: String]) -> [String: String] {
+        client.selectedAttributes = nil
+        _ = implementation.selectShoppableAds(
+            identifier: "checkout",
+            attributes: attributes,
+            config: nil,
+            onEvent: nil,
+            filteredUser: user
+        )
+        return client.selectedAttributes ?? [:]
+    }
+}
+
 /// Holds the owner and kit API the implementation references only weakly, so it can resolve the
 /// current filtered user as it does in production.
 private final class ConsentFixture {
@@ -1012,7 +1117,7 @@ struct MPRoktKitImplementationTests {
         #expect(prepared["PayPalPayerID"] == "PAYERID456")
     }
 
-    @Test func paypalPayerIdIsSentToRoktWhenNoFilterReadsTheProfile() {
+    @Test func paypalPayerIdIsSentOnlyWhenTheCallPassesIt() {
         let implementation = MPRoktKitImplementation(
             roktClient: MockRoktSDKClient(),
             identityClient: DeferredIdentityClient()
@@ -1062,8 +1167,11 @@ struct MPRoktKitImplementationTests {
             prepopulatedPrepared = attributes
         }
 
+        // A payer ID stored by an earlier call belongs to that call's order, so it is not sent. The
+        // kit leaves stored values on the profile.
         #expect(prepopulatedKitAPI.setAttributes.isEmpty)
-        #expect(prepopulatedPrepared["paypalpayerid"] == "STORED_PAYER")
+        #expect(prepopulatedPrepared["paypalpayerid"] == nil)
+        #expect(prepopulatedKitAPI.removedAttributeKeys.isEmpty)
     }
 
     @Test func paypalPayerIdFollowsTheConnectionFilters() {
@@ -1299,7 +1407,7 @@ struct MPRoktKitImplementationTests {
 
         let first = await preparedAttributes(
             implementation,
-            attributes: ["first": "one", "empty": ""],
+            attributes: ["first": "one", "empty": "", "paymenttype": "card"],
             user: user
         )
         let second = await preparedAttributes(
@@ -1315,12 +1423,366 @@ struct MPRoktKitImplementationTests {
 
         #expect(first["first"] == "one")
         #expect(first["empty"] == nil)
+        #expect(first["paymenttype"] == "card")
         #expect(second["first"] == "one")
         #expect(second["second"] == "two")
+        // Per-call keys never enter the pending writes, so the next call cannot pick them up.
+        #expect(second["paymenttype"] == nil)
         #expect(other["first"] == nil)
         #expect(other["second"] == nil)
         #expect(other["other"] == "user")
         #expect(other["mpid"] == "456")
+    }
+
+    // MARK: - Per-call payment and order attributes
+
+    @Test func perCallKeysMatchAfterNormalization() {
+        for key in ["paymenttype", "paymentType", "payment_type", "Payment-Type", "PAYMENT TYPE",
+                    "confirmation_ref", "ConfirmationNumber", "order-id", "Last4", "cc_bin",
+                    "paymentServiceProvider", "payment_service_provider_name", "PayPalPayerID"] {
+            #expect(MPRoktKitImplementation.isPerCallAttribute(key), "\(key) should be per-call")
+        }
+        for key in ["firstname", "email", "shippingcountry", "paymenttypes", "order.id", "lastname",
+                    "billingzipcode", "mpid", "sandbox"] {
+            #expect(!MPRoktKitImplementation.isPerCallAttribute(key), "\(key) should be kept")
+        }
+        #expect(MPRoktKitImplementation.normalizedAttributeKey("Order.Ref_2") == "order.ref2")
+    }
+
+    @Test func mappingToANameWithNoLettersOrDigitsDoesNotWidenThePerCallMatch() throws {
+        let implementation = MPRoktKitImplementation()
+        implementation.configuration = [
+            "placementAttributesMapping": try #require(
+                "[{\"map\":\"payment_type\",\"value\":\"支付\"}]"
+                    .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+            )
+        ]
+        let isPerCallKey = implementation.perCallKeyMatcher()
+
+        #expect(!isPerCallKey("名前"))
+        #expect(isPerCallKey("支付"))
+        #expect(isPerCallKey("payment_type"))
+    }
+
+    @Test func perCallMatchFollowsChainsAndSourcesAndNeverPrivacyKeys() throws {
+        let implementation = MPRoktKitImplementation()
+        let json = """
+        [{"map":"paymenttype","value":"tender"},{"map":"tender","value":"checkout_tender"},\
+        {"map":"pay_method","value":"paymentmethod"},{"map":"orderid","value":"noTargeting"},\
+        {"map":"first_name","value":"firstname"},{"map":"CheckoutTender","value":"store_tender"}]
+        """
+        implementation.configuration = [
+            "placementAttributesMapping": try #require(json.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        ]
+        let isPerCallKey = implementation.perCallKeyMatcher()
+
+        for key in ["tender", "checkout_tender", "Checkout-Tender", "pay_method", "paymentmethod", "store_tender"] {
+            #expect(isPerCallKey(key), "\(key) should be per-call")
+        }
+        for key in ["noTargeting", "first_name", "firstname", "sandbox"] {
+            #expect(!isPerCallKey(key), "\(key) should not be per-call")
+        }
+    }
+
+    @Test func chainedAndLocalizedRenamesOfAPerCallKeyAreNotSavedOrCarried() throws {
+        let json = """
+        [{"map":"paymenttype","value":"tender"},{"map":"tender","value":"checkout_tender"},\
+        {"map":"ccbin","value":"支付"}]
+        """
+        let fixture = StoredProfileFixture(configuration: [
+            "placementAttributesMapping": try #require(json.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+        ])
+
+        let first = fixture.selectPlacements(["paymenttype": "wallet", "ccbin": "411111", "firstname": "Ada"])
+        #expect(first["checkout_tender"] == "wallet")
+        #expect(first["支付"] == "411111")
+        #expect(fixture.kitAPI.setKeys == ["firstname"])
+
+        let second = fixture.selectPlacements([:])
+        #expect(second["checkout_tender"] == nil)
+        #expect(second["支付"] == nil)
+        #expect(second["firstname"] == "Ada")
+    }
+
+    @Test func storedCallerNameMappedOntoAPerCallKeyIsNotSent() throws {
+        let mapping = try #require(
+            "[{\"map\":\"pay_type\",\"value\":\"paymenttype\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        // A core below 9.6.0 saved the caller's raw name on an earlier call.
+        for legacy in [false, true] {
+            let fixture = StoredProfileFixture(
+                stored: ["pay_type": "card", "firstname": "Ada"],
+                configuration: ["placementAttributesMapping": mapping]
+            )
+            if legacy {
+                fixture.useLegacyCore()
+            }
+
+            let prepared = fixture.selectPlacements(["confirmationref": "ORDER-2"])
+
+            #expect(prepared["pay_type"] == nil, "legacy: \(legacy)")
+            #expect(prepared["paymenttype"] == nil, "legacy: \(legacy)")
+            #expect(prepared["firstname"] == "Ada", "legacy: \(legacy)")
+        }
+    }
+
+    @Test func legacyCoreSendsThePaymentTypeWhenTheProfileHoldsItInAnotherCase() {
+        // Core updates the stored `PaymentType` in place, so the profile never gets `paymenttype`.
+        let fixture = StoredProfileFixture(stored: ["PaymentType": "card"])
+        fixture.useLegacyCore()
+        var warnings: [String] = []
+        fixture.implementation.warningHandler = { warnings.append($0) }
+
+        let prepared = fixture.selectPlacements(["paymenttype": "wallet"])
+
+        #expect(prepared["paymenttype"] == "wallet")
+        #expect(prepared["PaymentType"] == nil)
+        #expect(fixture.user.stored["PaymentType"] as? String == "wallet")
+        #expect(warnings.isEmpty)
+    }
+
+    @Test func legacyCoreCaseOnlyRenameSendsOneSpelling() throws {
+        let mapping = try #require(
+            "[{\"map\":\"PaymentType\",\"value\":\"paymenttype\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        // The core saved the caller's `PaymentType`; the kit's `paymenttype` write updates it in place.
+        let fixture = StoredProfileFixture(
+            stored: ["PaymentType": "wallet"],
+            configuration: ["placementAttributesMapping": mapping]
+        )
+        fixture.useLegacyCore()
+
+        let prepared = fixture.selectPlacements(["PaymentType": "wallet"])
+
+        #expect(prepared["paymenttype"] == "wallet")
+        #expect(prepared["PaymentType"] == nil)
+    }
+
+    @Test func candidateFilterRejectingTheCallersSpellingIsNotOverriddenByAStoredSpelling() {
+        // Core 9.6.0+ filters names exactly: here a data plan allows the stored `PayPalPayerID` but
+        // rejects the caller's `paypalpayerid`.
+        let fixture = StoredProfileFixture(stored: ["PayPalPayerID": "STORED_PAYER"])
+        fixture.implementation.filterUserAttributes = { attributes, user in
+            user.userAttributes.merging(attributes) { _, call in call }.filter { $0.key != "paypalpayerid" }
+        }
+
+        let prepared = fixture.selectPlacements(["paypalpayerid": "CALLER_PAYER", "firstname": "Ada"])
+
+        #expect(prepared["paypalpayerid"] == nil)
+        #expect(prepared["PayPalPayerID"] == nil)
+        #expect(prepared["firstname"] == "Ada")
+    }
+
+    @Test func aliasWithoutLettersOrDigitsDoesNotCaptureUnrelatedNames() throws {
+        let mapping = try #require(
+            "[{\"map\":\"ccbin\",\"value\":\"支付.方式\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        let fixture = StoredProfileFixture(
+            stored: ["配送.国家": "JP", "支付.方式": "411111"],
+            configuration: ["placementAttributesMapping": mapping]
+        )
+
+        let prepared = fixture.selectPlacements([:])
+
+        #expect(prepared["配送.国家"] == "JP")
+        #expect(prepared["支付.方式"] == nil)
+    }
+
+    @Test func confirmationWithoutPaymentTypeDoesNotSendTheEarlierOrdersValue() {
+        let fixture = StoredProfileFixture()
+
+        let payment = fixture.selectPlacements([
+            "firstname": "Ada", "paymenttype": "wallet", "confirmationref": "ORDER-1", "amount": "10.00"
+        ])
+        #expect(payment["paymenttype"] == "wallet")
+        #expect(payment["confirmationref"] == "ORDER-1")
+        #expect(payment["amount"] == "10.00")
+        #expect(fixture.kitAPI.setKeys == ["firstname"])
+
+        let confirmation = fixture.selectPlacements(["confirmationref": "ORDER-2"])
+        #expect(confirmation["paymenttype"] == nil)
+        #expect(confirmation["amount"] == nil)
+        #expect(confirmation["confirmationref"] == "ORDER-2")
+        #expect(confirmation["firstname"] == "Ada")
+        #expect(confirmation["email"] == "ada@example.com")
+        #expect(fixture.user.stored.keys.sorted() == ["firstname"])
+        #expect(fixture.kitAPI.removedKeys.isEmpty)
+    }
+
+    @Test func shoppableAdsWithoutPaymentTypeDoesNotSendTheEarlierOrdersValue() {
+        let fixture = StoredProfileFixture()
+
+        _ = fixture.selectShoppableAds(["firstname": "Ada", "paymenttype": "wallet", "ccbin": "411111"])
+        let next = fixture.selectShoppableAds(["confirmationref": "ORDER-2"])
+
+        #expect(next["paymenttype"] == nil)
+        #expect(next["ccbin"] == nil)
+        #expect(next["confirmationref"] == "ORDER-2")
+        #expect(next["firstname"] == "Ada")
+        #expect(next["email"] == "ada@example.com")
+        #expect(fixture.kitAPI.setKeys == ["firstname"])
+    }
+
+    @Test func storedPerCallValuesFromEarlierReleasesAreNotSentAndAreLeftOnTheProfile() {
+        let fixture = StoredProfileFixture(stored: [
+            "firstname": "Ada",
+            "paymenttype": "wallet",
+            "Payment_Type": "card",
+            "ccbin": "411111",
+            "paymentServiceProvider_name": "provider",
+            "confirmationref": "ORDER-1",
+            "currency": "AUD"
+        ])
+
+        let prepared = fixture.selectPlacements(["lastname": "Lovelace"])
+
+        #expect(prepared["firstname"] == "Ada")
+        #expect(prepared["lastname"] == "Lovelace")
+        #expect(prepared["email"] == "ada@example.com")
+        for key in ["paymenttype", "Payment_Type", "ccbin", "paymentServiceProvider_name", "confirmationref",
+                    "currency"] {
+            #expect(prepared[key] == nil, "\(key) should not be sent")
+        }
+        // The profile may hold values the app set for other integrations, so the kit removes nothing.
+        #expect(fixture.kitAPI.removedKeys.isEmpty)
+        #expect(fixture.user.stored["currency"] as? String == "AUD")
+        #expect(fixture.user.stored["paymenttype"] as? String == "wallet")
+        // A second call still does not send them.
+        let next = fixture.selectPlacements([:])
+        #expect(next["paymenttype"] == nil)
+        #expect(next["confirmationref"] == nil)
+        #expect(next["firstname"] == "Ada")
+    }
+
+    @Test func perCallKeyPassedThisCallWinsOverAStoredCopyUnderAnotherSpelling() {
+        let fixture = StoredProfileFixture(stored: ["PaymentType": "card"])
+
+        let prepared = fixture.selectPlacements(["paymenttype": "wallet"])
+
+        #expect(prepared["paymenttype"] == "wallet")
+        #expect(prepared["PaymentType"] == nil)
+        #expect(fixture.kitAPI.setKeys.isEmpty)
+    }
+
+    @Test func emptyPerCallValueIsNotSentAndDoesNotRestoreTheStoredOne() {
+        let fixture = StoredProfileFixture(stored: ["paymenttype": "wallet"])
+
+        let prepared = fixture.selectPlacements(["paymenttype": "", "firstname": "Ada"])
+
+        #expect(prepared["paymenttype"] == nil)
+        #expect(prepared["firstname"] == "Ada")
+        #expect(fixture.kitAPI.setKeys == ["firstname"])
+        #expect(fixture.kitAPI.removedKeys.isEmpty)
+    }
+
+    @Test func perCallKeyMappedToAnotherNameStaysPerCall() throws {
+        let mapping = try #require(
+            "[{\"map\":\"payment_type\",\"value\":\"tender\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        let fixture = StoredProfileFixture(
+            stored: ["tender": "card"],
+            configuration: ["placementAttributesMapping": mapping]
+        )
+
+        let first = fixture.selectPlacements(["payment_type": "wallet", "firstname": "Ada"])
+        #expect(first["tender"] == "wallet")
+        #expect(first["payment_type"] == nil)
+        #expect(fixture.kitAPI.setKeys == ["firstname"])
+
+        let second = fixture.selectPlacements([:])
+        #expect(second["tender"] == nil)
+        #expect(second["firstname"] == "Ada")
+    }
+
+    @Test func legacyCoreFallbackSendsOnlyThisCallsPerCallValues() {
+        // A core below 9.6.0 saves the call's raw attributes itself before the kit reads the
+        // profile, so the profile holds this call's confirmationref and an earlier order's paymenttype.
+        let fixture = StoredProfileFixture(stored: [
+            "firstname": "Ada",
+            "paymenttype": "wallet",
+            "confirmationref": "ORDER-2"
+        ])
+        fixture.useLegacyCore()
+
+        let confirmation = fixture.selectPlacements(["confirmationref": "ORDER-2"])
+
+        #expect(confirmation["confirmationref"] == "ORDER-2")
+        #expect(confirmation["paymenttype"] == nil)
+        #expect(confirmation["firstname"] == "Ada")
+        #expect(confirmation["email"] == "ada@example.com")
+        #expect(fixture.kitAPI.removedKeys.isEmpty)
+    }
+
+    @Test func legacyCoreFallbackSendsThisCallsValueNotAStaleMappedCopy() throws {
+        let mapping = try #require(
+            "[{\"map\":\"PaymentType\",\"value\":\"tender\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        // The core saved the raw name for this call; `tender` still holds an earlier order's value
+        // because the kit's own write is still queued when the profile is read.
+        let fixture = StoredProfileFixture(
+            stored: ["PaymentType": "wallet", "tender": "card"],
+            configuration: ["placementAttributesMapping": mapping]
+        )
+        fixture.kitAPI.appliesSets = false
+        fixture.useLegacyCore()
+
+        let prepared = fixture.selectPlacements(["PaymentType": "wallet"])
+
+        #expect(prepared["tender"] == "wallet")
+        #expect(prepared["PaymentType"] == "wallet")
+        #expect(fixture.kitAPI.setKeys == ["tender"])
+    }
+
+    @Test func legacyCoreFallbackSendsAKeyMappedOntoAPerCallName() throws {
+        let mapping = try #require(
+            "[{\"map\":\"pay_type\",\"value\":\"paymenttype\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        let fixture = StoredProfileFixture(
+            stored: ["pay_type": "wallet"],
+            configuration: ["placementAttributesMapping": mapping]
+        )
+        fixture.useLegacyCore()
+
+        let prepared = fixture.selectPlacements(["pay_type": "wallet"])
+
+        #expect(prepared["paymenttype"] == "wallet")
+    }
+
+    @Test func legacyCoreBackToBackCallsEachSendTheirOwnPaymentValues() {
+        let fixture = StoredProfileFixture()
+        fixture.useLegacyCore(deferBarriers: true)
+
+        // Core saves each call's raw attributes as the call is made, before the kit reads.
+        fixture.user.stored["paymenttype"] = "wallet"
+        _ = fixture.implementation.selectPlacements(
+            identifier: "payment", attributes: ["paymenttype": "wallet"], embeddedViews: nil,
+            config: nil, onEvent: nil, filteredUser: fixture.user, options: nil
+        )
+        fixture.user.stored["paymenttype"] = "card"
+        fixture.user.stored["confirmationref"] = "ORDER-2"
+        _ = fixture.implementation.selectPlacements(
+            identifier: "confirmation", attributes: ["paymenttype": "card", "confirmationref": "ORDER-2"],
+            embeddedViews: nil, config: nil, onEvent: nil, filteredUser: fixture.user, options: nil
+        )
+
+        #expect(fixture.barriers.count == 1)
+        fixture.barriers.removeFirst()()
+        #expect(fixture.client.selectedIdentifier == "payment")
+        #expect(fixture.client.selectedAttributes?["paymenttype"] == "wallet")
+        #expect(fixture.client.selectedAttributes?["confirmationref"] == nil)
+
+        #expect(fixture.barriers.count == 1)
+        fixture.barriers.removeFirst()()
+        #expect(fixture.client.selectedIdentifier == "confirmation")
+        #expect(fixture.client.selectedAttributes?["paymenttype"] == "card")
+        #expect(fixture.client.selectedAttributes?["confirmationref"] == "ORDER-2")
+        #expect(fixture.kitAPI.removedKeys.isEmpty)
     }
 
     @Test func settledPendingWritesAreNotForwardedAgain() async {

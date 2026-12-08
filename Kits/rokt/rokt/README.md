@@ -61,6 +61,31 @@ Malformed dashboard attribute mappings are ignored, while valid mapping entries
 continue to apply. Invalid hashed-email identity settings are treated as
 unconfigured, allowing placement requests to continue.
 
+### Payment and order attributes
+
+Payment and order attributes describe a single placement call. Rokt receives
+them only on the call that passes them with a non-empty value, never from a
+stored copy, so a later call that omits one cannot send an earlier order's value.
+Pass them on every call that needs them.
+
+With core 9.6.0 or later the kit does not save them to the user profile. Older
+cores save placement attributes themselves, and on those the kit also saves the
+mapped names so connection filters still apply. The kit never removes copies
+already on the profile, saved by earlier releases or set by the app. Other
+placement attributes, such as `firstname`, are still saved to the profile and
+sent with later calls.
+
+These keys are matched after lowercasing and removing every character other than
+letters, digits and `.`, so `paymentType`, `payment_type` and `Payment-Type` all
+match: `paymenttype`, `rawpaymenttype`, `paymentmethod`, `ccbin`, `rawccbin`,
+`paymentbinfirst6`, `cardtype`, `last4`, `paypalpayerid`, `confirmationref`,
+`confirmationnum`, `confirmationnumber`, `orderid`, `ordernumber`,
+`transactionid`, `amount`, `totalprice`, `subtotal`, `tax`, `shipping`,
+`discount`, `currency`, `cartitems`, `quantity`, `conversiontype`, and any key
+starting with `paymentserviceprovider`. Names a dashboard mapping links to one of
+these keys are per-call too: a renamed key (through any chain of renames) and a
+caller name renamed to one of them.
+
 ### Shoppable Ads
 
 Shoppable Ads enable in-placement purchases via Apple Pay (or another registered payment extension). Currently we support Stripe as a payment extension, however, if you need support for a different payment provider please reach out to your dedicated account team. The `stripePublishableKey` configured in the mParticle dashboard is automatically forwarded to Rokt — no manual key management needed in code.
