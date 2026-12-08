@@ -394,7 +394,7 @@
 			repositoryURL = "https://github.com/ROKT/rokt-sdk-ios";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 5.4.0;
+				minimumVersion = 5.6.1;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
