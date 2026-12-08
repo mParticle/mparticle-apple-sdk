@@ -302,11 +302,18 @@ static NSString * _apptentiveSignature = nil;
 #pragma mark Events
 
 - (nonnull MPKitExecStatus *)logBaseEvent:(nonnull MPBaseEvent *)event {
-    if ([event isKindOfClass:[MPEvent class]]) {
+    if ([event isKindOfClass:[MPCommerceEvent class]]) {
+        NSArray<MPCommerceEventInstruction *> *instructions = [(MPCommerceEvent *)event expandedInstructions];
+        for (MPCommerceEventInstruction *instruction in instructions) {
+            [self routeEvent:instruction.event];
+        }
+        if (instructions.count > 0) {
+            return [self execStatus:MPKitReturnCodeSuccess];
+        }
+    } else if ([event isKindOfClass:[MPEvent class]]) {
         return [self routeEvent:(MPEvent *)event];
-    } else {
-        return [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceApptentive) returnCode:MPKitReturnCodeUnavailable];
     }
+    return [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceApptentive) returnCode:MPKitReturnCodeUnavailable];
 }
 
 #pragma mark Events
@@ -335,7 +342,7 @@ static NSString * _apptentiveSignature = nil;
         id value = info[key];
         res[key] = value;
         
-        if (self.enableTypeDetection) {
+        if (self.enableTypeDetection && [value isKindOfClass:[NSString class]]) {
             id typedValue = MPKitApptentiveParseValue(value);
             if ([typedValue isKindOfClass:[NSNumber class]]) {
                 if ([typedValue apptentive_isBoolean]) {

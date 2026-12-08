@@ -11,6 +11,18 @@
 #import "MPKitApptentive.h"
 #import "MPKitApptentiveUtils.h"
 
+#import <objc/runtime.h>
+
+#if SWIFT_PACKAGE
+    @import ApptentiveKit;
+#else
+#if __has_include(<ApptentiveKit/ApptentiveKit-Swift.h>)
+    #import <ApptentiveKit/ApptentiveKit-Swift.h>
+#else
+    #import "ApptentiveKit-Swift.h"
+#endif
+#endif
+
 @interface MPKitApptentive() 
 
 - (NSDictionary *)parseEventInfoDictionary:(NSDictionary *)info;
@@ -29,7 +41,125 @@ static NSArray *MPKitApptentiveTestNonStringValues(void) {
     return @[[NSNull null], @42, @YES, @[], @{}];
 }
 
+@interface MPKitApptentiveEngageSpy : NSObject
+@property (nonatomic, strong) NSMutableArray<NSString *> *names;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *dataByName;
+@end
+
+@implementation MPKitApptentiveEngageSpy
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _names = [NSMutableArray array];
+        _dataByName = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (void)engage:(NSString *)name fromViewController:(UIViewController *)viewController {
+    [self.names addObject:name];
+}
+
+- (void)engage:(NSString *)name withCustomData:(NSDictionary *)customData fromViewController:(UIViewController *)viewController {
+    [self.names addObject:name];
+    self.dataByName[name] = customData;
+}
+
+@end
+
+static MPProduct *MPKitApptentiveTestProduct(void) {
+    return [[MPProduct alloc] initWithName:@"Test mug" sku:@"test-mug" quantity:@1 price:@12.50];
+}
+
 @implementation mParticle_ApptentiveTests
+
+// Replace only the vendor entry point, so the real routing and parsing run even against the base.
+// Run on main so the v7 kit completes its engage call before restoring the getter.
+- (void)withEngageSpy:(void (^)(MPKitApptentiveEngageSpy *))test {
+    void (^run)(void) = ^{
+        Method shared = class_getClassMethod([Apptentive class], @selector(shared));
+        XCTAssertTrue(shared != NULL);
+        if (!shared) {
+            return;
+        }
+
+        MPKitApptentiveEngageSpy *spy = [MPKitApptentiveEngageSpy new];
+        IMP replacement = imp_implementationWithBlock(^id(id receiver) {
+            return spy;
+        });
+        IMP original = method_setImplementation(shared, replacement);
+        @try {
+            test(spy);
+        } @finally {
+            method_setImplementation(shared, original);
+            imp_removeBlock(replacement);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        run();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), run);
+    }
+}
+
+- (void)testPurchaseEngagesTotalAndItemOnceEach {
+    [self withEngageSpy:^(MPKitApptentiveEngageSpy *spy) {
+        MPCommerceEvent *purchase = [[MPCommerceEvent alloc] initWithAction:MPCommerceEventActionPurchase
+                                                                    product:MPKitApptentiveTestProduct()];
+        purchase.customAttributes = @{@"source": @"test", @"score": @"42"};
+        MPKitApptentive *kit = [MPKitApptentive new];
+        kit.enableTypeDetection = YES;
+        MPKitExecStatus *status = [kit logBaseEvent:purchase];
+
+        NSString *item = @"eCommerce - purchase - Item";
+        NSString *total = @"eCommerce - purchase - Total";
+        XCTAssertEqual(status.returnCode, MPKitReturnCodeSuccess);
+        XCTAssertEqualObjects([spy.names sortedArrayUsingSelector:@selector(compare:)], (@[item, total]));
+        XCTAssertEqualObjects(spy.dataByName[item][@"source"], @"test");
+        NSDictionary *totalData = spy.dataByName[total];
+        XCTAssertEqualObjects(totalData[@"source"], @"test");
+        id productCount = totalData[@"Product Count"];
+        XCTAssertTrue([productCount isKindOfClass:[NSNumber class]]);
+        XCTAssertEqualObjects(productCount, @1);
+        XCTAssertNil(totalData[@"Product Count_number"]);
+        XCTAssertEqualObjects(totalData[@"score"], @"42");
+        XCTAssertEqualObjects(totalData[@"score_number"], @42);
+    }];
+}
+
+- (void)testAddToCartEngagesOnlyItem {
+    [self withEngageSpy:^(MPKitApptentiveEngageSpy *spy) {
+        MPCommerceEvent *cart = [[MPCommerceEvent alloc] initWithAction:MPCommerceEventActionAddToCart
+                                                                product:MPKitApptentiveTestProduct()];
+        MPKitExecStatus *status = [[MPKitApptentive new] logBaseEvent:cart];
+        XCTAssertEqual(status.returnCode, MPKitReturnCodeSuccess);
+        XCTAssertEqualObjects(spy.names, (@[@"eCommerce - add_to_cart - Item"]));
+    }];
+}
+
+- (void)testCommerceWithoutInstructionsIsUnavailable {
+    [self withEngageSpy:^(MPKitApptentiveEngageSpy *spy) {
+        MPCommerceEvent *emptyCart = [[MPCommerceEvent alloc] initWithAction:MPCommerceEventActionAddToCart product:nil];
+        MPKitExecStatus *status = [[MPKitApptentive new] logBaseEvent:emptyCart];
+        XCTAssertEqual(status.returnCode, MPKitReturnCodeUnavailable);
+        XCTAssertEqual(spy.names.count, 0u);
+    }];
+}
+
+- (void)testCustomEventAndScreenViewStillEngage {
+    [self withEngageSpy:^(MPKitApptentiveEngageSpy *spy) {
+        MPKitApptentive *kit = [MPKitApptentive new];
+        MPEvent *custom = [[MPEvent alloc] initWithName:@"Test Custom Event" type:MPEventTypeOther];
+        custom.customAttributes = @{@"source": @"test"};
+        MPEvent *screen = [[MPEvent alloc] initWithName:@"Test Screen" type:MPEventTypeNavigation];
+        XCTAssertEqual([kit logBaseEvent:custom].returnCode, MPKitReturnCodeSuccess);
+        XCTAssertEqual([kit logScreen:screen].returnCode, MPKitReturnCodeSuccess);
+        XCTAssertEqualObjects(spy.names, (@[@"Test Custom Event", @"Test Screen"]));
+        XCTAssertEqualObjects(spy.dataByName[@"Test Custom Event"], (@{@"source": @"test"}));
+        XCTAssertNil(spy.dataByName[@"Test Screen"]);
+    }];
+}
 
 - (void)testMPKitApptentiveParseEventInfo {
     NSDictionary *data = @{
