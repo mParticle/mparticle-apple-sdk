@@ -20,6 +20,22 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.8.1] - 2026-12-08
+
+### Core
+
+#### Fixed
+
+- Stop pinning the expired ISRG Root X2 cross-signed certificate ([#1259](https://github.com/mParticle/mparticle-apple-sdk/pull/1259))
+
+### Kits
+
+#### Rokt-sdk-plus
+
+##### Fixed
+
+- Require Rokt iOS SDK 5.6.1 in the Rokt kit and SDK+
+
 ## [9.8.0] - 2026-12-03
 
 ### Core
@@ -3005,7 +3021,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.0...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.1...HEAD
+[9.8.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.0...v9.8.1
 [9.8.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.6...v9.8.0
 [9.7.6]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.5...v9.7.6
 [9.7.5]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.4...v9.7.5
