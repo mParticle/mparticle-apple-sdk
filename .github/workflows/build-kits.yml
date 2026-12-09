@@ -13,7 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
-      pod-matrix: ${{ steps.set.outputs.pod-matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,57 +20,7 @@ jobs:
           sparse-checkout: Kits/matrix.json
           sparse-checkout-cone-mode: false
       - id: set
-        run: |
-          echo "matrix=$(jq -c . Kits/matrix.json)" >> "$GITHUB_OUTPUT"
-          echo "pod-matrix=$(jq -c '[.[] | select(.podspec)]' Kits/matrix.json)" >> "$GITHUB_OUTPUT"
-
-  pod-lint-kits:
-    name: Pod Lint ${{ matrix.kit.name }}
-    needs: load-matrix
-    runs-on: macos-15
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        kit: ${{ fromJson(needs.load-matrix.outputs.pod-matrix) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
-        with:
-          xcode-version: "26.2"
-      - name: Compute weekly cache key
-        run: echo "CACHE_WEEK=$(date +%G-W%V)" >> "$GITHUB_ENV"
-      - name: Cache CocoaPods sources
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cocoapods
-            ~/Library/Caches/CocoaPods
-          # "::" terminates the kit name unambiguously — restore-keys is a plain
-          # string-prefix match, and kit names share hyphens (e.g. "rokt" is a
-          # literal prefix of "rokt-sdk-plus-ios"), so a plain "-" boundary lets
-          # a small kit's cache miss restore a much bigger kit's cache instead.
-          key: cocoapods-${{ runner.os }}-${{ matrix.kit.name }}::${{ env.CACHE_WEEK }}-${{ hashFiles(format('{0}/*.podspec', matrix.kit.local_path)) }}
-          restore-keys: |
-            cocoapods-${{ runner.os }}-${{ matrix.kit.name }}::${{ env.CACHE_WEEK }}-
-            cocoapods-${{ runner.os }}-${{ matrix.kit.name }}::
-      - name: Pod Lib Lint
-        run: |
-          echo "Linting: ${{ matrix.kit.podspec }}"
-          INCLUDES="mParticle-Apple-SDK-Swift.podspec,mParticle-Apple-SDK-ObjC.podspec,mParticle-Apple-SDK.podspec"
-          if [ -n "${{ matrix.kit.pod_lint_include_podspecs }}" ]; then
-            INCLUDES="${INCLUDES},${{ matrix.kit.pod_lint_include_podspecs }}"
-          fi
-          INCLUDES="{${INCLUDES}}"
-          for attempt in 1 2 3; do
-            pod lib lint "${{ matrix.kit.podspec }}" \
-              --allow-warnings \
-              --include-podspecs="$INCLUDES" \
-              && break
-            [ $attempt -lt 3 ] && echo "Attempt $attempt failed, retrying in 60s..." && sleep 60 || exit 1
-          done
+        run: echo "matrix=$(jq -c . Kits/matrix.json)" >> "$GITHUB_OUTPUT"
 
   build-kits:
     name: Build ${{ matrix.kit.name }}

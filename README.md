@@ -18,13 +18,13 @@ read the [docs](https://docs.mparticle.com/developers/sdk/ios/) or contact us at
 
 This document will help you:
 
-- Install the mParticle SDK using [Swift Package Manager](https://github.com/apple/swift-package-manager) or [CocoaPods](https://cocoapods.org/?q=mparticle)
+- Install the latest mParticle SDK with [Swift Package Manager](#swift-package-manager) or use [CocoaPods](#cocoapods) for previously published versions
 - Add any desired [kits](#currently-supported-kits)
 - Initialize the mParticle SDK
 
 ## Get the SDK
 
-The mParticle-Apple-SDK is available via [Swift Package Manager](https://github.com/apple/swift-package-manager) or [CocoaPods](https://cocoapods.org/?q=mparticle). Follow the instructions below based on your preference.
+Use [Swift Package Manager](#swift-package-manager) for the latest core SDK and kits. New releases do not publish to [CocoaPods Trunk](https://cocoapods.org/?q=mparticle).
 
 #### Swift Package Manager
 
@@ -49,7 +49,7 @@ Then add the `mParticle-BranchMetrics` and `mParticle-Braze` products to your ap
 
 #### CocoaPods
 
-To integrate the SDK using CocoaPods, specify it in your [Podfile](https://guides.cocoapods.org/syntax/podfile.html):
+These examples apply only to versions already published to CocoaPods Trunk. Check that compatible versions of the core SDK and each kit are available on Trunk before updating your [Podfile](https://guides.cocoapods.org/syntax/podfile.html).
 
 ```ruby
 target '<Your Target>' do
@@ -93,7 +93,7 @@ You can read detailed instructions for including the Crash Reporter at its repos
 
 Several integrations require additional client-side add-on libraries called "kits." Some kits embed other SDKs, others just contain a bit of additional functionality. Kits are designed to feel just like server-side integrations; you enable, disable, filter, sample, and otherwise tweak kits completely from the mParticle platform UI. The Core SDK will detect kits at runtime, but you need to add them as dependencies to your app.
 
-Each supported kit is released from this monorepo as a version-tracked mirror repository. Choose the track that matches the major version of the partner SDK you want to integrate.
+Each supported kit is released from this monorepo as a version-tracked mirror repository. Choose the track that matches the major version of the partner SDK you want to integrate. The CocoaPods column applies only to previously published versions.
 
 | Kit Track                          | Repository                                                                                                                                                             | CocoaPods | Swift Package Manager |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------: | :-------------------: |
@@ -132,7 +132,7 @@ Each supported kit is released from this monorepo as a version-tracked mirror re
 | Urban Airship 19                   | [mparticle-apple-integration-urbanairship-19](https://github.com/mparticle-integrations/mparticle-apple-integration-urbanairship-19)                                   |     ✓     |           ✓           |
 | Urban Airship 20                   | [mparticle-apple-integration-urbanairship-20](https://github.com/mparticle-integrations/mparticle-apple-integration-urbanairship-20)                                   |     ✓     |           ✓           |
 
-For CocoaPods, use the pod name exposed by the kit track repository's podspec, such as `mParticle-Braze-14`, `mParticle-BranchMetrics-3`, or `mParticle-Rokt`. For Swift Package Manager, add the matching repository URL above and choose the library product it exports.
+For new kit releases, add the matching repository URL above in Swift Package Manager and choose the library product it exports. For a legacy CocoaPods install, use the published pod name, such as `mParticle-Braze-14`, `mParticle-BranchMetrics-3`, or `mParticle-Rokt`.
 
 ## Initialize the SDK
 
@@ -167,7 +167,7 @@ func application(_ application: UIApplication, didFinishLaunchingWithOptions lau
 
 #### Objective-C
 
-For apps supporting iOS 15.6+ and tvOS 15.6+, Apple recommends using the import syntax for **modules** or **semantic import**. However, if you prefer the traditional CocoaPods and static libraries delivery mechanism, that is fully supported as well.
+For apps supporting iOS 15.6+ and tvOS 15.6+, Apple recommends using the import syntax for **modules** or **semantic import**.
 
 If you are using mParticle as a framework, your import statement will be as follows:
 
@@ -177,7 +177,7 @@ If you are using mParticle as a framework, your import statement will be as foll
 
 ```
 
-Otherwise, for CocoaPods without `use_frameworks!`, you can use either of these statements:
+For an existing CocoaPods install without `use_frameworks!`, you can use either of these statements:
 
 ```objective-c
 #import <mParticle-Apple-SDK/mParticle.h>

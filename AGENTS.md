@@ -55,8 +55,8 @@ mistake to make.
 - `MParticle/Sources/` is the small Swift umbrella that _is_ the consumer-facing SwiftPM product and
   the pod named `mParticle-Apple-SDK`.
 - `mParticle-Apple-SDK-Swift/Sources/` is internal Swift components: pod
-  `mParticle-Apple-SDK-Swift`. Release publishes it before the Objective-C core and Swift umbrella
-  pods so their exact-version dependencies can resolve (see `RELEASE.md`).
+  `mParticle-Apple-SDK-Swift`. The podspecs retain exact-version dependencies for CocoaPods
+  compatibility. New releases do not publish to CocoaPods Trunk (see `RELEASE.md`).
 - `mParticle-Apple-SDK.xcodeproj` is the Xcode framework build, and the one CI compiles in the
   build, analyze and unit-test jobs.
 
@@ -72,7 +72,7 @@ mistake to make.
 - Objective-C unit tests:
   `xcodebuild -project mParticle-Apple-SDK.xcodeproj -scheme mParticle-Apple-SDK -destination "id=$SIMULATOR_UDID" test`
 - Swift unit tests: the same, with `-scheme mParticle-Apple-SDK-Swift`
-- Podspec lint:
+- Local podspec lint when checking CocoaPods compatibility:
   `pod lib lint mParticle-Apple-SDK.podspec --include-podspecs="{mParticle-Apple-SDK-Swift.podspec,mParticle-Apple-SDK-ObjC.podspec,mParticle-Apple-SDK.podspec}"`
 - Integration tests: see `IntegrationTests/README.md` - needs Tuist, Java and WireMock
 
@@ -156,8 +156,7 @@ mistake to make.
 `Kits/<vendor>/<vendor>-<major>/` is a self-contained package: its own `Package.swift`, podspec,
 `.xcodeproj`, `CHANGELOG.md` and example apps. `Kits/matrix.json` is the registry, mapping each kit
 to its `local_path`, `podspec`, build `schemes` and the `dest_repo` it is mirrored out to on
-release. **A kit missing from `matrix.json` is not built, not pod-linted and not released** -
-nothing else discovers it.
+release. **The public kit build and release workflows only discover kits listed in `matrix.json`.**
 
 ## Pull requests
 
@@ -175,11 +174,10 @@ nothing else discovers it.
   comment, and a `pull_request` event from a fork gets a read-only token whatever the workflow's
   `permissions:` block asks for. Judge a fork PR on the jobs that _can_ run, and on the merge state
   rather than the check list.
-- **Place a red or `cancelled` check before debugging it.** `build-kits / Pod Lint <kit>` resolves
-  third-party pods through the CocoaPods CDN, so those jobs fail as a batch, retries exhausted, when
-  that CDN errors. A `cancelled` job is normally a `timeout-minutes` expiry in `native-tests` or a
-  superseded push, since `pull-request.yml` sets `concurrency: cancel-in-progress` keyed on the PR -
-  neither is a test result. Compare the same job on `main` before reading a red one as yours.
+- **Check why a job failed or was cancelled before debugging it.** A `cancelled` job is normally a
+  `timeout-minutes` expiry in `native-tests` or a superseded push, since `pull-request.yml` sets
+  `concurrency: cancel-in-progress` keyed on the PR. Neither is a test result. Compare the same job
+  on `main` before attributing a failure to your change.
 
 ## Gotchas
 

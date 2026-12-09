@@ -4,7 +4,7 @@ The standing validation requirements for Objective-C-to-Swift conversion PRs
 against `main`. The integration branch has merged, and these requirements
 continue to apply as implementation logic moves to Swift.
 
-## The five items
+## The four items
 
 1. **No unreviewed Objective-C contract diff.** Run:
 
@@ -31,19 +31,13 @@ continue to apply as implementation logic moves to Swift.
    require normal API review and an intentional baseline update outside a
    behavior-preserving migration.
 
-2. **`pod lib lint` clean on all 3 podspecs.** Run:
-
-   ```bash
-   pod lib lint mParticle-Apple-SDK.podspec --include-podspecs="{mParticle-Apple-SDK-Swift.podspec,mParticle-Apple-SDK-ObjC.podspec,mParticle-Apple-SDK.podspec}"
-   ```
-
-3. **Build green on iOS + tvOS.** Both platform targets must build without
+2. **Build green on iOS + tvOS.** Both platform targets must build without
    errors or new warnings introduced by the change.
 
-4. **`trunk check` clean.** The primary lint/format enforcement tool must pass
+3. **`trunk check` clean.** The primary lint/format enforcement tool must pass
    with no outstanding issues.
 
-5. **ObjC + Swift unit test suites green.** Run both Xcode schemes:
+4. **ObjC + Swift unit test suites green.** Run both Xcode schemes:
    `mParticle-Apple-SDK` for the SDK contract tests under `UnitTests/`, and
    `mParticle-Apple-SDK-Swift` for the internal Swift tests under
    `mParticle-Apple-SDK-Swift/Test/`. Each scheme has its own test target; run
@@ -92,5 +86,5 @@ retained column rather than in the percentage.
 This gate applies to every conversion PR against `main`. The ABI check
 distinguishes supported contracts from accidentally exported internal types
 through item 1's review process. CI also runs it on every pull request (the
-`ABI guard` job), but run all five items locally before opening or updating a
+`ABI guard` job), but run all four items locally before opening or updating a
 conversion PR.
