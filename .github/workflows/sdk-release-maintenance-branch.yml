@@ -342,12 +342,6 @@ jobs:
             --notes-file <(awk '/^# \\[${VERSION}\\]/{flag=1; next} /^# \\[/{flag=0} flag' CHANGELOG.md) \\
             mParticle_Apple_SDK.xcframework.zip \\
             mParticle_Apple_SDK_Swift.xcframework.zip
-          \`\`\`
-
-          ### 3. Release to CocoaPods
-          \`\`\`bash
-          COCOAPODS_TRUNK_TOKEN={from 1Password}
-          pod trunk push --allow-warnings
           \`\`\`"
 
           gh pr create \
