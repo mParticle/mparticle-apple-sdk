@@ -1,0 +1,13 @@
+# Metro (up to 0.87, used by this example's React Native 0.76) loads image-size 1.x as a
+# callable default export, and both advisories below are fixed only in image-size 2.0.3,
+# whose CommonJS export is an object Metro cannot call. Remove these entries once the
+# example moves to a Metro release that no longer depends on image-size.
+[[IgnoredVulns]]
+id = "GHSA-5p2g-fcmc-qvqq"
+ignoreUntil = 2027-03-01
+reason = "Fixed only in image-size 2.0.3, which Metro 0.81 cannot load; example-app build tooling only."
+
+[[IgnoredVulns]]
+id = "GHSA-w3rx-r6r6-pgpr"
+ignoreUntil = 2027-03-01
+reason = "Fixed only in image-size 2.0.3, which Metro 0.81 cannot load; example-app build tooling only."
