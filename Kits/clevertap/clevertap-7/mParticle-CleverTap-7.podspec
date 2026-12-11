@@ -13,6 +13,6 @@ Pod::Spec.new do |s|
     s.ios.deployment_target = "15.0"
     s.ios.source_files      = 'Sources/mParticle-CleverTap/**/*.{h,m}'
     s.ios.resource_bundles  = { 'mParticle-CleverTap-7-Privacy' => ['Sources/mParticle-CleverTap/PrivacyInfo.xcprivacy'] }
-    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.0'
+    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.8', '>= 9.8.2'
     s.ios.dependency 'CleverTap-iOS-SDK', '~> 7.0'
 end

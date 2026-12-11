@@ -13,6 +13,6 @@ Pod::Spec.new do |s|
     s.ios.deployment_target = "15.0"
     s.ios.source_files      = 'Sources/mParticle-Radar/**/*.{h,m}'
     s.ios.resource_bundles  = { 'mParticle-Radar-3-Privacy' => ['Sources/mParticle-Radar/PrivacyInfo.xcprivacy'] }
-    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.0'
+    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.8', '>= 9.8.2'
     s.ios.dependency 'RadarSDK', '~> 3.25'
 end

@@ -13,7 +13,7 @@ Pod::Spec.new do |s|
     s.tvos.deployment_target = "15.0"
     s.source_files      = 'Sources/mParticle-OneTrust/**/*.{h,m}'
     s.resource_bundles  = { 'mParticle-OneTrust-Privacy' => ['Sources/mParticle-OneTrust/PrivacyInfo.xcprivacy'] }
-    s.dependency 'mParticle-Apple-SDK', '~> 9.0'
+    s.dependency 'mParticle-Apple-SDK', '~> 9.8', '>= 9.8.2'
     s.ios.dependency 'OneTrust-CMP-XCFramework', '< 202503.0.0'
     s.tvos.dependency 'OneTrust-CMP-tvOS-XCFramework', '< 202503.0.0'
 end

@@ -17,7 +17,7 @@ target 'mParticleExample' do
 
   # Rokt iOS SDK (session id + token handoff). RoktUXHelper, RoktContracts and
   # DcuiSchema resolve transitively from this podspec.
-  pod 'Rokt-Widget', '~> 5.5'
+  pod 'Rokt-Widget', '~> 5.6'
 
   # Local Rokt kit — uses the same local mParticle-Apple-SDK above (single resolved copy via :path).
   pod 'mParticle-Rokt', :path => '../Kits/rokt/rokt'

@@ -35,6 +35,6 @@ Pod::Spec.new do |s|
         mp.source_files         = 'mParticle-Apple-SDK/**/*.{h,m}'
         mp.resource_bundles = {'mParticle-Privacy' => ['PrivacyInfo.xcprivacy']}
         mp.dependency 'mParticle-Apple-SDK-Swift', s.version.to_s
-        mp.dependency 'RoktContracts', '~> 2.0'
+        mp.dependency 'RoktContracts', '~> 2.1'
     end
 end

@@ -17,5 +17,5 @@ Pod::Spec.new do |s|
   s.dependency 'mParticle-Rokt', s.version.to_s
   # Released in lockstep with Rokt-Widget, at the same version. Keep this requirement equal to the
   # mParticle-Rokt kit's Rokt-Widget requirement (Kits/rokt/rokt/mParticle-Rokt.podspec).
-  s.dependency 'RoktPaymentExtension', '~> 5.6', '>= 5.6.1'
+  s.dependency 'RoktPaymentExtension', '~> 5.6', '>= 5.6.3'
 end

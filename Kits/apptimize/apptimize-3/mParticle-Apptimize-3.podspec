@@ -13,6 +13,6 @@ Pod::Spec.new do |s|
     s.ios.deployment_target = "15.0"
     s.ios.source_files      = 'Sources/mParticle-Apptimize/**/*.{h,m}'
     s.ios.resource_bundles  = { 'mParticle-Apptimize-3-Privacy' => ['Sources/mParticle-Apptimize/PrivacyInfo.xcprivacy'] }
-    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.0'
+    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.8', '>= 9.8.2'
     s.ios.dependency 'Apptimize', '~> 3.5'
 end

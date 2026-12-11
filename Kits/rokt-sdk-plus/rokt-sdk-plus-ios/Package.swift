@@ -38,7 +38,7 @@ let package = Package(
         // range equal to the mParticle-Rokt kit's rokt-sdk-ios range (Kits/rokt/rokt/Package.swift).
         .package(
             url: "https://github.com/ROKT/rokt-payment-extension-ios.git",
-            .upToNextMajor(from: "5.6.1")
+            .upToNextMajor(from: "5.6.3")
         )
     ],
     targets: [

@@ -16,5 +16,5 @@ Pod::Spec.new do |s|
     s.tvos.deployment_target = "15.0"
     s.source_files      = 'Sources/mParticle-Adobe/**/*.{h,m}'
     s.resource_bundles  = { 'mParticle-Adobe-5-Privacy' => ['Sources/mParticle-Adobe/PrivacyInfo.xcprivacy'] }
-    s.dependency 'mParticle-Apple-SDK', '~> 9.0'
+    s.dependency 'mParticle-Apple-SDK', '~> 9.8', '>= 9.8.2'
 end

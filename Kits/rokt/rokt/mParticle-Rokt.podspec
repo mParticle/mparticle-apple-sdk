@@ -13,9 +13,9 @@ Pod::Spec.new do |s|
     s.ios.deployment_target = "15.0"
     s.ios.source_files      = 'Sources/mParticle-Rokt/**/*.{h,m}', 'Sources/mParticle-Rokt-Internal/**/*.swift', 'Sources/mParticle-Rokt-Swift/**/*.swift'
     s.ios.resource_bundles  = { 'mParticle-Rokt-Privacy' => ['Sources/mParticle-Rokt/PrivacyInfo.xcprivacy'] }
-    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.1'
-    s.ios.dependency 'RoktContracts', '~> 2.0'
+    s.ios.dependency 'mParticle-Apple-SDK', '~> 9.8', '>= 9.8.2'
+    s.ios.dependency 'RoktContracts', '~> 2.1'
     # Rokt SDK+ pins RoktPaymentExtension, which ships in lockstep with Rokt-Widget; change its
     # requirement in Kits/rokt-sdk-plus/rokt-sdk-plus-ios/RoktSDKPlus.podspec together with this one.
-    s.ios.dependency 'Rokt-Widget', '~> 5.6', '>= 5.6.1'
+    s.ios.dependency 'Rokt-Widget', '~> 5.6', '>= 5.6.3'
 end
