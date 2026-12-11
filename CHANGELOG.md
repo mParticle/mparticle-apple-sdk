@@ -20,6 +20,42 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.8.2] - 2026-12-11
+
+### Core
+
+#### Fixed
+
+- Honour kit gates in configuration sync and teardown
+- Require RoktContracts 2.1.0
+
+### Kits
+
+#### All kits
+
+##### Fixed
+
+- Require core 9.8.2
+
+#### Apptentive
+
+##### Fixed
+
+- Forward iOS commerce events as named triggers
+
+#### Rokt
+
+##### Fixed
+
+- Send payment and order attributes only on the call that passes them
+- Require Rokt-Widget 5.6.3 and RoktContracts 2.1.0
+
+#### Rokt SDK+
+
+##### Fixed
+
+- Require RoktPaymentExtension 5.6.3
+
 ## [9.8.1] - 2026-12-08
 
 ### Core
@@ -3021,7 +3057,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.1...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.2...HEAD
+[9.8.2]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.1...v9.8.2
 [9.8.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.0...v9.8.1
 [9.8.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.6...v9.8.0
 [9.7.6]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.5...v9.7.6
