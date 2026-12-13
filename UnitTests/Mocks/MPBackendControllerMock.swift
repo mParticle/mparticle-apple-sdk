@@ -76,7 +76,7 @@ class MPBackendControllerMock: NSObject, MPBackendControllerProtocol {
     var prepareBatchesCalled = false
     var prepareBatchesUploadSettingsParam: MPUploadSettings?
 
-    func prepareBatches(forUpload uploadSettings: MPUploadSettings) -> Void {
+    func prepareBatches(forUpload uploadSettings: MPUploadSettings) {
         prepareBatchesCalled = true
         prepareBatchesUploadSettingsParam = uploadSettings
     }
@@ -123,14 +123,14 @@ class MPBackendControllerMock: NSObject, MPBackendControllerProtocol {
     
     var eventWithNameCalled = false
     var eventWithNameEventNameParam: String?
-    var eventWithNameReturnValue: MPEvent? = nil
+    var eventWithNameReturnValue: MPEvent?
 
     func event(withName eventName: String) -> MPEvent? {
         eventWithNameCalled = true
         eventWithNameEventNameParam = eventName
         guard let set = eventSet else { return nil }
-        for case let evt as MPEvent in set {
-            if evt.name == eventName { return evt }
+        for case let evt as MPEvent in set where evt.name == eventName {
+            return evt
         }
         return eventWithNameReturnValue
     }
@@ -179,11 +179,17 @@ class MPBackendControllerMock: NSObject, MPBackendControllerProtocol {
 
     var logScreenCalled = false
     var logScreenEventParam: MPEvent?
+    var logScreenViewIdParam: String?
     var logScreenCompletionHandler: ((MPEvent, MPExecStatus) -> Void)?
 
     func logScreen(_ event: MPEvent, completionHandler: @escaping (MPEvent, MPExecStatus) -> Void) {
+        logScreen(event, screenViewId: nil, completionHandler: completionHandler)
+    }
+
+    func logScreen(_ event: MPEvent, screenViewId: String?, completionHandler: @escaping (MPEvent, MPExecStatus) -> Void) {
         logScreenCalled = true
         logScreenEventParam = event
+        logScreenViewIdParam = screenViewId
         logScreenCompletionHandler = completionHandler
     }
 

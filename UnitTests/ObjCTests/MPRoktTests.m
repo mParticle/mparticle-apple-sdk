@@ -957,6 +957,92 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
     OCMVerifyAll(self.mockContainer);
 }
 
+- (void)testSelectPlacementsSnapshotsMutableAttributesBeforeDeferredForward {
+    MParticle *instance = [MParticle sharedInstance];
+    self.mockInstance = OCMPartialMock(instance);
+    self.mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[self.mockInstance stub] andReturn:self.mockContainer] kitContainer_PRIVATE];
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+
+    NSMutableDictionary<NSString *, NSString *> *mutableAttributes = [@{
+        @"screen_view_id": @"screen-id-A",
+        @"step": @"initial"
+    } mutableCopy];
+
+    XCTestExpectation *forwarded = [self expectationWithDescription:@"selectPlacements forwarded"];
+    SEL roktSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    id parametersMatcher = [OCMArg checkWithBlock:^BOOL(MPForwardQueueParameters *params) {
+        NSDictionary<NSString *, NSString *> *forwardedAttributes = params[1];
+        XCTAssertEqualObjects(forwardedAttributes[@"screen_view_id"], @"screen-id-A");
+        XCTAssertEqualObjects(forwardedAttributes[@"step"], @"initial");
+        XCTAssertEqualObjects(params.scopedScreenViewId, @"screen-id-A");
+        return YES;
+    }];
+    OCMExpect([self.mockContainer forwardSDKCall:roktSelector
+                                           event:nil
+                                      parameters:parametersMatcher
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        [forwarded fulfill];
+    });
+
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    dispatch_async([MParticle messageQueue], ^{
+        dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPRoktForwardTimeout * NSEC_PER_SEC)));
+    });
+
+    [self.rokt selectPlacements:@"testView" attributes:mutableAttributes];
+    mutableAttributes[@"screen_view_id"] = @"screen-id-B";
+    mutableAttributes[@"step"] = @"mutated";
+    dispatch_semaphore_signal(release);
+
+    [self waitForExpectationsWithTimeout:kMPRoktForwardTimeout handler:nil];
+    OCMVerifyAll(self.mockContainer);
+}
+
+- (void)testSelectShoppableAdsSnapshotsMutableAttributesBeforeDeferredForward {
+    MParticle *instance = [MParticle sharedInstance];
+    self.mockInstance = OCMPartialMock(instance);
+    self.mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[self.mockInstance stub] andReturn:self.mockContainer] kitContainer_PRIVATE];
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+
+    NSMutableDictionary<NSString *, NSString *> *mutableAttributes = [@{
+        @"screen_view_id": @"screen-id-A",
+        @"step": @"initial"
+    } mutableCopy];
+
+    XCTestExpectation *forwarded = [self expectationWithDescription:@"selectShoppableAds forwarded"];
+    SEL roktSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    id parametersMatcher = [OCMArg checkWithBlock:^BOOL(MPForwardQueueParameters *params) {
+        NSDictionary<NSString *, NSString *> *forwardedAttributes = params[1];
+        XCTAssertEqualObjects(forwardedAttributes[@"screen_view_id"], @"screen-id-A");
+        XCTAssertEqualObjects(forwardedAttributes[@"step"], @"initial");
+        XCTAssertEqualObjects(params.scopedScreenViewId, @"screen-id-A");
+        return YES;
+    }];
+    OCMExpect([self.mockContainer forwardSDKCall:roktSelector
+                                           event:nil
+                                      parameters:parametersMatcher
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        [forwarded fulfill];
+    });
+
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    dispatch_async([MParticle messageQueue], ^{
+        dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPRoktForwardTimeout * NSEC_PER_SEC)));
+    });
+
+    [self.rokt selectShoppableAds:@"shoppableView" attributes:mutableAttributes];
+    mutableAttributes[@"screen_view_id"] = @"screen-id-B";
+    mutableAttributes[@"step"] = @"mutated";
+    dispatch_semaphore_signal(release);
+
+    [self waitForExpectationsWithTimeout:kMPRoktForwardTimeout handler:nil];
+    OCMVerifyAll(self.mockContainer);
+}
+
 #pragma mark - confirmUser nil-user path
 
 - (void)testIdentityCurrentUserGetterNeverReturnsNil {

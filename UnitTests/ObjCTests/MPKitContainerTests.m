@@ -56,6 +56,7 @@ static NSDictionary<NSString *, NSString *> *MPOptionalMethodTypes(Protocol *pro
 @property (nonatomic, strong) MPStateMachine_PRIVATE *stateMachine;
 @property (nonatomic, strong) MPKitContainer_PRIVATE *kitContainer_PRIVATE;
 @property (nonatomic, strong) MPBackendController_PRIVATE *backendController;
+- (nullable NSString *)mp_currentScopedPlacementScreenViewId;
 
 @end
 
@@ -185,6 +186,43 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
 }
 - (NSArray<MPForwardRecord *> *)logBatch:(NSDictionary *)batch {
     return @[];
+}
+@end
+
+static NSMutableArray<id> *gCapturedScopedScreenViewIds = nil;
+static dispatch_block_t gOnScopedPlacementInvoked = nil;
+
+@interface MPScopedPlacementTestKit : MPKitTestClass
+@end
+@implementation MPScopedPlacementTestKit
++ (NSNumber *)kitCode {
+    return @123463;
+}
+- (nonnull MPKitExecStatus *)selectPlacementsWithIdentifier:(NSString * _Nullable)identifier
+                                                 attributes:(NSDictionary<NSString *, NSString *> * _Nonnull)attributes
+                                              embeddedViews:(NSDictionary<NSString *, RoktEmbeddedView *> * _Nullable)embeddedViews
+                                                     config:(RoktConfig * _Nullable)config
+                                                    onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent
+                                               filteredUser:(FilteredMParticleUser * _Nonnull)filteredUser
+                                                    options:(RoktPlacementOptions * _Nullable)options {
+    NSString *scopedId = [[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId];
+    [gCapturedScopedScreenViewIds addObject:scopedId ?: [NSNull null]];
+    if (gOnScopedPlacementInvoked) {
+        gOnScopedPlacementInvoked();
+    }
+    return [[MPKitExecStatus alloc] initWithSDKCode:[[self class] kitCode] returnCode:MPKitReturnCodeSuccess];
+}
+- (nonnull MPKitExecStatus *)selectShoppableAdsWithIdentifier:(nonnull NSString *)identifier
+                                                   attributes:(NSDictionary<NSString *, NSString *> * _Nonnull)attributes
+                                                       config:(RoktConfig * _Nullable)config
+                                                      onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent
+                                                 filteredUser:(FilteredMParticleUser * _Nonnull)filteredUser {
+    NSString *scopedId = [[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId];
+    [gCapturedScopedScreenViewIds addObject:scopedId ?: [NSNull null]];
+    if (gOnScopedPlacementInvoked) {
+        gOnScopedPlacementInvoked();
+    }
+    return [[MPKitExecStatus alloc] initWithSDKCode:[[self class] kitCode] returnCode:MPKitReturnCodeSuccess];
 }
 @end
 
@@ -5789,6 +5827,107 @@ static atomic_bool gKitsInitializedBlockReturned;
 
     [kitContainer configureKits:@[]];
     XCTAssertFalse([kitContainer hasKitBatchingKits]);
+}
+
+#pragma mark Scoped placement screen view ID forwarding
+
+- (void)testForwardSDKCallReestablishesScopedPlacementScreenViewIdForActiveKit {
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+    [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+
+    gCapturedScopedScreenViewIds = [NSMutableArray array];
+    XCTestExpectation *invocationsDone = [self expectationWithDescription:@"both placement calls reach kit"];
+    invocationsDone.expectedFulfillmentCount = 2;
+    gOnScopedPlacementInvoked = ^{
+        [invocationsDone fulfill];
+    };
+
+    uint64_t generation = [[MParticle sharedInstance].stateMachine screenViewIdGeneration];
+
+    MPForwardQueueParameters *placementParams = [[MPForwardQueueParameters alloc] init];
+    [placementParams addParameter:@"placement-1"];
+    [placementParams addParameter:@{}];
+    [placementParams addParameter:nil];
+    [placementParams addParameter:nil];
+    [placementParams addParameter:nil];
+    [placementParams addParameter:nil];
+    placementParams.scopedScreenViewId = @"sv-active-1";
+    placementParams.scopedScreenViewIdGeneration = @(generation);
+
+    [kitContainer forwardSDKCall:@selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:)
+                           event:nil
+                      parameters:placementParams
+                     messageType:MPMessageTypeEvent
+                        userInfo:nil];
+
+    MPForwardQueueParameters *shoppableParams = [[MPForwardQueueParameters alloc] init];
+    [shoppableParams addParameter:@"shoppable-1"];
+    [shoppableParams addParameter:@{}];
+    [shoppableParams addParameter:nil];
+    [shoppableParams addParameter:nil];
+    shoppableParams.scopedScreenViewId = @"sv-shoppable-1";
+    shoppableParams.scopedScreenViewIdGeneration = @(generation);
+
+    [kitContainer forwardSDKCall:@selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:)
+                           event:nil
+                      parameters:shoppableParams
+                     messageType:MPMessageTypeEvent
+                        userInfo:nil];
+
+    [self waitForExpectations:@[invocationsDone] timeout:5.0];
+    gOnScopedPlacementInvoked = nil;
+
+    XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[@"sv-active-1", @"sv-shoppable-1"]));
+    XCTAssertNil([[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId]);
+}
+
+- (void)testForwardSDKCallReplayReestablishesScopedPlacementScreenViewIdAndDropsStaleGeneration {
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+    kitContainer.kitsInitialized = NO;
+
+    gCapturedScopedScreenViewIds = [NSMutableArray array];
+    XCTestExpectation *replaysDone = [self expectationWithDescription:@"both queued placement calls replay"];
+    replaysDone.expectedFulfillmentCount = 2;
+    gOnScopedPlacementInvoked = ^{
+        [replaysDone fulfill];
+    };
+
+    uint64_t generation = [[MParticle sharedInstance].stateMachine screenViewIdGeneration];
+
+    MPForwardQueueParameters *validQueued = [[MPForwardQueueParameters alloc] init];
+    [validQueued addParameter:@"queued-valid"];
+    [validQueued addParameter:@{}];
+    [validQueued addParameter:nil];
+    [validQueued addParameter:nil];
+    [validQueued addParameter:nil];
+    [validQueued addParameter:nil];
+    validQueued.scopedScreenViewId = @"sv-queued-valid";
+    validQueued.scopedScreenViewIdGeneration = @(generation);
+
+    MPForwardQueueParameters *staleQueued = [[MPForwardQueueParameters alloc] init];
+    [staleQueued addParameter:@"queued-stale"];
+    [staleQueued addParameter:@{}];
+    [staleQueued addParameter:nil];
+    [staleQueued addParameter:nil];
+    [staleQueued addParameter:nil];
+    [staleQueued addParameter:nil];
+    staleQueued.scopedScreenViewId = @"sv-queued-stale";
+    staleQueued.scopedScreenViewIdGeneration = @(generation + 1);
+
+    SEL placementSel = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    [kitContainer forwardSDKCall:placementSel event:nil parameters:validQueued messageType:MPMessageTypeEvent userInfo:nil];
+    [kitContainer forwardSDKCall:placementSel event:nil parameters:staleQueued messageType:MPMessageTypeEvent userInfo:nil];
+
+    [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+    [self waitForExpectations:@[replaysDone] timeout:5.0];
+    gOnScopedPlacementInvoked = nil;
+
+    XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[@"sv-queued-valid", [NSNull null]]));
+    XCTAssertNil([[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId]);
 }
 
 @end

@@ -22,6 +22,7 @@
 
 + (dispatch_queue_t)messageQueue;
 @property (nonatomic, strong) MPKitContainer_PRIVATE *kitContainer_PRIVATE;
+@property (nonatomic, strong) id<MPStateMachineProtocol> stateMachine;
 
 @end
 
@@ -161,32 +162,48 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
            embeddedViews:(NSDictionary<NSString *, RoktEmbeddedView *> * _Nullable)embeddedViews
                   config:(RoktConfig * _Nullable)config
                  onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent {
+    NSDictionary<NSString *, NSString *> *attributesSnapshot = [attributes copy];
     [self logRoktApiDiagnostic:@"SELECT_PLACEMENTS"];
     MPILogDebug(@"MPRokt selectPlacements (full) called - identifier: %@, attributes count: %lu, embeddedViews count: %lu, config: %@, onEvent: %@",
                 identifier,
-                (unsigned long)attributes.count,
+                (unsigned long)attributesSnapshot.count,
                 (unsigned long)embeddedViews.count,
                 config ? @"present" : @"nil",
                 onEvent ? @"present" : @"nil");
     
-    // Capture the timestamp immediately when selectPlacements is called (in milliseconds)
+    // Capture the timestamp, screen visit ID, and generation immediately when selectPlacements is called
     long long jointSdkSelectPlacementsTimestamp = (long long)([[NSDate date] timeIntervalSince1970] * 1000);
     RoktPlacementOptions *placementOptions = [[RoktPlacementOptions alloc] initWithTimestamp:jointSdkSelectPlacementsTimestamp];
+    id rawCallerScreenViewId = attributesSnapshot[@"screen_view_id"];
+    NSString *callerScreenViewId = [rawCallerScreenViewId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerScreenViewId copy] : nil;
+    id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
+    uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
+    NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
+    NSString *capturedScreenViewId = [stateMachine resolvePlacementScreenViewIdWithCallerId:callerScreenViewId];
     
-    MPILogVerbose(@"MParticle.Rokt selectPlacements called with attributes: %@", attributes);
+    MPILogVerbose(@"MParticle.Rokt selectPlacements called with attributes: %@", attributesSnapshot);
     [self forwardRoktCall:^{
         // Like the Android SDK, a placement does not wait for an identity request, so it can go out
         // for the user from before that request.
         if ([MPIdentityApi hasRequestInFlight]) {
             MPILogWarning(@"MParticle.Rokt selectPlacements ran while an identity request was in flight; the placement uses the current user, which may not reflect that request yet.");
         }
+        id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
+        BOOL sameGeneration = (liveStateMachine == stateMachine && [liveStateMachine screenViewIdGeneration] == capturedGeneration);
+        NSString *effectiveScreenViewId = sameGeneration ? capturedScreenViewId : nil;
+        NSDictionary<NSString *, NSString *> *effectiveAttributes = attributesSnapshot ?: @{};
         MPForwardQueueParameters *queueParameters = [[MPForwardQueueParameters alloc] init];
         [queueParameters addParameter:identifier];
-        [queueParameters addParameter:attributes ?: @{}];
+        [queueParameters addParameter:effectiveAttributes];
         [queueParameters addParameter:embeddedViews];
         [queueParameters addParameter:config];
         [queueParameters addParameter:onEvent];
         [queueParameters addParameter:placementOptions];
+        if (effectiveScreenViewId != nil) {
+            queueParameters.scopedScreenViewId = effectiveScreenViewId;
+            queueParameters.scopedScreenViewIdGeneration = @(capturedGeneration);
+            queueParameters.scopedScreenViewIdUserId = capturedUserId;
+        }
 
         SEL roktSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
         [[MParticle sharedInstance].kitContainer_PRIVATE forwardSDKCall:roktSelector
@@ -494,20 +511,36 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
                 attributes:(NSDictionary<NSString *, NSString *> * _Nonnull)attributes
                     config:(RoktConfig * _Nullable)config
                    onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent {
+    NSDictionary<NSString *, NSString *> *attributesSnapshot = [attributes copy];
     [self logRoktApiDiagnostic:@"SELECT_SHOPPABLE_ADS"];
     MPILogDebug(@"MPRokt selectShoppableAds (full) called - identifier: %@, attributes count: %lu, config: %@, onEvent: %@",
                 identifier,
-                (unsigned long)attributes.count,
+                (unsigned long)attributesSnapshot.count,
                 config ? @"present" : @"nil",
                 onEvent ? @"present" : @"nil");
     
-    MPILogVerbose(@"MParticle.Rokt selectShoppableAds called with attributes: %@", attributes);
+    id rawCallerScreenViewId = attributesSnapshot[@"screen_view_id"];
+    NSString *callerScreenViewId = [rawCallerScreenViewId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerScreenViewId copy] : nil;
+    id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
+    uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
+    NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
+    NSString *capturedScreenViewId = [stateMachine resolvePlacementScreenViewIdWithCallerId:callerScreenViewId];
+    MPILogVerbose(@"MParticle.Rokt selectShoppableAds called with attributes: %@", attributesSnapshot);
     [self forwardRoktCall:^{
+        id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
+        BOOL sameGeneration = (liveStateMachine == stateMachine && [liveStateMachine screenViewIdGeneration] == capturedGeneration);
+        NSString *effectiveScreenViewId = sameGeneration ? capturedScreenViewId : nil;
+        NSDictionary<NSString *, NSString *> *effectiveAttributes = attributesSnapshot ?: @{};
         MPForwardQueueParameters *queueParameters = [[MPForwardQueueParameters alloc] init];
         [queueParameters addParameter:identifier];
-        [queueParameters addParameter:attributes];
+        [queueParameters addParameter:effectiveAttributes];
         [queueParameters addParameter:config];
         [queueParameters addParameter:onEvent];
+        if (effectiveScreenViewId != nil) {
+            queueParameters.scopedScreenViewId = effectiveScreenViewId;
+            queueParameters.scopedScreenViewIdGeneration = @(capturedGeneration);
+            queueParameters.scopedScreenViewIdUserId = capturedUserId;
+        }
 
         SEL roktSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
         [[MParticle sharedInstance].kitContainer_PRIVATE forwardSDKCall:roktSelector

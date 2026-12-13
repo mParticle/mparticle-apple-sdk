@@ -706,7 +706,7 @@ static NSString *const kMPATT = @"atts";
         XCTAssertEqualObjects(returnedEvent.customFlags, testEvent.customFlags);
         
         return YES;
-    }] completionHandler:[OCMArg any]];
+    }] screenViewId:[OCMArg any] completionHandler:[OCMArg any]];
     
     MParticle *instance = [[MParticle alloc] init];
     id mockInstance = OCMPartialMock(instance);
@@ -717,6 +717,49 @@ static NSString *const kMPATT = @"atts";
     [instance handleWebviewCommand:command dictionary:dictionary];
     
     [mockBackend verifyWithDelay:5];
+}
+
+- (void)testLogScreenEventSnapshotsMutableAttributesBeforeMessageQueueRuns {
+    id mockBackend = OCMClassMock([MPBackendController_PRIVATE class]);
+    id mockStateMachine = OCMClassMock([MPStateMachine_PRIVATE class]);
+    OCMStub([mockStateMachine optOut]).andReturn(NO);
+    OCMStub([mockStateMachine mintOrAdoptScreenViewIdWithCallerId:@"screen-id-A"]).andReturn(@"screen-id-A");
+
+    XCTestExpectation *logged = [self expectationWithDescription:@"logScreen called on message queue"];
+    OCMExpect([mockBackend logScreen:[OCMArg checkWithBlock:^BOOL(MPEvent *loggedEvent) {
+        XCTAssertEqualObjects(loggedEvent.customAttributes[@"screen_view_id"], @"screen-id-A");
+        XCTAssertEqualObjects(loggedEvent.customAttributes[@"step"], @"initial");
+        return YES;
+    }] screenViewId:@"screen-id-A" completionHandler:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+        [logged fulfill];
+    });
+
+    MParticle *instance = [[MParticle alloc] init];
+    id mockInstance = OCMPartialMock(instance);
+    [[[mockInstance stub] andReturn:mockBackend] backendController];
+    [[[mockInstance stub] andReturn:mockStateMachine] stateMachine];
+
+    NSMutableDictionary<NSString *, id> *mutableAttributes = [@{
+        @"screen_view_id": @"screen-id-A",
+        @"step": @"initial"
+    } mutableCopy];
+    MPEvent *event = [[MPEvent alloc] initWithName:@"Checkout" type:MPEventTypeNavigation];
+    event.customAttributes = mutableAttributes;
+
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    dispatch_async([MParticle messageQueue], ^{
+        dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+    });
+
+    [instance logScreenEvent:event];
+    mutableAttributes[@"screen_view_id"] = @"screen-id-B";
+    mutableAttributes[@"step"] = @"mutated";
+    event.customAttributes = @{@"screen_view_id": @"screen-id-C", @"step": @"replaced"};
+    dispatch_semaphore_signal(release);
+
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+    OCMVerifyAll(mockBackend);
+    [mockInstance stopMocking];
 }
 
 - (void)testWebviewLogCommerceAttributes {

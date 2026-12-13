@@ -8,6 +8,7 @@
 
 @interface MParticle (MPRoktKitPrivate)
 + (dispatch_queue_t)messageQueue;
+- (nullable NSString *)mp_currentScopedPlacementScreenViewId;
 @end
 
 @interface FilteredMParticleUser (MPRoktKitPrivate)
@@ -104,6 +105,14 @@ static NSDictionary<NSString *, RoktEmbeddedView *> *MPRoktValidEmbeddedViews(NS
     [self.implementation stop];
 }
 
+- (nullable NSString *)currentScopedPlacementScreenViewId {
+    MParticle *instance = [MParticle sharedInstance];
+    if (![instance respondsToSelector:@selector(mp_currentScopedPlacementScreenViewId)]) {
+        return nil;
+    }
+    return [instance mp_currentScopedPlacementScreenViewId];
+}
+
 - (MPKitExecStatus *)selectPlacementsWithIdentifier:(NSString *)identifier
                                          attributes:(NSDictionary<NSString *, NSString *> *)attributes
                                       embeddedViews:(NSDictionary<NSString *, RoktEmbeddedView *> *)embeddedViews
@@ -111,13 +120,15 @@ static NSDictionary<NSString *, RoktEmbeddedView *> *MPRoktValidEmbeddedViews(NS
                                             onEvent:(void (^)(RoktEvent *))onEvent
                                        filteredUser:(FilteredMParticleUser *)filteredUser
                                             options:(RoktPlacementOptions *)options {
+    NSString *screenViewId = [self currentScopedPlacementScreenViewId];
     return [self.implementation selectPlacementsWithIdentifier:identifier
                                                     attributes:attributes
                                                  embeddedViews:[self confirmEmbeddedViews:embeddedViews]
                                                         config:config
                                                        onEvent:onEvent
                                                   filteredUser:filteredUser
-                                                       options:options];
+                                                       options:options
+                                                  screenViewId:screenViewId];
 }
 
 - (NSDictionary<NSString *, RoktEmbeddedView *> *)confirmEmbeddedViews:(NSDictionary *)embeddedViews {
@@ -129,11 +140,13 @@ static NSDictionary<NSString *, RoktEmbeddedView *> *MPRoktValidEmbeddedViews(NS
                                                 config:(RoktConfig *)config
                                                onEvent:(void (^)(RoktEvent *))onEvent
                                           filteredUser:(FilteredMParticleUser *)filteredUser {
+    NSString *screenViewId = [self currentScopedPlacementScreenViewId];
     return [self.implementation selectShoppableAdsWithIdentifier:identifier
                                                        attributes:attributes
                                                            config:config
                                                           onEvent:onEvent
-                                                     filteredUser:filteredUser];
+                                                     filteredUser:filteredUser
+                                                     screenViewId:screenViewId];
 }
 
 - (MPKitExecStatus *)registerPaymentExtension:(id<RoktPaymentExtension>)paymentExtension {

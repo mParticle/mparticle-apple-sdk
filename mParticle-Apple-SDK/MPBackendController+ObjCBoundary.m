@@ -177,14 +177,45 @@ static id<MPBackendHost> MPBackendHostInstance(void) {
 }
 
 - (void)logScreen:(MPEvent *)event completionHandler:(void (^)(MPEvent *event, MPExecStatus execStatus))completionHandler {
+    [self logScreen:event screenViewId:nil completionHandler:completionHandler];
+}
+
+- (BOOL)isRoktKitPresent {
+    return NSClassFromString(@"MPKitRokt") != Nil;
+}
+
+- (void)logScreen:(MPEvent *)event screenViewId:(nullable NSString *)screenViewId completionHandler:(void (^)(MPEvent *event, MPExecStatus execStatus))completionHandler {
     event.messageType = MPMessageTypeScreenView;
     [event endTiming];
     if (event.type != MPEventTypeNavigation) {
         event.type = MPEventTypeNavigation;
     }
 
+    NSDictionary *baseMessageInfo = [event screenDictionaryRepresentation];
+    NSDictionary *messageInfo = baseMessageInfo;
+    BOOL roktKitPresent = [self isRoktKitPresent];
+    if (roktKitPresent &&
+        screenViewId.length > 0 &&
+        screenViewId.length <= 4096 &&
+        [screenViewId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0 &&
+        baseMessageInfo != nil) {
+        NSMutableDictionary *mutableInfo = [baseMessageInfo mutableCopy];
+        NSMutableDictionary *mutableAttrs = [mutableInfo[kMPAttributesKey] isKindOfClass:[NSDictionary class]]
+            ? [mutableInfo[kMPAttributesKey] mutableCopy]
+            : [NSMutableDictionary dictionaryWithCapacity:1];
+        id existing = mutableAttrs[@"screen_view_id"];
+        BOOL hasExisting = [existing isKindOfClass:[NSString class]] &&
+            [(NSString *)existing length] <= 4096 &&
+            [[(NSString *)existing stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length] > 0;
+        if (!hasExisting) {
+            mutableAttrs[@"screen_view_id"] = screenViewId;
+            mutableInfo[kMPAttributesKey] = mutableAttrs;
+            messageInfo = mutableInfo;
+        }
+    }
+
     [self.eventLogger saveEventMessageOfType:event.messageType
-                                 messageInfo:[event screenDictionaryRepresentation]
+                                 messageInfo:messageInfo
                                    timestamp:event.timestamp
                            shouldUploadEvent:event.shouldUploadEvent];
 

@@ -29,6 +29,10 @@
 
 @end
 
+@interface MPBackendController_PRIVATE (ScreenViewIdTesting)
+- (BOOL)isRoktKitPresent;
+@end
+
 #pragma mark - MParticle+Tests category
 @interface MParticle (Tests)
 
@@ -1296,6 +1300,25 @@
     XCTAssertTrue([[self messageTypesSavedInSession:session] containsObject:kMPMessageTypeStringBreadcrumb]);
 }
 
+- (NSArray<NSDictionary *> *)savedScreenMessagesInSession:(MPSession *)session {
+    NSDictionary *messagesDictionary = [[MParticle sharedInstance].persistenceStore fetchMessagesForUploading];
+    NSDictionary *dataPlans = messagesDictionary[[MPPersistenceUtilities mpId]][@(session.sessionId)];
+    NSMutableArray<NSDictionary *> *screenMessages = [NSMutableArray array];
+    for (NSDictionary *versions in dataPlans.allValues) {
+        for (NSArray<MPMessage *> *messages in versions.allValues) {
+            for (MPMessage *message in messages) {
+                if ([message.messageType isEqualToString:kMPMessageTypeStringScreenView]) {
+                    NSDictionary *dict = [message dictionaryRepresentation];
+                    if (dict) {
+                        [screenMessages addObject:dict];
+                    }
+                }
+            }
+        }
+    }
+    return screenMessages;
+}
+
 - (void)testLogScreenSavesANavigationScreenViewAndCountsIt {
     dispatch_sync([MParticle messageQueue], ^{
         [self.backendController beginSession];
@@ -1313,6 +1336,74 @@
     XCTAssertEqual(event.type, MPEventTypeNavigation);
     XCTAssertEqual(session.eventCounter, eventsBefore + 1);
     XCTAssertTrue([[self messageTypesSavedInSession:session] containsObject:kMPMessageTypeStringScreenView]);
+}
+
+- (void)testLogScreenWithScreenViewIdPersistsRespectsCallerAndGatesOnRoktKit {
+    dispatch_sync([MParticle messageQueue], ^{
+        [self.backendController beginSession];
+    });
+    MPSession *session = self.backendController.session;
+
+    // 1. Kit absent in core tests: screen_view_id is not injected into the saved screen message.
+    XCTAssertNil(NSClassFromString(@"MPKitRokt"));
+    MPEvent *gatedEvent = [[MPEvent alloc] initWithName:@"Screen Gated" type:MPEventTypeNavigation];
+    gatedEvent.customAttributes = @{@"step": @"gated"};
+    [self.backendController logScreen:gatedEvent
+                         screenViewId:@"sv-gated"
+                    completionHandler:^(MPEvent *loggedEvent, MPExecStatus execStatus) {
+        XCTAssertEqual(execStatus, MPExecStatusSuccess);
+    }];
+
+    NSArray<NSDictionary *> *messages = [self savedScreenMessagesInSession:session];
+    NSDictionary *gatedMessage = nil;
+    for (NSDictionary *msg in messages) {
+        if ([msg[kMPEventNameKey] isEqualToString:@"Screen Gated"]) {
+            gatedMessage = msg;
+        }
+    }
+    XCTAssertNotNil(gatedMessage);
+    XCTAssertNil(gatedMessage[kMPAttributesKey][@"screen_view_id"]);
+
+    // 2. Kit present: screen_view_id reaches the saved screen message when absent from caller attributes.
+    id mockBackend = OCMPartialMock(self.backendController);
+    OCMStub([mockBackend isRoktKitPresent]).andReturn(YES);
+
+    MPEvent *injectedEvent = [[MPEvent alloc] initWithName:@"Screen Injected" type:MPEventTypeNavigation];
+    injectedEvent.customAttributes = @{@"step": @"injected"};
+    [mockBackend logScreen:injectedEvent
+              screenViewId:@"sv-injected"
+         completionHandler:^(MPEvent *loggedEvent, MPExecStatus execStatus) {
+        XCTAssertEqual(execStatus, MPExecStatusSuccess);
+    }];
+
+    // 3. Kit present with caller-supplied screen_view_id: caller value is preserved.
+    MPEvent *callerEvent = [[MPEvent alloc] initWithName:@"Screen Caller" type:MPEventTypeNavigation];
+    callerEvent.customAttributes = @{@"screen_view_id": @"sv-caller", @"step": @"caller"};
+    [mockBackend logScreen:callerEvent
+              screenViewId:@"sv-injected"
+         completionHandler:^(MPEvent *loggedEvent, MPExecStatus execStatus) {
+        XCTAssertEqual(execStatus, MPExecStatusSuccess);
+    }];
+
+    messages = [self savedScreenMessagesInSession:session];
+    NSDictionary *injectedMessage = nil;
+    NSDictionary *callerMessage = nil;
+    for (NSDictionary *msg in messages) {
+        if ([msg[kMPEventNameKey] isEqualToString:@"Screen Injected"]) {
+            injectedMessage = msg;
+        } else if ([msg[kMPEventNameKey] isEqualToString:@"Screen Caller"]) {
+            callerMessage = msg;
+        }
+    }
+    XCTAssertNotNil(injectedMessage);
+    XCTAssertEqualObjects(injectedMessage[kMPAttributesKey][@"screen_view_id"], @"sv-injected");
+    XCTAssertEqualObjects(injectedMessage[kMPAttributesKey][@"step"], @"injected");
+
+    XCTAssertNotNil(callerMessage);
+    XCTAssertEqualObjects(callerMessage[kMPAttributesKey][@"screen_view_id"], @"sv-caller");
+    XCTAssertEqualObjects(callerMessage[kMPAttributesKey][@"step"], @"caller");
+
+    [mockBackend stopMocking];
 }
 
 - (void)testRampUpload {

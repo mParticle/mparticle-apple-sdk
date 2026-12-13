@@ -1197,6 +1197,92 @@ struct MPRoktKitImplementationTests {
         #expect(prepared["paypalpayerid"] == nil)
     }
 
+    @Test func screenViewIdIsOmittedWithoutConnectionFilterAndRespectsFilterRejection() {
+        let implementation = MPRoktKitImplementation(
+            roktClient: MockRoktSDKClient(),
+            identityClient: DeferredIdentityClient()
+        )
+        let user = TestFilteredUser(attributes: ["screen_view_id": "STORED_SCREEN_ID"])
+        let kitAPI = MockKitAPI(filteredUser: user)
+        implementation.setContext(owner: MPKitRokt(), kitAPI: kitAPI)
+        implementation.afterPendingAttributeWrites = { $0() }
+        var warnings: [String] = []
+        implementation.warningHandler = { warnings.append($0) }
+
+        // 1. Missing connection filter (legacy core): omitted from request and never persisted.
+        implementation.filterUserAttributes = nil
+        var missingFilterPrepared: [String: String] = [:]
+        implementation.prepareAttributes(
+            ["firstname": "Ada", "screen_view_id": "sv-caller-legacy"],
+            filteredUser: user,
+            screenViewId: "sv-scoped-legacy"
+        ) { attributes, _ in
+            missingFilterPrepared = attributes
+        }
+
+        #expect(missingFilterPrepared["screen_view_id"] == nil)
+        #expect(kitAPI.setAttributes["screen_view_id"] == nil)
+        #expect(kitAPI.setAttributes["firstname"] as? String == "Ada")
+
+        // 2. Connection filter returning nil: omitted from request and never persisted.
+        let nilFilterUser = TestFilteredUser(attributes: ["screen_view_id": "STORED_SCREEN_ID"])
+        let nilFilterKitAPI = MockKitAPI(filteredUser: nilFilterUser)
+        implementation.setContext(owner: MPKitRokt(), kitAPI: nilFilterKitAPI)
+        implementation.filterUserAttributes = { _, _ in nil }
+        var nilFilterPrepared: [String: String] = [:]
+        implementation.prepareAttributes(
+            ["firstname": "Grace"],
+            filteredUser: nilFilterUser,
+            screenViewId: "sv-filter-nil"
+        ) { attributes, _ in
+            nilFilterPrepared = attributes
+        }
+
+        #expect(nilFilterPrepared["screen_view_id"] == nil)
+        #expect(nilFilterKitAPI.setAttributes["screen_view_id"] == nil)
+        #expect(nilFilterKitAPI.setAttributes["firstname"] as? String == "Grace")
+
+        // 3. Available connection filter rejecting screen_view_id: not forwarded, not persisted, logs warning.
+        let rejectedUser = TestFilteredUser()
+        let rejectedKitAPI = MockKitAPI(filteredUser: rejectedUser)
+        implementation.setContext(owner: MPKitRokt(), kitAPI: rejectedKitAPI)
+        implementation.filterUserAttributes = { attributes, _ in
+            attributes.filter { $0.key != "screen_view_id" }
+        }
+        warnings.removeAll()
+        var rejectedPrepared: [String: String] = [:]
+        implementation.prepareAttributes(
+            ["firstname": "Linus"],
+            filteredUser: rejectedUser,
+            screenViewId: "sv-rejected"
+        ) { attributes, _ in
+            rejectedPrepared = attributes
+        }
+
+        #expect(rejectedPrepared["firstname"] == "Linus")
+        #expect(rejectedPrepared["screen_view_id"] == nil)
+        #expect(rejectedKitAPI.setAttributes["screen_view_id"] == nil)
+        #expect(warnings == ["attribute \"screen_view_id\" not forwarded to Rokt — blocked by data filter"])
+
+        // 4. Available connection filter allowing screen_view_id: forwarded, still never persisted.
+        let allowedUser = TestFilteredUser()
+        let allowedKitAPI = MockKitAPI(filteredUser: allowedUser)
+        implementation.setContext(owner: MPKitRokt(), kitAPI: allowedKitAPI)
+        implementation.filterUserAttributes = { attributes, _ in attributes }
+        var allowedPrepared: [String: String] = [:]
+        implementation.prepareAttributes(
+            ["firstname": "Margaret"],
+            filteredUser: allowedUser,
+            screenViewId: "sv-allowed"
+        ) { attributes, _ in
+            allowedPrepared = attributes
+        }
+
+        #expect(allowedPrepared["firstname"] == "Margaret")
+        #expect(allowedPrepared["screen_view_id"] == "sv-allowed")
+        #expect(allowedKitAPI.setAttributes["screen_view_id"] == nil)
+    }
+
     @Test func callerEmailValuesWinOverStaleIdentities() {
         let identityClient = DeferredIdentityClient()
         let implementation = MPRoktKitImplementation(

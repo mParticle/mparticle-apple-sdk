@@ -2,6 +2,9 @@ import Foundation
 
 @objc(MPForwardQueueParameters) public class MPForwardQueueParameters: NSObject {
     private var parameters: [Any] = []
+    @objc public var scopedScreenViewId: String?
+    @objc public var scopedScreenViewIdGeneration: NSNumber?
+    @objc public var scopedScreenViewIdUserId: NSNumber?
 
     @objc public override init() {
         super.init()

@@ -154,6 +154,8 @@ public final class MPRoktKitImplementation: NSObject {
         static let stripePublishableKey = "stripePublishableKey"
         static let emailSHA256 = "emailsha256"
         static let mpid = "mpid"
+        static let screenViewId = "screen_view_id"
+        static let maxScreenViewIdLength = 4096
     }
 
     /// Payment and order attributes that describe one placement call only. Rokt receives them only
@@ -179,6 +181,13 @@ public final class MPRoktKitImplementation: NSObject {
         String(String.UnicodeScalarView(key.lowercased().unicodeScalars.filter { scalar in
             ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) || scalar == "."
         }))
+    }
+
+    static func validatedScreenViewId(_ value: String?) -> String? {
+        guard let value else { return nil }
+        guard value.utf16.count <= Constants.maxScreenViewIdLength else { return nil }
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return value
     }
 
     static func isPerCallAttribute(_ key: String) -> Bool {
@@ -386,7 +395,30 @@ public final class MPRoktKitImplementation: NSObject {
         filteredUser: FilteredMParticleUser,
         options: RoktPlacementOptions?
     ) -> MPKitExecStatus {
-        prepareAttributes(attributes, filteredUser: filteredUser) { finalAttributes, _ in
+        selectPlacements(
+            identifier: identifier,
+            attributes: attributes,
+            embeddedViews: embeddedViews,
+            config: config,
+            onEvent: onEvent,
+            filteredUser: filteredUser,
+            options: options,
+            screenViewId: nil
+        )
+    }
+
+    @objc(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:screenViewId:)
+    public func selectPlacements(
+        identifier: String?,
+        attributes: [String: String],
+        embeddedViews: [String: RoktEmbeddedView]?,
+        config: RoktConfig?,
+        onEvent: ((RoktEvent) -> Void)?,
+        filteredUser: FilteredMParticleUser,
+        options: RoktPlacementOptions?,
+        screenViewId: String?
+    ) -> MPKitExecStatus {
+        prepareAttributes(attributes, filteredUser: filteredUser, screenViewId: screenViewId) { finalAttributes, _ in
             Self.logPlacementEvent(name: "selectPlacements", attributes: finalAttributes)
             let views = self.confirmedEmbeddedViews(embeddedViews)
             let placementOptions = options ?? RoktPlacementOptions(timestamp: 0)
@@ -411,7 +443,26 @@ public final class MPRoktKitImplementation: NSObject {
         onEvent: ((RoktEvent) -> Void)?,
         filteredUser: FilteredMParticleUser
     ) -> MPKitExecStatus {
-        prepareAttributes(attributes, filteredUser: filteredUser) { finalAttributes, _ in
+        selectShoppableAds(
+            identifier: identifier,
+            attributes: attributes,
+            config: config,
+            onEvent: onEvent,
+            filteredUser: filteredUser,
+            screenViewId: nil
+        )
+    }
+
+    @objc(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:screenViewId:)
+    public func selectShoppableAds(
+        identifier: String,
+        attributes: [String: String],
+        config: RoktConfig?,
+        onEvent: ((RoktEvent) -> Void)?,
+        filteredUser: FilteredMParticleUser,
+        screenViewId: String?
+    ) -> MPKitExecStatus {
+        prepareAttributes(attributes, filteredUser: filteredUser, screenViewId: screenViewId) { finalAttributes, _ in
             Self.logPlacementEvent(name: "selectShoppableAds", attributes: finalAttributes)
             self.roktClient.selectShoppableAds(
                 identifier: identifier,
@@ -578,7 +629,9 @@ public final class MPRoktKitImplementation: NSObject {
         performMapping: Bool
     ) -> [String: String] {
         guard let instance = currentActiveInstance() else {
-            return confirmingSandbox(attributes)
+            var sanitized = attributes
+            sanitized.removeValue(forKey: Constants.screenViewId)
+            return confirmingSandbox(sanitized)
         }
         return instance.preparedLegacyAttributes(
             attributes,
@@ -592,7 +645,9 @@ public final class MPRoktKitImplementation: NSObject {
         filteredUser: FilteredMParticleUser?,
         performMapping: Bool
     ) -> [String: String] {
-        let mapped = performMapping ? mappedAttributes(attributes) : attributes
+        var attributesWithoutScreenViewId = attributes
+        attributesWithoutScreenViewId.removeValue(forKey: Constants.screenViewId)
+        let mapped = performMapping ? mappedAttributes(attributesWithoutScreenViewId) : attributesWithoutScreenViewId
         let resolvedUser = filteredUser ?? currentFilteredUser(fallback: nil)
         let effectivePrivacyAttributes = self.effectivePrivacyAttributes(
             mapped: mapped,
@@ -603,6 +658,8 @@ public final class MPRoktKitImplementation: NSObject {
             effectivePrivacyAttributes,
             to: mapped
         )
+        // Legacy fallback runs without core 9.6.0+ connection filtering, so omit screen_view_id.
+        normalized.removeValue(forKey: Constants.screenViewId)
         if let explicitSandbox = Self.extractedSandboxValue(mapped) ?? Self.extractedSandboxValue(attributes) {
             normalized = normalized.filter {
                 $0.key.caseInsensitiveCompare(Constants.sandbox) != .orderedSame
@@ -630,6 +687,7 @@ public final class MPRoktKitImplementation: NSObject {
     /// imperative placement APIs.
     public static func prepareAttributesForLayout(
         _ attributes: [String: String],
+        screenViewId: String? = nil,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
         guard let instance = currentActiveInstance(),
@@ -637,7 +695,25 @@ public final class MPRoktKitImplementation: NSObject {
             completion(confirmingSandbox(attributes), false)
             return
         }
-        instance.prepareAttributes(attributes, filteredUser: filteredUser, completion: completion)
+        let resolvedScreenViewId = screenViewId ?? resolveLayoutScreenViewId(
+            callerId: attributes[Constants.screenViewId]
+        )
+        instance.prepareAttributes(
+            attributes,
+            filteredUser: filteredUser,
+            screenViewId: resolvedScreenViewId,
+            completion: completion
+        )
+    }
+
+    private static func resolveLayoutScreenViewId(callerId: String?) -> String? {
+        let instance = MParticle.sharedInstance()
+        let selector = NSSelectorFromString("mp_resolvePlacementScreenViewIdWithCallerId:")
+        guard instance.responds(to: selector) else {
+            return nil
+        }
+        let arg: NSString? = callerId.map { $0 as NSString }
+        return instance.perform(selector, with: arg)?.takeUnretainedValue() as? String
     }
 
     // MARK: - Attribute and identity pipeline
@@ -655,11 +731,16 @@ public final class MPRoktKitImplementation: NSObject {
     func prepareAttributes(
         _ attributes: [String: String],
         filteredUser: FilteredMParticleUser,
+        screenViewId: String? = nil,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
         enqueuePreparation { [weak self] generation in
             guard let self else { return }
-            self.performAttributePreparation(attributes, filteredUser: filteredUser) { prepared, identified in
+            self.performAttributePreparation(
+                attributes,
+                filteredUser: filteredUser,
+                screenViewId: screenViewId
+            ) { prepared, identified in
                 self.completePreparation(generation: generation) {
                     completion(prepared, identified)
                 }
@@ -672,9 +753,19 @@ public final class MPRoktKitImplementation: NSObject {
     private func performAttributePreparation(
         _ attributes: [String: String],
         filteredUser: FilteredMParticleUser,
+        screenViewId: String?,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
-        let mapped = self.mappedAttributes(attributes)
+        // Never map screen_view_id onto another profile attribute; handle exact key separately.
+        var attributesWithoutScreenViewId = attributes
+        attributesWithoutScreenViewId.removeValue(forKey: Constants.screenViewId)
+        let mapped = self.mappedAttributes(attributesWithoutScreenViewId)
+        // Capture request-scoped screen_view_id once before async identify or filter work.
+        // Match only the exact key so ordinary attributes with similar names are unaffected.
+        let requestScreenViewId =
+            Self.validatedScreenViewId(attributes[Constants.screenViewId]) ??
+            Self.validatedScreenViewId(mapped[Constants.screenViewId]) ??
+            Self.validatedScreenViewId(screenViewId)
         let callerPrivacyAttributes = Self.extractedPrivacyAttributes(mapped)
         let preparationSequence = self.nextPreparationSequence()
         // Every sync writes `$NoTargeting`, set or removed, so a call claims noTargeting for each user it
@@ -749,11 +840,17 @@ public final class MPRoktKitImplementation: NSObject {
             }
             let isPerCallKey = self.perCallKeyMatcher()
             let persistableMapped = mapped.filter {
-                !Self.isReservedKey($0.key) && !isPerCallKey($0.key) && !$0.value.isEmpty
+                !Self.isReservedKey($0.key) &&
+                    !isPerCallKey($0.key) &&
+                    $0.key != Constants.screenViewId &&
+                    !$0.value.isEmpty
             }
             // Filtered and sent to Rokt like the persisted attributes, but kept off the profile.
-            let perCallMapped = mapped.filter {
-                isPerCallKey($0.key) && !$0.value.isEmpty
+            var perCallMapped = mapped.filter {
+                isPerCallKey($0.key) && $0.key != Constants.screenViewId && !$0.value.isEmpty
+            }
+            if let requestScreenViewId {
+                perCallMapped[Constants.screenViewId] = requestScreenViewId
             }
 
             // Per-call values Rokt may receive, by name, always taken from this call and never from
@@ -774,16 +871,18 @@ public final class MPRoktKitImplementation: NSObject {
             // Cores below 9.6.0 filter only what is stored, and save the caller's raw attributes
             // themselves. The kit writes the mapped per-call names too, as earlier releases did, so
             // the connection filters decide on them; the profile read supplies no per-call value.
-            // `paypalpayerid` keeps its earlier rule and is never written by the kit.
+            // `paypalpayerid` and `screen_view_id` are never written to the profile by the kit, and
+            // on cores below 9.6.0 (filter unavailable) `screen_view_id` is omitted from the request.
             let prepareStoredProfileRead = {
                 matchesStoredCasing = true
+                sendablePerCall.removeValue(forKey: Constants.screenViewId)
                 persist(perCallMapped.filter {
-                    Self.normalizedAttributeKey($0.key) != "paypalpayerid"
+                    Self.normalizedAttributeKey($0.key) != "paypalpayerid" && $0.key != Constants.screenViewId
                 })
                 // A raw name differing from a sent name only in case is the same stored attribute.
                 let sentNames = Set(perCallMapped.keys.map { $0.lowercased() })
-                for (key, value) in attributes where isPerCallKey(key) && !value.isEmpty
-                    && !sentNames.contains(key.lowercased()) {
+                for (key, value) in attributes where isPerCallKey(key) && key != Constants.screenViewId
+                    && !value.isEmpty && !sentNames.contains(key.lowercased()) {
                     sendablePerCall[key] = value
                 }
             }
@@ -815,7 +914,10 @@ public final class MPRoktKitImplementation: NSObject {
                     consent
                 }
 
-                let sentMapped = persistableMapped.merging(perCallMapped) { _, perCall in perCall }
+                let checkedPerCall = matchesStoredCasing
+                    ? perCallMapped.filter { $0.key != Constants.screenViewId }
+                    : perCallMapped
+                let sentMapped = persistableMapped.merging(checkedPerCall) { _, perCall in perCall }
                 for key in self.blockedAttributeKeys(
                     mapped: sentMapped,
                     filteredProfile: filteredProfile,
@@ -824,9 +926,11 @@ public final class MPRoktKitImplementation: NSObject {
                     self.warning("attribute \"\(key)\" not forwarded to Rokt — blocked by data filter")
                 }
 
-                // Stored per-call values belong to earlier calls, so every per-call key is dropped and
-                // only this call's values are put back, under names the filters kept.
-                var stringProfile = Self.valuesAsStrings(filteredProfile).filter { !isPerCallKey($0.key) }
+                // Stored per-call values belong to earlier calls, so every per-call key and any
+                // stored screen_view_id is dropped and only this call's allowed values are put back.
+                var stringProfile = Self.valuesAsStrings(filteredProfile).filter {
+                    !isPerCallKey($0.key) && $0.key != Constants.screenViewId
+                }
                 let keptNames = Set(filteredProfile.keys.map { matchesStoredCasing ? $0.lowercased() : $0 })
                 for (key, value) in sendablePerCall
                     where keptNames.contains(matchesStoredCasing ? key.lowercased() : key) {

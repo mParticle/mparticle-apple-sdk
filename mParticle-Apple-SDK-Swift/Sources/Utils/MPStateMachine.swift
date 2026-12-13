@@ -22,6 +22,22 @@ public protocol MPStateMachineProtocolPRIVATE: NSObjectProtocol {
     var attAuthorizationTimestamp: NSNumber? { get set }
     var apiKey: String { get set }
     var secret: String { get set }
+    @objc(mintOrAdoptScreenViewIdWithCallerId:)
+    func mintOrAdoptScreenViewId(callerId: String?) -> String?
+    @objc(clearScreenViewIdForNonUploadedScreen)
+    func clearScreenViewIdForNonUploadedScreen()
+    @objc(resolvePlacementScreenViewIdWithCallerId:)
+    func resolvePlacementScreenViewId(callerId: String?) -> String?
+    @objc(screenViewIdGeneration)
+    func screenViewIdGeneration() -> UInt64
+    @objc(withScopedPlacementScreenViewId:perform:)
+    func withScopedPlacementScreenViewId(_ screenViewId: String?, perform block: () -> Void)
+    @objc(currentScopedPlacementScreenViewId)
+    func currentScopedPlacementScreenViewId() -> String?
+    @objc(clearScreenViewIds)
+    func clearScreenViewIds()
+    @objc(reconcileScreenViewIdsOnSessionStart)
+    func reconcileScreenViewIdsOnSessionStart()
 }
 
 // Keeps the MPStateMachine_PRIVATE Objective-C runtime name the deleted wrapper had, so the ~37
@@ -57,6 +73,7 @@ public final class MPStateMachinePRIVATE: NSObject,
     // MPStateMachineTests.testApiKeySecretThreadSafety reads them from four concurrent queues while
     // a fifth writes, so the lock has to come with them.
     private let accessLock = NSLock()
+    internal let screenViewIdManager = MPScreenViewIdManager()
     private var storedApiKey = ""
     private var storedSecret = ""
     private var storedLogLevel: UInt = 0
@@ -280,7 +297,50 @@ public final class MPStateMachinePRIVATE: NSObject,
             storedOptOut = newValue
             optOutSet = true
             userDefaults[Miscellaneous.kMPOptOutStatus] = NSNumber(value: storedOptOut)
+            if newValue {
+                screenViewIdManager.clear()
+            }
         }
+    }
+
+    @objc(mintOrAdoptScreenViewIdWithCallerId:)
+    public func mintOrAdoptScreenViewId(callerId: String?) -> String? {
+        screenViewIdManager.mintOrAdoptScreenViewId(callerId: callerId, optOut: optOut)
+    }
+
+    @objc(clearScreenViewIdForNonUploadedScreen)
+    public func clearScreenViewIdForNonUploadedScreen() {
+        screenViewIdManager.clearForNonUploadedScreen()
+    }
+
+    @objc(resolvePlacementScreenViewIdWithCallerId:)
+    public func resolvePlacementScreenViewId(callerId: String?) -> String? {
+        screenViewIdManager.resolvePlacementScreenViewId(callerId: callerId, optOut: optOut)
+    }
+
+    @objc(screenViewIdGeneration)
+    public func screenViewIdGeneration() -> UInt64 {
+        screenViewIdManager.currentGeneration()
+    }
+
+    @objc(withScopedPlacementScreenViewId:perform:)
+    public func withScopedPlacementScreenViewId(_ screenViewId: String?, perform block: () -> Void) {
+        screenViewIdManager.withScopedPlacementScreenViewId(screenViewId, perform: block)
+    }
+
+    @objc(currentScopedPlacementScreenViewId)
+    public func currentScopedPlacementScreenViewId() -> String? {
+        screenViewIdManager.currentScopedPlacementScreenViewId()
+    }
+
+    @objc(clearScreenViewIds)
+    public func clearScreenViewIds() {
+        screenViewIdManager.clear()
+    }
+
+    @objc(reconcileScreenViewIdsOnSessionStart)
+    public func reconcileScreenViewIdsOnSessionStart() {
+        screenViewIdManager.reconcileOnSessionStart()
     }
 
     /// Setting a status that moves away from `authorized` clears every user's advertiser id. The

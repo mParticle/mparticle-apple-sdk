@@ -2,6 +2,14 @@ import XCTest
 import mParticle_Apple_SDK
 
 final class MParticleScreenEventTests: MParticleTestBase {
+    private final class DeferredMessageExecutor: ExecutorMock {
+        var pendingMessageBlocks: [() -> Void] = []
+
+        override func execute(onMessage block: (() -> Void)!) {
+            executeOnMessageQueueAsync = true
+            pendingMessageBlocks.append(block)
+        }
+    }
     
     func test_logScreenEvent_blocksEvent_whenFilterReturnsNil() {
         mparticle.logScreenEvent(event)
@@ -9,7 +17,9 @@ final class MParticleScreenEventTests: MParticleTestBase {
         XCTAssertTrue(executor.executeOnMessageQueueAsync)
         
         XCTAssertTrue(backendController.logScreenCalled)
-        XCTAssertTrue(backendController.logScreenEventParam === event)
+        XCTAssertEqual(backendController.logScreenEventParam?.name, event.name)
+        XCTAssertEqual(backendController.logScreenEventParam?.type, event.type)
+        XCTAssertEqual(backendController.logScreenEventParam?.customAttributes as? [String: String], keyValueDict)
         XCTAssertNotNil(backendController.logScreenCompletionHandler)
         
         backendController.logScreenCompletionHandler?(event, .success)
@@ -25,7 +35,9 @@ final class MParticleScreenEventTests: MParticleTestBase {
         XCTAssertTrue(executor.executeOnMessageQueueAsync)
         
         XCTAssertTrue(backendController.logScreenCalled)
-        XCTAssertTrue(backendController.logScreenEventParam === event)
+        XCTAssertEqual(backendController.logScreenEventParam?.name, event.name)
+        XCTAssertEqual(backendController.logScreenEventParam?.type, event.type)
+        XCTAssertEqual(backendController.logScreenEventParam?.customAttributes as? [String: String], keyValueDict)
         XCTAssertNotNil(backendController.logScreenCompletionHandler)
         
         backendController.logScreenCompletionHandler?(event, .success)
@@ -40,6 +52,36 @@ final class MParticleScreenEventTests: MParticleTestBase {
         XCTAssertNil(kitContainer.forwardSDKCallParametersParam)
         XCTAssertEqual(kitContainer.forwardSDKCallMessageTypeParam, .screenView)
         XCTAssertNil(kitContainer.forwardSDKCallUserInfoParam)
+    }
+
+    func test_logScreenEvent_snapshotsAttributesBeforeMessageQueueRuns() {
+        let deferredExecutor = DeferredMessageExecutor()
+        mparticle.setExecutor(deferredExecutor)
+        state.mintOrAdoptScreenViewIdHandler = { $0 }
+
+        let screenEvent = MPEvent(name: "Checkout", type: .navigation)!
+        screenEvent.customAttributes = [
+            "screen_view_id": "screen-id-A",
+            "step": "initial"
+        ]
+
+        mparticle.logScreenEvent(screenEvent)
+
+        screenEvent.customAttributes = ["screen_view_id": "screen-id-B", "step": "replaced"]
+
+        XCTAssertEqual(deferredExecutor.pendingMessageBlocks.count, 1)
+        deferredExecutor.pendingMessageBlocks.first?()
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(backendController.logScreenViewIdParam, "screen-id-A")
+        XCTAssertEqual(
+            backendController.logScreenEventParam?.customAttributes?["screen_view_id"] as? String,
+            "screen-id-A"
+        )
+        XCTAssertEqual(
+            backendController.logScreenEventParam?.customAttributes?["step"] as? String,
+            "initial"
+        )
     }
     
     func test_logScreen_logsError_andReturns_whenScreenNameIsEmpty() {

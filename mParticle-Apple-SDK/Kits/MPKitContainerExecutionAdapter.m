@@ -2201,11 +2201,43 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
                 return;
             }
 
-            MPKitInvocationResult *result = [self.selectorInvoker invoke:(id<MPKitDispatchTarget>)kit
-                                                           selectorName:NSStringFromSelector(effectiveSelector)
-                                                                  event:kitFilter.forwardEvent
-                                                           filteredUser:filteredUser
-                                                             parameters:parameters];
+            __block MPKitInvocationResult *result = nil;
+            BOOL isPlacementSelector =
+                (effectiveSelector == @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:) ||
+                 effectiveSelector == @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:));
+            NSString *scopedScreenViewId = parameters.scopedScreenViewId;
+            id<MPStateMachineProtocol> stateMachine = (isPlacementSelector || scopedScreenViewId != nil)
+                ? [MParticle sharedInstance].stateMachine
+                : nil;
+            if (scopedScreenViewId != nil &&
+                parameters.scopedScreenViewIdGeneration != nil &&
+                stateMachine != nil &&
+                [stateMachine respondsToSelector:@selector(screenViewIdGeneration)] &&
+                [stateMachine screenViewIdGeneration] != parameters.scopedScreenViewIdGeneration.unsignedLongLongValue) {
+                scopedScreenViewId = nil;
+            }
+            if (scopedScreenViewId != nil && parameters.scopedScreenViewIdUserId != nil) {
+                NSNumber *liveUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
+                if (liveUserId != nil && ![parameters.scopedScreenViewIdUserId isEqual:liveUserId]) {
+                    scopedScreenViewId = nil;
+                }
+            }
+            if (stateMachine != nil &&
+                [stateMachine respondsToSelector:@selector(withScopedPlacementScreenViewId:perform:)]) {
+                [stateMachine withScopedPlacementScreenViewId:scopedScreenViewId perform:^{
+                    result = [self.selectorInvoker invoke:(id<MPKitDispatchTarget>)kit
+                                             selectorName:NSStringFromSelector(effectiveSelector)
+                                                    event:kitFilter.forwardEvent
+                                             filteredUser:filteredUser
+                                               parameters:parameters];
+                }];
+            } else {
+                result = [self.selectorInvoker invoke:(id<MPKitDispatchTarget>)kit
+                                         selectorName:NSStringFromSelector(effectiveSelector)
+                                                event:kitFilter.forwardEvent
+                                         filteredUser:filteredUser
+                                           parameters:parameters];
+            }
 
             switch (result.outcome) {
                 case MPKitInvocationOutcomeReturnedStatus:

@@ -578,6 +578,7 @@
 				"Test/Utils/NSDictionary+MPRetryAfterTests.swift",
 				"Test/Utils/NSNumber+MPFormatterTests.m",
 				"Test/Utils/NSString+MPPercentEscapeTests.swift",
+				Test/Utils/MPScreenViewIdTests.swift,
 			);
 			target = 35DBFDC72F2103FD00E872F5 /* mParticle-Apple-SDK-Swift */;
 		};
@@ -698,6 +699,7 @@
 				"Test/Utils/NSDictionary+MPRetryAfterTests.swift",
 				"Test/Utils/NSNumber+MPFormatterTests.m",
 				"Test/Utils/NSString+MPPercentEscapeTests.swift",
+				Test/Utils/MPScreenViewIdTests.swift,
 			);
 			target = 35DBFDCF2F2103FD00E872F5 /* mParticle-Apple-SDK-SwiftTests */;
 		};

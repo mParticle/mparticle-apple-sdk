@@ -142,7 +142,10 @@ public final class MPBackendSessionCoordinator: NSObject {
             writer.saveMessage(builder?.build(), updateSession: true)
             // A replaced controller finishing deferred start-up keeps its own session, but must not
             // publish it onto the live instance, where only the owning controller's end clears it.
-            if context.isCurrentBackend() { machine.currentSession = state.session }
+            if context.isCurrentBackend() {
+                machine.currentSession = state.session
+                machine.reconcileScreenViewIdsOnSessionStart()
+            }
             if state.pendingSessionUUID != nil {
                 state.pendingSessionUUID = nil
                 state.pendingSessionStartTime = nil
@@ -170,6 +173,7 @@ public final class MPBackendSessionCoordinator: NSObject {
             lifecycle.broadcastEnd(ending)
             state.session = nil
             dependencies.stateMachine().currentSession = nil
+            dependencies.stateMachine().clearScreenViewIds()
             dependencies.logger()?.verbose("Session Ended: \(ending.uuid)")
         }
     }
@@ -182,6 +186,7 @@ public final class MPBackendSessionCoordinator: NSObject {
             dependencies.logger()?.verbose("Session Ending: \(state.session?.uuid ?? "(null)")")
             state.session = nil
             dependencies.stateMachine().currentSession = nil
+            dependencies.stateMachine().clearScreenViewIds()
             lifecycle.clearEmptyTimedEvents()
         } else if let current = sessions.last(where: { $0.sessionId == (state.session?.sessionId ?? 0) }) {
             sessions.removeAll { $0.isEqual(current) }

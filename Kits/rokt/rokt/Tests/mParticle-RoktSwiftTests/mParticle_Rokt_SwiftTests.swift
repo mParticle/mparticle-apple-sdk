@@ -131,6 +131,37 @@ struct mParticle_Rokt_SwiftTests {
         #expect(confirmation["firstname"] == "Ada")
         #expect(confirmation["email"] == "ada@example.com")
         #expect(user.stored.keys.sorted() == ["firstname"])
+
+        var withScreenViewId: [String: String] = [:]
+        MPRoktKitImplementation.prepareAttributesForLayout(
+            ["confirmationref": "ORDER-3"],
+            screenViewId: "layout-sv-1"
+        ) { attributes, _ in
+            withScreenViewId = attributes
+        }
+        #expect(withScreenViewId["screen_view_id"] == "layout-sv-1")
+        #expect(user.stored["screen_view_id"] == nil)
+
+        if let resolveMethod = class_getInstanceMethod(
+            MParticle.self,
+            NSSelectorFromString("mp_resolvePlacementScreenViewIdWithCallerId:")
+        ) {
+            let resolveStubBlock: @convention(block) (AnyObject, NSString?) -> NSString? = { _, _ in
+                "layout-resolved-sv-1"
+            }
+            let resolveStub = imp_implementationWithBlock(resolveStubBlock)
+            let originalResolve = method_setImplementation(resolveMethod, resolveStub)
+            defer {
+                method_setImplementation(resolveMethod, originalResolve)
+                imp_removeBlock(resolveStub)
+            }
+            var resolvedByBridge: [String: String] = [:]
+            MPRoktKitImplementation.prepareAttributesForLayout(["confirmationref": "ORDER-4"]) { attributes, _ in
+                resolvedByBridge = attributes
+            }
+            #expect(resolvedByBridge["screen_view_id"] == "layout-resolved-sv-1")
+            #expect(user.stored["screen_view_id"] == nil)
+        }
         withExtendedLifetime(owner) {}
     }
 

@@ -13,13 +13,26 @@ class MPStateMachineMock: NSObject, MPStateMachineProtocolPRIVATE {
     var collectCustomModulePreferences: Bool = true
     var customModulePreferenceKeys: [String]?
 
-    var currentSession: MPSessionPRIVATE? = nil
+    var currentSession: MPSessionPRIVATE?
 
-    var attAuthorizationStatus: NSNumber? = nil
+    var attAuthorizationStatus: NSNumber?
 
-    var attAuthorizationTimestamp: NSNumber? = nil
+    var attAuthorizationTimestamp: NSNumber?
 
     var apiKey: String = "apiKey"
 
     var secret: String = "secret"
+
+    var mintOrAdoptScreenViewIdHandler: ((String?) -> String?)?
+
+    func mintOrAdoptScreenViewId(callerId: String?) -> String? {
+        mintOrAdoptScreenViewIdHandler?(callerId)
+    }
+    func clearScreenViewIdForNonUploadedScreen() {}
+    func resolvePlacementScreenViewId(callerId: String?) -> String? { nil }
+    func screenViewIdGeneration() -> UInt64 { 0 }
+    func withScopedPlacementScreenViewId(_ screenViewId: String?, perform block: () -> Void) { block() }
+    func currentScopedPlacementScreenViewId() -> String? { nil }
+    func clearScreenViewIds() {}
+    func reconcileScreenViewIdsOnSessionStart() {}
 }

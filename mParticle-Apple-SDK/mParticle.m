@@ -690,6 +690,7 @@ MPLog* logger;
 }
 
 - (void)resetForSwitchingWorkspaces:(void (^)(void))completion {
+    [self.stateMachine clearScreenViewIds];
     [executor executeOnMessage:^{
         // Remove any kits that can't be reconfigured
         [self.kitContainer removeKitsFromRegistryInvalidForWorkspaceSwitch];
@@ -1069,12 +1070,43 @@ MPLog* logger;
     }
 }
 
+- (nullable NSString *)mp_currentScopedPlacementScreenViewId {
+    return [self.stateMachine currentScopedPlacementScreenViewId];
+}
+
+- (nullable NSString *)mp_resolvePlacementScreenViewIdWithCallerId:(nullable NSString *)callerId {
+    return [self.stateMachine resolvePlacementScreenViewIdWithCallerId:callerId];
+}
+
 - (void)logScreenEvent:(MPEvent *)event {
     [self.rokt logRoktApiDiagnostic:@"LOG_SCREEN"];
+    if (event != nil) {
+        event.messageType = MPMessageTypeScreenView;
+        [event endTiming];
+        if (event.type != MPEventTypeNavigation) {
+            event.type = MPEventTypeNavigation;
+        }
+    }
+    MPEvent *eventSnapshot = [event copy];
+    if (eventSnapshot != nil) {
+        eventSnapshot.shouldBeginSession = event.shouldBeginSession;
+    }
+    NSString *capturedScreenViewId = nil;
+    if (eventSnapshot.shouldUploadEvent && !self.stateMachine.optOut) {
+        id rawCallerId = eventSnapshot.customAttributes[@"screen_view_id"];
+        NSString *callerId = [rawCallerId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerId copy] : nil;
+        capturedScreenViewId = [self.stateMachine mintOrAdoptScreenViewIdWithCallerId:callerId];
+    } else if (eventSnapshot != nil && !eventSnapshot.shouldUploadEvent) {
+        [self.stateMachine clearScreenViewIdForNonUploadedScreen];
+    }
     [executor executeOnMessage: ^{
-        [self.backendController logScreen:event
-                        completionHandler:^(MPEvent *event, MPExecStatus execStatus) {
-                            [self logScreenCallback:event execStatus:execStatus];
+        [self.backendController logScreen:eventSnapshot
+                             screenViewId:capturedScreenViewId
+                        completionHandler:^(MPEvent *loggedEvent, MPExecStatus execStatus) {
+                            if (event != nil && [self.backendController.eventSet containsObject:event]) {
+                                [self.backendController.eventSet removeObject:event];
+                            }
+                            [self logScreenCallback:loggedEvent execStatus:execStatus];
                         }];
     }];
 }
