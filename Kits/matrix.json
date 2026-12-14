@@ -268,6 +268,18 @@
     ]
   },
   {
+    "name": "google-analytics-firebase-13",
+    "local_path": "Kits/google-analytics-firebase/firebase-13",
+    "dest_repo": "mparticle-apple-integration-google-analytics-firebase-13",
+    "schemes": [
+      {
+        "scheme": "mParticle-Firebase",
+        "module": "mParticle_Firebase",
+        "destination": "iOS"
+      }
+    ]
+  },
+  {
     "name": "google-analytics-firebase-ga4-11",
     "local_path": "Kits/google-analytics-firebase-ga4/firebase-ga4-11",
     "podspec": "Kits/google-analytics-firebase-ga4/firebase-ga4-11/mParticle-FirebaseGA4-11.podspec",
