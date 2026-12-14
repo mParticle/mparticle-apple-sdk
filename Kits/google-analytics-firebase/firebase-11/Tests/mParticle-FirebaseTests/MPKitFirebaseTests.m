@@ -66,7 +66,8 @@
     // Values from GoogleService-Info.plist (FIROptions does not support IS_*, PLIST_VERSION)
     NSString *googleAppID = @"1:123456789012:ios:abcdef1234567890";
     NSString *gcmSenderID = @"123456789012";
-    NSString *apiKey = @"AIzaSyTestKeyForUnitTesting123456789012";
+    // FirebaseInstallations requires a 39-char APIKey starting with 'A'; avoid the 'AIza' Google key prefix.
+    NSString *apiKey = @"ATestPlaceholderApiKeyForUnitTesting000";
     NSString *projectID = @"mparticle-test-project";
     NSString *storageBucket = @"mparticle-test-project.appspot.com";
     NSString *bundleID = @"com.mparticle.mParticle-FirebaseGA4-Tests";
