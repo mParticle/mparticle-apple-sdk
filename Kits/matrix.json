@@ -211,6 +211,23 @@
     ]
   },
   {
+    "name": "braze-20",
+    "local_path": "Kits/braze/braze-20",
+    "dest_repo": "mparticle-apple-integration-braze-20",
+    "schemes": [
+      {
+        "scheme": "mParticle-Braze",
+        "module": "mParticle_Braze",
+        "destination": "iOS"
+      },
+      {
+        "scheme": "mParticle-Braze-tvOS",
+        "module": "mParticle_Braze",
+        "destination": "tvOS"
+      }
+    ]
+  },
+  {
     "name": "clevertap-7",
     "local_path": "Kits/clevertap/clevertap-7",
     "podspec": "Kits/clevertap/clevertap-7/mParticle-CleverTap-7.podspec",

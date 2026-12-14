@@ -11,6 +11,7 @@ Kits are versioned by the partner SDK major:
 - `braze-17` → Braze Swift SDK 17.x
 - `braze-18` → Braze Swift SDK 18.x
 - `braze-19` → Braze Swift SDK 19.x
+- `braze-20` → Braze Swift SDK 20.x
 
 Pick the kit that matches the partner SDK major you want in your app.
 
@@ -39,6 +40,7 @@ Each kit has its own README with installation and configuration steps.
 | Braze 17                  | [`mparticle-apple-integration-braze-17`](https://github.com/mparticle-integrations/mparticle-apple-integration-braze-17)                                                 | [Braze Swift SDK 17.x](https://github.com/braze-inc/braze-swift-sdk)                             |
 | Braze 18                  | [`mparticle-apple-integration-braze-18`](https://github.com/mparticle-integrations/mparticle-apple-integration-braze-18)                                                 | [Braze Swift SDK 18.x](https://github.com/braze-inc/braze-swift-sdk)                             |
 | Braze 19                  | [`mparticle-apple-integration-braze-19`](https://github.com/mparticle-integrations/mparticle-apple-integration-braze-19)                                                 | [Braze Swift SDK 19.x](https://github.com/braze-inc/braze-swift-sdk)                             |
+| Braze 20                  | [`mparticle-apple-integration-braze-20`](https://github.com/mparticle-integrations/mparticle-apple-integration-braze-20)                                                 | [Braze Swift SDK 20.x](https://github.com/braze-inc/braze-swift-sdk)                             |
 | CleverTap 7               | [`mparticle-apple-integration-clevertap-7`](https://github.com/mparticle-integrations/mparticle-apple-integration-clevertap-7)                                           | [CleverTap SDK 7.x](https://github.com/CleverTap/clevertap-ios-sdk)                              |
 | ComScore 6                | [`mparticle-apple-integration-comscore-6`](https://github.com/mparticle-integrations/mparticle-apple-integration-comscore-6)                                             | [ComScore SDK 6.x](https://github.com/comScore/Comscore-Swift-Package-Manager)                   |
 | Firebase Analytics 11     | [`mparticle-apple-integration-google-analytics-firebase-11`](https://github.com/mparticle-integrations/mparticle-apple-integration-google-analytics-firebase-11)         | [Firebase 11.x](https://github.com/firebase/firebase-ios-sdk)                                    |
