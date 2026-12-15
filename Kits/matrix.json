@@ -333,6 +333,23 @@
     ]
   },
   {
+    "name": "google-analytics-firebase-ga4-13",
+    "local_path": "Kits/google-analytics-firebase-ga4/firebase-ga4-13",
+    "dest_repo": "mparticle-apple-integration-google-analytics-firebase-ga4-13",
+    "schemes": [
+      {
+        "scheme": "mParticle-FirebaseGA4",
+        "module": "mParticle_FirebaseGA4",
+        "destination": "iOS"
+      },
+      {
+        "scheme": "mParticle-FirebaseGA4-tvOS",
+        "module": "mParticle_FirebaseGA4",
+        "destination": "tvOS"
+      }
+    ]
+  },
+  {
     "name": "iterable-6",
     "local_path": "Kits/iterable/iterable-6",
     "podspec": "Kits/iterable/iterable-6/mParticle-Iterable-6.podspec",
