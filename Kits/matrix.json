@@ -507,6 +507,24 @@
     ]
   },
   {
+    "name": "optimizely-6",
+    "local_path": "Kits/optimizely/optimizely-6",
+    "dest_repo": "mparticle-apple-integration-optimizely-6",
+    "skip_xcframework": true,
+    "schemes": [
+      {
+        "scheme": "mParticle-Optimizely",
+        "module": "mParticle_Optimizely",
+        "destination": "iOS"
+      },
+      {
+        "scheme": "mParticle-Optimizely-tvOS",
+        "module": "mParticle_Optimizely",
+        "destination": "tvOS"
+      }
+    ]
+  },
+  {
     "name": "radar-3",
     "local_path": "Kits/radar/radar-3",
     "podspec": "Kits/radar/radar-3/mParticle-Radar-3.podspec",
