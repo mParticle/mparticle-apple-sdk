@@ -208,10 +208,14 @@ public final class MPRoktKitImplementation: NSObject {
     // workspace through this weak reference. It is cleared during a workspace switch.
     private static weak var activeInstance: MPRoktKitImplementation?
     private static let activeInstanceLock = NSLock()
+    private static var workspaceEpoch: UInt64 = 0
+    private static var attributeEpoch: UInt64 = 0
+    private static var layoutSessionInvalidationHandler: (() -> Void)?
     private static var didRegisterGlobalEvents = false
 
     @objc public var configuration: [AnyHashable: Any]? {
         didSet {
+            advanceAttributeEpochIfActive()
             let previous = consentMappings
             consentMappings = parsedConsentMappings(configuration?[Constants.consentMapping])
             // A changed mapping applies now, so clearing it also lifts a $NoTargeting that consent set.
@@ -362,6 +366,7 @@ public final class MPRoktKitImplementation: NSObject {
               user.userId == filteredUser.userId else {
             return
         }
+        Self.advanceAttributeEpoch()
         var sources = Self.extractedPrivacyAttributes(Self.valuesAsStrings(user.userAttributes))
         preparationQueueLock.lock()
         let lastPlacementOptedOut = placementNoTargetingByUserID[user.userId] == true
@@ -382,12 +387,25 @@ public final class MPRoktKitImplementation: NSObject {
     /// mapping consent has no effect on the kit, so nothing is written.
     @objc public func syncNoTargetingAfterConsentChange() {
         guard !consentMappings.isEmpty else { return }
+        Self.advanceAttributeEpoch()
         syncNoTargetingAfterIdentityChange(currentFilteredUser(fallback: nil))
     }
 
     /// Ends the current workspace and removes all workspace- and user-scoped state.
     @objc public func stop() {
         Self.log("Stopping Rokt Kit for workspace switch and clearing the Rokt session")
+        let invalidationHandler: (() -> Void)?
+        Self.activeInstanceLock.lock()
+        if Self.activeInstance === self {
+            Self.activeInstance = nil
+            Self.workspaceEpoch &+= 1
+            Self.attributeEpoch &+= 1
+            invalidationHandler = Self.layoutSessionInvalidationHandler
+        } else {
+            invalidationHandler = nil
+        }
+        Self.activeInstanceLock.unlock()
+        invalidationHandler?()
         preparationQueueLock.lock()
         preparationGeneration &+= 1
         preparationSequence &+= 1
@@ -400,11 +418,6 @@ public final class MPRoktKitImplementation: NSObject {
         roktClient.close()
         roktClient.clearSession()
         preparationQueueLock.unlock()
-        Self.activeInstanceLock.lock()
-        if Self.activeInstance === self {
-            Self.activeInstance = nil
-        }
-        Self.activeInstanceLock.unlock()
         started = false
         configuration = nil
         pendingAttributesLock.lock()
@@ -587,6 +600,7 @@ public final class MPRoktKitImplementation: NSObject {
         let roktSession = RoktSession(sessionId: sessionID,
                                       sessionToken: sessionToken,
                                       expiresAt: expiresAt)
+        advanceWorkspaceEpochIfActive()
         enqueuePreparation { [weak self] generation in
             self?.completePreparation(generation: generation) {
                 self?.roktClient.setSession(roktSession)
@@ -613,6 +627,7 @@ public final class MPRoktKitImplementation: NSObject {
 
     @objc(setSessionId:)
     public func setSessionID(_ sessionID: String) -> MPKitExecStatus {
+        advanceWorkspaceEpochIfActive()
         enqueuePreparation { [weak self] generation in
             self?.completePreparation(generation: generation) {
                 self?.roktClient.setSessionID(sessionID)
@@ -627,6 +642,7 @@ public final class MPRoktKitImplementation: NSObject {
 
     @objc public func clearSession() -> MPKitExecStatus {
         Self.log("Rokt Kit clearing the Rokt session")
+        advanceWorkspaceEpochIfActive()
         enqueuePreparation { [weak self] generation in
             self?.completePreparation(generation: generation) {
                 self?.roktClient.clearSession()
@@ -1752,10 +1768,108 @@ public final class MPRoktKitImplementation: NSObject {
         }
     }
 
+    /// Snapshot of workspace/session epochs, current user identity, filtered profile attributes,
+    /// profile-level privacy attributes, and effective filtered consent privacy attributes used
+    /// to validate SwiftUI prepared-layout cache entries and delayed refreshes.
+    public struct LayoutStateSnapshot: Hashable {
+        public let workspaceEpoch: UInt64
+        public let attributeEpoch: UInt64
+        public let userID: Int64?
+        public let profilePrivacyAttributes: [String: String]
+        public let consentPrivacyAttributes: [String: String]
+        public let filteredProfileAttributes: [String: String]
+
+        public func matchesInFlightEpoch(_ other: LayoutStateSnapshot) -> Bool {
+            workspaceEpoch == other.workspaceEpoch
+                && attributeEpoch == other.attributeEpoch
+                && userID == other.userID
+                && profilePrivacyAttributes == other.profilePrivacyAttributes
+                && consentPrivacyAttributes == other.consentPrivacyAttributes
+        }
+    }
+
+    /// Returns the current workspace/session and attribute epochs along with the active user ID,
+    /// filtered profile attributes, profile privacy attributes, and effective filtered consent
+    /// privacy attributes.
+    public static func activeLayoutState() -> LayoutStateSnapshot {
+        let instance: MPRoktKitImplementation?
+        let workspace: UInt64
+        let attributes: UInt64
+        activeInstanceLock.lock()
+        instance = activeInstance
+        workspace = workspaceEpoch
+        attributes = attributeEpoch
+        activeInstanceLock.unlock()
+
+        let filteredUser = instance?.currentFilteredUser(fallback: nil)
+        let currentUser = instance?.identityClient.currentUser
+        let userID = (currentUser?.userId ?? filteredUser?.userId)?.int64Value
+        let privacy = instance?.profilePrivacyAttributes(filteredUser: filteredUser) ?? [:]
+        let consentPrivacy = instance?.consentPrivacyAttributes(filteredUser) ?? [:]
+        let filteredProfile = Self.valuesAsStrings(filteredUser?.userAttributes ?? [:])
+        return LayoutStateSnapshot(
+            workspaceEpoch: workspace,
+            attributeEpoch: attributes,
+            userID: userID,
+            profilePrivacyAttributes: privacy,
+            consentPrivacyAttributes: consentPrivacy,
+            filteredProfileAttributes: filteredProfile
+        )
+    }
+
+    /// Registers a callback invoked when the active workspace, session, or attribute epoch
+    /// advances so cached SwiftUI prepared layouts can be purged immediately.
+    public static func setLayoutSessionInvalidationHandler(_ handler: (() -> Void)?) {
+        activeInstanceLock.lock()
+        layoutSessionInvalidationHandler = handler
+        activeInstanceLock.unlock()
+    }
+
+    private func advanceWorkspaceEpochIfActive() {
+        let invalidationHandler: (() -> Void)?
+        Self.activeInstanceLock.lock()
+        if Self.activeInstance === self {
+            Self.workspaceEpoch &+= 1
+            Self.attributeEpoch &+= 1
+            invalidationHandler = Self.layoutSessionInvalidationHandler
+        } else {
+            invalidationHandler = nil
+        }
+        Self.activeInstanceLock.unlock()
+        invalidationHandler?()
+    }
+
+    private func advanceAttributeEpochIfActive() {
+        let invalidationHandler: (() -> Void)?
+        Self.activeInstanceLock.lock()
+        if Self.activeInstance === self {
+            Self.attributeEpoch &+= 1
+            invalidationHandler = Self.layoutSessionInvalidationHandler
+        } else {
+            invalidationHandler = nil
+        }
+        Self.activeInstanceLock.unlock()
+        invalidationHandler?()
+    }
+
+    private static func advanceAttributeEpoch() {
+        let invalidationHandler: (() -> Void)?
+        activeInstanceLock.lock()
+        attributeEpoch &+= 1
+        invalidationHandler = layoutSessionInvalidationHandler
+        activeInstanceLock.unlock()
+        invalidationHandler?()
+    }
+
     private static func setActiveInstance(_ instance: MPRoktKitImplementation) {
+        let invalidationHandler: (() -> Void)?
         activeInstanceLock.lock()
         activeInstance = instance
+        workspaceEpoch &+= 1
+        attributeEpoch &+= 1
+        invalidationHandler = layoutSessionInvalidationHandler
         activeInstanceLock.unlock()
+        invalidationHandler?()
     }
 
     private static func currentActiveInstance() -> MPRoktKitImplementation? {
