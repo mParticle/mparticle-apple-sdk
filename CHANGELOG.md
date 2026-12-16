@@ -20,6 +20,35 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.9.0] - 2026-12-16
+
+### Kits
+
+#### Kits
+
+##### Added
+
+- Add google-analytics-firebase-13 kit track (SPM-only)
+- Add Apple SDK braze-20 kit track (SPM-only)
+- Add iOS kit track optimizely-6 (SPM-only)
+- Add google-analytics-firebase-ga4-13 kit track (SPM-only)
+
+#### Rokt
+
+##### Added
+
+- Add screen view correlation foundation
+
+##### Fixed
+
+- Report the wrapper type set before the Rokt kit starts, and MAUI
+
+#### Rokt-sdk-plus
+
+##### Added
+
+- Forward the wrapper SDK version to Rokt
+
 ## [9.8.2] - 2026-12-11
 
 ### Core
@@ -3057,7 +3086,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.2...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.0...HEAD
+[9.9.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.2...v9.9.0
 [9.8.2]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.1...v9.8.2
 [9.8.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.0...v9.8.1
 [9.8.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.7.6...v9.8.0
