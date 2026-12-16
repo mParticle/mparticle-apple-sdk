@@ -34,6 +34,8 @@ static NSString *const kMPATT = @"atts";
 #endif
 - (nullable NSString *)webviewAttributeKeyFromDictionary:(NSDictionary *)dictionary;
 + (void)_setWrapperSdk_internal:(MPWrapperSdk)wrapperSdk version:(nonnull NSString *)wrapperSdkVersion;
++ (MPWrapperSdk)_wrapperSdk_internal;
++ (nullable NSString *)_wrapperSdkVersion_internal;
 @property (nonatomic, strong) MParticleWebViewPRIVATE *webView;
 @property (nonatomic, strong) NSMapTable<id, NSArray<NSString *> *> *webviewBridgeHostsByWebView;
 @end
@@ -1799,6 +1801,9 @@ static BOOL MPWaitForCondition(NSTimeInterval timeout, BOOL (^condition)(void)) 
     [MParticle _setWrapperSdk_internal:wrapperSdk version:wrapperSdkVersion];
 
     [self waitForExpectationsWithTimeout:0.2 handler:nil];
+
+    XCTAssertEqual([MParticle _wrapperSdk_internal], wrapperSdk);
+    XCTAssertEqualObjects([MParticle _wrapperSdkVersion_internal], wrapperSdkVersion);
 
     OCMVerifyAll(mockContainer);
     

@@ -2076,4 +2076,12 @@ MPLog* logger;
     }];
 }
 
++ (MPWrapperSdk)_wrapperSdk_internal {
+    return _wrapperSdk;
+}
+
++ (nullable NSString *)_wrapperSdkVersion_internal {
+    return _wrapperSdkVersion;
+}
+
 @end

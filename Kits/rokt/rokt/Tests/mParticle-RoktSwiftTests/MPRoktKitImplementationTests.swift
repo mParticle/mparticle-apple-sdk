@@ -366,6 +366,25 @@ private final class ConsentFixture {
 }
 
 struct MPRoktKitImplementationTests {
+    @Test func setWrapperSdkMapsEachWrapperToItsFrameworkType() {
+        let cases: [(MPWrapperSdk, RoktFrameworkType)] = [
+            (.reactNative, .ReactNative),
+            (.cordova, .Cordova),
+            (.flutter, .Flutter),
+            (.maui, .Maui),
+            (.unity, .iOS)
+        ]
+        for (wrapper, expected) in cases {
+            let client = MockRoktSDKClient()
+            let implementation = MPRoktKitImplementation(roktClient: client, identityClient: MockIdentityClient())
+
+            let status = implementation.setWrapperSDK(wrapper, version: "3.1.4")
+
+            #expect(status.returnCode == .success)
+            #expect(client.frameworkType == expected)
+        }
+    }
+
     private func makeNoTargetingImplementation(
         currentUser: TestUser,
         filteredUser: TestFilteredUser,

@@ -17,10 +17,13 @@ import RoktContracts
 import mParticle_Rokt_Swift
 
 private final class LayoutRoktClient: MPRoktSDKClient {
-    func initialize(tagID: String, sdkVersion: String, kitVersion: String) {}
+    var initialized = false
+    var frameworkType: RoktFrameworkType?
+
+    func initialize(tagID: String, sdkVersion: String, kitVersion: String) { initialized = true }
     func setCustomBaseURL(_ url: URL) {}
     func setLogLevel(_ level: RoktLogLevel) {}
-    func setFrameworkType(_ type: RoktFrameworkType) {}
+    func setFrameworkType(_ type: RoktFrameworkType) { frameworkType = type }
     func selectPlacements(
         identifier: String,
         attributes: [String: String],
@@ -96,6 +99,58 @@ private final class LayoutProfileKitAPI: MPKitAPI {
 @Suite(.serialized)
 // swiftlint:disable:next type_name
 struct mParticle_Rokt_SwiftTests {
+
+    // didFinishLaunching sets the active kit instance, so these live in this serialized suite.
+    @Test func launchAfterAWrapperIdentifiedItselfSendsItsFrameworkToRokt() {
+        let client = LayoutRoktClient()
+        let implementation = MPRoktKitImplementation(
+            roktClient: client,
+            identityClient: LayoutIdentityClient(),
+            storedWrapperSdk: { .reactNative }
+        )
+        let owner = MPKitRokt()
+        implementation.setContext(owner: owner, kitAPI: nil)
+
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        defer { implementation.stop() }
+
+        #expect(status.returnCode == .success)
+        #expect(client.initialized)
+        #expect(client.frameworkType == .ReactNative)
+    }
+
+    @Test func launchAfterAMauiWrapperIdentifiedItselfReportsMaui() {
+        let client = LayoutRoktClient()
+        let implementation = MPRoktKitImplementation(
+            roktClient: client,
+            identityClient: LayoutIdentityClient(),
+            storedWrapperSdk: { .maui }
+        )
+        let owner = MPKitRokt()
+        implementation.setContext(owner: owner, kitAPI: nil)
+
+        _ = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        defer { implementation.stop() }
+
+        #expect(client.frameworkType == .Maui)
+    }
+
+    @Test func launchWithoutAWrapperSetsNoFramework() {
+        let client = LayoutRoktClient()
+        let implementation = MPRoktKitImplementation(
+            roktClient: client,
+            identityClient: LayoutIdentityClient(),
+            storedWrapperSdk: { MPWrapperSdk.none }
+        )
+        let owner = MPKitRokt()
+        implementation.setContext(owner: owner, kitAPI: nil)
+
+        _ = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        defer { implementation.stop() }
+
+        #expect(client.initialized)
+        #expect(client.frameworkType == nil)
+    }
 
     // The SwiftUI layout resolves the active kit instance, which only this serialized suite sets.
     @Test func layoutConfirmationWithoutPaymentTypeDoesNotSendTheEarlierOrdersValue() {

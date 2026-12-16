@@ -1234,6 +1234,16 @@ Defaults to false. Prevents the eventsHost above from overwriting the alias endp
  */
 + (void)_setWrapperSdk_internal:(MPWrapperSdk)wrapperSdk version:(nonnull NSString *)wrapperSdkVersion;
 
+/**
+ Internal use only. The wrapper SDK first set with `_setWrapperSdk_internal:version:`, for kits created after that call.
+ */
++ (MPWrapperSdk)_wrapperSdk_internal;
+
+/**
+ Internal use only. The wrapper SDK version first set with `_setWrapperSdk_internal:version:`, or nil if none was set.
+ */
++ (nullable NSString *)_wrapperSdkVersion_internal;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -226,6 +226,7 @@ public final class MPRoktKitImplementation: NSObject {
     private weak var kitAPI: MPKitAPI?
     private let roktClient: MPRoktSDKClient
     private let identityClient: MPRoktIdentityClient
+    private let storedWrapperSdk: () -> MPWrapperSdk
     private let pendingAttributesLock = NSLock()
     private var pendingMappedAttributes: [String: String] = [:]
     private var pendingClearedPrivacyKeys: Set<String> = []
@@ -259,10 +260,12 @@ public final class MPRoktKitImplementation: NSObject {
 
     init(
         roktClient: MPRoktSDKClient,
-        identityClient: MPRoktIdentityClient? = nil
+        identityClient: MPRoktIdentityClient? = nil,
+        storedWrapperSdk: @escaping () -> MPWrapperSdk = { MParticle._wrapperSdk_internal() }
     ) {
         self.roktClient = roktClient
         self.identityClient = identityClient ?? DefaultMPRoktIdentityClient()
+        self.storedWrapperSdk = storedWrapperSdk
         super.init()
     }
 
@@ -294,6 +297,11 @@ public final class MPRoktKitImplementation: NSObject {
 
         if let customBaseURL = MParticle.sharedInstance().networkOptions?.customBaseURL {
             roktClient.setCustomBaseURL(customBaseURL)
+        }
+
+        let wrapperSDK = storedWrapperSdk()
+        if wrapperSDK != MPWrapperSdk.none {
+            roktClient.setFrameworkType(Self.roktFrameworkType(wrapperSDK))
         }
 
         roktClient.initialize(
@@ -1746,6 +1754,7 @@ public final class MPRoktKitImplementation: NSObject {
         case .cordova: return .Cordova
         case .reactNative: return .ReactNative
         case .flutter: return .Flutter
+        case .maui: return .Maui
         default: return .iOS
         }
     }
