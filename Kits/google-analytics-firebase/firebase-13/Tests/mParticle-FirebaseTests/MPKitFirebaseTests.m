@@ -542,11 +542,23 @@
     options.collectUserAgent = NO;
     options.trackNotifications = NO;
     options.uploadInterval = 600;
+    // Capture a batch only when it carries the event this phase logged. Another batch can be built
+    // while the phase flags flip (leftover launch or session messages, or a second batch from the
+    // granted upload). That batch still holds the instance ID written before consent was revoked, so
+    // taking whichever batch comes next made the denied assertion race the revoke.
+    BOOL (^batchContainsEvent)(NSDictionary *, NSString *) = ^BOOL(NSDictionary *batch, NSString *eventName) {
+        for (NSDictionary *message in batch[@"msgs"]) {
+            if ([message isKindOfClass:[NSDictionary class]] && [message[@"n"] isEqual:eventName]) {
+                return YES;
+            }
+        }
+        return NO;
+    };
     options.onCreateBatch = ^NSDictionary * _Nullable(NSDictionary *batch) {
-        if (readyForGrantedBatch && !waitingForDeniedBatch && grantedBatch == nil) {
+        if (readyForGrantedBatch && grantedBatch == nil && batchContainsEvent(batch, @"granted_event")) {
             grantedBatch = [batch copy];
             [grantedBatchExpectation fulfill];
-        } else if (waitingForDeniedBatch && deniedBatch == nil) {
+        } else if (waitingForDeniedBatch && deniedBatch == nil && batchContainsEvent(batch, @"denied_event")) {
             deniedBatch = [batch copy];
             [deniedBatchExpectation fulfill];
         }
