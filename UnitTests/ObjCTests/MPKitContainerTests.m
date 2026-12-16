@@ -226,6 +226,42 @@ static dispatch_block_t gOnScopedPlacementInvoked = nil;
 }
 @end
 
+@interface MPRadarAnonymousLogoutStopTestKit : MPKitTestClass
+@property (nonatomic, assign) NSInteger stopCallCount;
+@property (nonatomic, assign) NSInteger logoutCallCount;
+@end
+@implementation MPRadarAnonymousLogoutStopTestKit
++ (NSNumber *)kitCode {
+    return @(MPKitInstanceRadar);
+}
+- (void)stop {
+    self.stopCallCount += 1;
+    [self setValue:@NO forKey:@"started"];
+}
+- (MPKitExecStatus *)onLogoutComplete:(FilteredMParticleUser *)user request:(FilteredMPIdentityApiRequest *)request {
+    self.logoutCallCount += 1;
+    return [[MPKitExecStatus alloc] initWithSDKCode:[[self class] kitCode] returnCode:MPKitReturnCodeSuccess];
+}
+@end
+
+@interface MPAnonymousLogoutStopTestKit : MPKitTestClass
+@property (nonatomic, assign) NSInteger stopCallCount;
+@property (nonatomic, assign) NSInteger logoutCallCount;
+@end
+@implementation MPAnonymousLogoutStopTestKit
++ (NSNumber *)kitCode {
+    return @123464;
+}
+- (void)stop {
+    self.stopCallCount += 1;
+    [self setValue:@NO forKey:@"started"];
+}
+- (MPKitExecStatus *)onLogoutComplete:(FilteredMParticleUser *)user request:(FilteredMPIdentityApiRequest *)request {
+    self.logoutCallCount += 1;
+    return [[MPKitExecStatus alloc] initWithSDKCode:[[self class] kitCode] returnCode:MPKitReturnCodeSuccess];
+}
+@end
+
 @interface MPDelayedConsentReplayTestKit : MPConsentReplayTestKit
 @end
 @implementation MPDelayedConsentReplayTestKit
@@ -5928,6 +5964,72 @@ static atomic_bool gKitsInitializedBlockReturned;
 
     XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[@"sv-queued-valid", [NSNull null]]));
     XCTAssertNil([[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId]);
+}
+
+- (void)testSameUserLogoutStopsOnlyRadarKitExcludedAsAnonymousUser {
+    MPKitRegister *radarRegistration = [[MPKitRegister alloc] initWithName:@"RadarAnonymousLogoutStopTest" className:@"MPRadarAnonymousLogoutStopTestKit"];
+    self.consentTestRegister = radarRegistration;
+    [MPKitContainer_PRIVATE registerKit:radarRegistration];
+
+    MPKitRegister *otherRegistration = [[MPKitRegister alloc] initWithName:@"AnonymousLogoutStopTest" className:@"MPAnonymousLogoutStopTestKit"];
+    self.identityTestRegister = otherRegistration;
+    [MPKitContainer_PRIVATE registerKit:otherRegistration];
+
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    BOOL previousLoggedIn = currentUser.isLoggedIn;
+    __block NSNumber *inactiveKitCode = nil;
+    id observer = [[NSNotificationCenter defaultCenter] addObserverForName:mParticleKitDidBecomeInactiveNotification
+                                                                    object:nil
+                                                                     queue:nil
+                                                                usingBlock:^(NSNotification * _Nonnull note) {
+        inactiveKitCode = note.userInfo[mParticleKitInstanceKey];
+    }];
+    @try {
+        [currentUser setValue:@YES forKey:@"isLoggedIn"];
+        NSArray<NSDictionary *> *configs = @[
+            @{@"id": @(MPKitInstanceRadar), @"eau": @YES, @"as": @{@"test": @YES}},
+            @{@"id": @123464, @"eau": @YES, @"as": @{@"test": @YES}}
+        ];
+        [kitContainer configureKits:configs];
+        MPRadarAnonymousLogoutStopTestKit *radarKit = (MPRadarAnonymousLogoutStopTestKit *)radarRegistration.wrapperInstance;
+        MPAnonymousLogoutStopTestKit *otherKit = (MPAnonymousLogoutStopTestKit *)otherRegistration.wrapperInstance;
+        XCTAssertNotNil(radarKit);
+        XCTAssertTrue(radarKit.started);
+        XCTAssertNotNil(otherKit);
+        XCTAssertTrue(otherKit.started);
+
+        // Simulate logout retaining the same MPID (user becomes anonymous, reconfigureKits is skipped).
+        [currentUser setValue:@NO forKey:@"isLoggedIn"];
+        [kitContainer forwardIdentitySDKCall:@selector(onLogoutComplete:request:) kitHandler:^(id<MPKitProtocol> wrapper, MPKitConfiguration *config) {
+            FilteredMParticleUser *filteredUser = [[FilteredMParticleUser alloc] initWithMParticleUser:currentUser kitConfiguration:config];
+            FilteredMPIdentityApiRequest *filteredRequest = [[FilteredMPIdentityApiRequest alloc] initWithIdentityRequest:[MPIdentityApiRequest requestWithEmptyUser] kitConfiguration:config];
+            [wrapper onLogoutComplete:filteredUser request:filteredRequest];
+        }];
+
+        // Radar is detached and torn down via teardownDetachedWrapperInstance:forIntegrationId:.
+        XCTAssertEqual(radarKit.logoutCallCount, 0);
+        XCTAssertEqual(radarKit.stopCallCount, 1);
+        XCTAssertFalse(radarKit.started);
+        XCTAssertNil(radarRegistration.wrapperInstance);
+        XCTAssertEqualObjects(inactiveKitCode, @(MPKitInstanceRadar));
+
+        // Other excludeAnonymousUsers kits keep their existing logout lifecycle untouched.
+        XCTAssertEqual(otherKit.logoutCallCount, 0);
+        XCTAssertEqual(otherKit.stopCallCount, 0);
+        XCTAssertTrue(otherKit.started);
+        XCTAssertEqual(otherRegistration.wrapperInstance, otherKit);
+
+        // Logging back in should instantiate and start a fresh Radar wrapper instance.
+        [currentUser setValue:@YES forKey:@"isLoggedIn"];
+        [kitContainer configureKits:configs];
+        MPRadarAnonymousLogoutStopTestKit *restartedRadarKit = (MPRadarAnonymousLogoutStopTestKit *)radarRegistration.wrapperInstance;
+        XCTAssertNotNil(restartedRadarKit);
+        XCTAssertNotEqual(restartedRadarKit, radarKit);
+        XCTAssertTrue(restartedRadarKit.started);
+    } @finally {
+        [[NSNotificationCenter defaultCenter] removeObserver:observer];
+        [currentUser setValue:@(previousLoggedIn) forKey:@"isLoggedIn"];
+    }
 }
 
 @end

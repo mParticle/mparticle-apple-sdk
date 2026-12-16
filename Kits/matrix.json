@@ -555,6 +555,19 @@
     ]
   },
   {
+    "name": "radar-4",
+    "local_path": "Kits/radar/radar-4",
+    "podspec": "Kits/radar/radar-4/mParticle-Radar-4.podspec",
+    "dest_repo": "mparticle-apple-integration-radar-4",
+    "schemes": [
+      {
+        "scheme": "mParticle-Radar",
+        "module": "mParticle_Radar",
+        "destination": "iOS"
+      }
+    ]
+  },
+  {
     "name": "rokt",
     "local_path": "Kits/rokt/rokt",
     "podspec": "Kits/rokt/rokt/mParticle-Rokt.podspec",

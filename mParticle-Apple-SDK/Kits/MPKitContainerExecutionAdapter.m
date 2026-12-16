@@ -2438,6 +2438,45 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
             }
         }
     }
+
+    if (selector == @selector(onLogoutComplete:request:)) {
+        // A logout that retains the same MPID skips reconfigureKits, and activeKitsRegistry
+        // excludes kits whose excludeAnonymousUsers flag now filters out the logged-out user.
+        // Scoped to Radar (MPKitInstanceRadar) so other excludeAnonymousUsers kits (such as
+        // Braze or Rokt) keep their existing logout lifecycle: detach and tear down a started
+        // Radar kit that implements -stop so background tracking and kit identity do not
+        // persist past logout, and so the next login builds a fresh kit instance through
+        // startKitRegister: instead of calling -start on a torn-down wrapper.
+        dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_FOREVER);
+        id<MPKitProtocol> radarToStop = nil;
+        NSNumber *radarIntegrationId = nil;
+        for (id<MPExtensionKitProtocol> kitRegister in [MPKitContainer_PRIVATE registeredKits]) {
+            if (![kitRegister.code isEqualToNumber:@(MPKitInstanceRadar)]) {
+                continue;
+            }
+            id<MPKitProtocol> kitInstance = kitRegister.wrapperInstance;
+            MPKitConfiguration *kitConfiguration = self.kitConfigurations[kitRegister.code];
+            if (kitInstance != nil &&
+                MPKitIsStarted(kitInstance) &&
+                ![activeKitsRegistry containsObject:kitRegister] &&
+                [self isExcludedAsAnonymousUser:kitConfiguration] &&
+                [kitInstance respondsToSelector:@selector(stop)]) {
+                kitRegister.wrapperInstance = nil;
+                radarToStop = kitInstance;
+                radarIntegrationId = kitRegister.code;
+            }
+            break;
+        }
+        dispatch_semaphore_signal(kitsSemaphore);
+
+        if (radarToStop != nil && radarIntegrationId != nil) {
+            @try {
+                [self teardownDetachedWrapperInstance:radarToStop forIntegrationId:radarIntegrationId];
+            } @catch (NSException *e) {
+                MPILogError(@"Kit stop threw an exception: %@", e);
+            }
+        }
+    }
 }
 
 - (void)forwardSDKCall:(SEL)selector batch:(NSDictionary *)batch kitHandler:(void (^)(id<MPKitProtocol> kit, NSDictionary *batch, MPKitConfiguration * _Nonnull kitConfiguration))kitHandler {
