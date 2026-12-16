@@ -8,10 +8,11 @@ import Rokt_Widget
 /// Production uses `DefaultMPRoktSDKClient`; tests inject a recorder so the Swift implementation
 /// can be verified without starting the Rokt SDK or relying on Objective-C runtime mocks.
 protocol MPRoktSDKClient {
-    func initialize(tagID: String, sdkVersion: String, kitVersion: String)
+    func initialize(tagID: String, sdkVersion: String, kitVersion: String, wrapperSdkVersion: String?)
     func setCustomBaseURL(_ url: URL)
     func setLogLevel(_ level: RoktLogLevel)
     func setFrameworkType(_ type: RoktFrameworkType)
+    func setFrameworkType(_ type: RoktFrameworkType, wrapperSdkVersion: String)
     func selectPlacements(
         identifier: String,
         attributes: [String: String],
@@ -65,13 +66,21 @@ private final class DefaultMPRoktIdentityClient: MPRoktIdentityClient {
 
 /// Production adapter for the Rokt static API.
 private final class DefaultMPRoktSDKClient: MPRoktSDKClient {
-    func initialize(tagID: String, sdkVersion: String, kitVersion: String) {
-        Rokt.initWith(roktTagId: tagID, mParticleSdkVersion: sdkVersion, mParticleKitVersion: kitVersion)
+    func initialize(tagID: String, sdkVersion: String, kitVersion: String, wrapperSdkVersion: String?) {
+        Rokt.initWith(
+            roktTagId: tagID,
+            mParticleSdkVersion: sdkVersion,
+            mParticleKitVersion: kitVersion,
+            mParticleWrapperSdkVersion: wrapperSdkVersion
+        )
     }
 
     func setCustomBaseURL(_ url: URL) { Rokt.setCustomBaseURL(url) }
     func setLogLevel(_ level: RoktLogLevel) { Rokt.setLogLevel(level) }
     func setFrameworkType(_ type: RoktFrameworkType) { Rokt.setFrameworkType(frameworkType: type) }
+    func setFrameworkType(_ type: RoktFrameworkType, wrapperSdkVersion: String) {
+        Rokt.setFrameworkType(frameworkType: type, wrapperSdkVersion: wrapperSdkVersion)
+    }
 
     func selectPlacements(
         identifier: String,
@@ -226,7 +235,7 @@ public final class MPRoktKitImplementation: NSObject {
     private weak var kitAPI: MPKitAPI?
     private let roktClient: MPRoktSDKClient
     private let identityClient: MPRoktIdentityClient
-    private let storedWrapperSdk: () -> MPWrapperSdk
+    private let storedWrapperSdk: () -> (MPWrapperSdk, String?)
     private let pendingAttributesLock = NSLock()
     private var pendingMappedAttributes: [String: String] = [:]
     private var pendingClearedPrivacyKeys: Set<String> = []
@@ -261,7 +270,9 @@ public final class MPRoktKitImplementation: NSObject {
     init(
         roktClient: MPRoktSDKClient,
         identityClient: MPRoktIdentityClient? = nil,
-        storedWrapperSdk: @escaping () -> MPWrapperSdk = { MParticle._wrapperSdk_internal() }
+        storedWrapperSdk: @escaping () -> (MPWrapperSdk, String?) = {
+            (MParticle._wrapperSdk_internal(), MParticle._wrapperSdkVersion_internal())
+        }
     ) {
         self.roktClient = roktClient
         self.identityClient = identityClient ?? DefaultMPRoktIdentityClient()
@@ -299,7 +310,7 @@ public final class MPRoktKitImplementation: NSObject {
             roktClient.setCustomBaseURL(customBaseURL)
         }
 
-        let wrapperSDK = storedWrapperSdk()
+        let (wrapperSDK, wrapperSDKVersion) = storedWrapperSdk()
         if wrapperSDK != MPWrapperSdk.none {
             roktClient.setFrameworkType(Self.roktFrameworkType(wrapperSDK))
         }
@@ -307,7 +318,8 @@ public final class MPRoktKitImplementation: NSObject {
         roktClient.initialize(
             tagID: partnerID,
             sdkVersion: MParticle.sharedInstance().version,
-            kitVersion: Constants.kitVersion
+            kitVersion: Constants.kitVersion,
+            wrapperSdkVersion: wrapperSDK == MPWrapperSdk.none ? nil : wrapperSDKVersion
         )
         return status(.success)
     }
@@ -316,12 +328,27 @@ public final class MPRoktKitImplementation: NSObject {
     @objc public func start() {
         guard !started else { return }
         started = true
+        applyStoredWrapperSdk()
         DispatchQueue.main.async {
             NotificationCenter.default.post(
                 name: .mParticleKitDidBecomeActive,
                 object: nil,
                 userInfo: [mParticleKitInstanceKey: NSNumber(value: Constants.kitCode)]
             )
+        }
+    }
+
+    /// Core forwards `setWrapperSdk:version:` only to active kits, and this kit becomes active in
+    /// `start()`, after Rokt init. A wrapper that identified itself after launch but before then
+    /// reached neither path, so `start()` applies what core stored.
+    private func applyStoredWrapperSdk() {
+        let (wrapperSDK, wrapperSDKVersion) = storedWrapperSdk()
+        guard wrapperSDK != MPWrapperSdk.none else { return }
+        let frameworkType = Self.roktFrameworkType(wrapperSDK)
+        if let wrapperSDKVersion, !wrapperSDKVersion.isEmpty {
+            roktClient.setFrameworkType(frameworkType, wrapperSdkVersion: wrapperSDKVersion)
+        } else {
+            roktClient.setFrameworkType(frameworkType)
         }
     }
 
@@ -620,7 +647,7 @@ public final class MPRoktKitImplementation: NSObject {
 
     @objc(setWrapperSdk:version:)
     public func setWrapperSDK(_ wrapperSDK: MPWrapperSdk, version: String) -> MPKitExecStatus {
-        roktClient.setFrameworkType(Self.roktFrameworkType(wrapperSDK))
+        roktClient.setFrameworkType(Self.roktFrameworkType(wrapperSDK), wrapperSdkVersion: version)
         return status(.success)
     }
 

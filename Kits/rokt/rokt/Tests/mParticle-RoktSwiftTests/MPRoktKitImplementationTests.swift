@@ -25,12 +25,22 @@ private final class MockRoktSDKClient: MPRoktSDKClient {
     var purchase: Purchase?
     var eventIdentifier: String?
     var frameworkType: RoktFrameworkType?
+    var wrapperSdkVersion: String?
+    var initializedWrapperSdkVersion: String?
+    var initialized = false
     var calls: [String] = []
 
-    func initialize(tagID: String, sdkVersion: String, kitVersion: String) {}
+    func initialize(tagID: String, sdkVersion: String, kitVersion: String, wrapperSdkVersion: String?) {
+        initialized = true
+        initializedWrapperSdkVersion = wrapperSdkVersion
+    }
     func setCustomBaseURL(_ url: URL) {}
     func setLogLevel(_ level: RoktLogLevel) {}
     func setFrameworkType(_ type: RoktFrameworkType) { frameworkType = type }
+    func setFrameworkType(_ type: RoktFrameworkType, wrapperSdkVersion: String) {
+        frameworkType = type
+        self.wrapperSdkVersion = wrapperSdkVersion
+    }
     func selectPlacements(
         identifier: String,
         attributes: [String: String],
@@ -366,7 +376,7 @@ private final class ConsentFixture {
 }
 
 struct MPRoktKitImplementationTests {
-    @Test func setWrapperSdkMapsEachWrapperToItsFrameworkType() {
+    @Test func setWrapperSdkSendsFrameworkAndVersionToRokt() {
         let cases: [(MPWrapperSdk, RoktFrameworkType)] = [
             (.reactNative, .ReactNative),
             (.cordova, .Cordova),
@@ -382,6 +392,7 @@ struct MPRoktKitImplementationTests {
 
             #expect(status.returnCode == .success)
             #expect(client.frameworkType == expected)
+            #expect(client.wrapperSdkVersion == "3.1.4")
         }
     }
 

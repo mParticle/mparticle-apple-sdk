@@ -101,9 +101,9 @@
     // Rokt is a Swift class without an explicit ObjC name, so the runtime knows it module-qualified.
     Class roktClass = NSClassFromString(@"Rokt_Widget.Rokt") ?: NSClassFromString(@"Rokt");
     Method initialize = class_getClassMethod(roktClass,
-                                             NSSelectorFromString(@"initWithRoktTagId:mParticleSdkVersion:mParticleKitVersion:"));
+                                             NSSelectorFromString(@"initWithRoktTagId:mParticleSdkVersion:mParticleKitVersion:mParticleWrapperSdkVersion:"));
     XCTAssertTrue(initialize != NULL, @"Rokt initializer not found; the stub below would not apply.");
-    void (^skipInitialization)(id, id, id, id) = ^(id _self, id tagId, id sdkVersion, id kitVersion) {};
+    void (^skipInitialization)(id, id, id, id, id) = ^(id _self, id tagId, id sdkVersion, id kitVersion, id wrapperVersion) {};
     IMP initializationStub = imp_implementationWithBlock(skipInitialization);
     IMP originalInitialization = method_setImplementation(initialize, initializationStub);
 

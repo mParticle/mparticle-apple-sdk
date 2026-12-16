@@ -18,12 +18,21 @@ import mParticle_Rokt_Swift
 
 private final class LayoutRoktClient: MPRoktSDKClient {
     var initialized = false
+    var initializedWrapperSdkVersion: String?
     var frameworkType: RoktFrameworkType?
+    var wrapperSdkVersion: String?
 
-    func initialize(tagID: String, sdkVersion: String, kitVersion: String) { initialized = true }
+    func initialize(tagID: String, sdkVersion: String, kitVersion: String, wrapperSdkVersion: String?) {
+        initialized = true
+        initializedWrapperSdkVersion = wrapperSdkVersion
+    }
     func setCustomBaseURL(_ url: URL) {}
     func setLogLevel(_ level: RoktLogLevel) {}
     func setFrameworkType(_ type: RoktFrameworkType) { frameworkType = type }
+    func setFrameworkType(_ type: RoktFrameworkType, wrapperSdkVersion: String) {
+        frameworkType = type
+        self.wrapperSdkVersion = wrapperSdkVersion
+    }
     func selectPlacements(
         identifier: String,
         attributes: [String: String],
@@ -101,12 +110,12 @@ private final class LayoutProfileKitAPI: MPKitAPI {
 struct mParticle_Rokt_SwiftTests {
 
     // didFinishLaunching sets the active kit instance, so these live in this serialized suite.
-    @Test func launchAfterAWrapperIdentifiedItselfSendsItsFrameworkToRokt() {
+    @Test func launchAfterAWrapperIdentifiedItselfSendsItsFrameworkAndVersionToRokt() {
         let client = LayoutRoktClient()
         let implementation = MPRoktKitImplementation(
             roktClient: client,
             identityClient: LayoutIdentityClient(),
-            storedWrapperSdk: { .reactNative }
+            storedWrapperSdk: { (.reactNative, "4.0.1") }
         )
         let owner = MPKitRokt()
         implementation.setContext(owner: owner, kitAPI: nil)
@@ -117,6 +126,7 @@ struct mParticle_Rokt_SwiftTests {
         #expect(status.returnCode == .success)
         #expect(client.initialized)
         #expect(client.frameworkType == .ReactNative)
+        #expect(client.initializedWrapperSdkVersion == "4.0.1")
     }
 
     @Test func launchAfterAMauiWrapperIdentifiedItselfReportsMaui() {
@@ -124,7 +134,7 @@ struct mParticle_Rokt_SwiftTests {
         let implementation = MPRoktKitImplementation(
             roktClient: client,
             identityClient: LayoutIdentityClient(),
-            storedWrapperSdk: { .maui }
+            storedWrapperSdk: { (.maui, "2.0.0") }
         )
         let owner = MPKitRokt()
         implementation.setContext(owner: owner, kitAPI: nil)
@@ -133,14 +143,15 @@ struct mParticle_Rokt_SwiftTests {
         defer { implementation.stop() }
 
         #expect(client.frameworkType == .Maui)
+        #expect(client.initializedWrapperSdkVersion == "2.0.0")
     }
 
-    @Test func launchWithoutAWrapperSetsNoFramework() {
+    @Test func launchWithoutAWrapperSendsNoFrameworkOrWrapperVersion() {
         let client = LayoutRoktClient()
         let implementation = MPRoktKitImplementation(
             roktClient: client,
             identityClient: LayoutIdentityClient(),
-            storedWrapperSdk: { MPWrapperSdk.none }
+            storedWrapperSdk: { (MPWrapperSdk.none, nil) }
         )
         let owner = MPKitRokt()
         implementation.setContext(owner: owner, kitAPI: nil)
@@ -150,6 +161,47 @@ struct mParticle_Rokt_SwiftTests {
 
         #expect(client.initialized)
         #expect(client.frameworkType == nil)
+        #expect(client.initializedWrapperSdkVersion == nil)
+    }
+
+    @Test func startAppliesAWrapperThatIdentifiedItselfAfterLaunch() {
+        let client = LayoutRoktClient()
+        var stored: (MPWrapperSdk, String?) = (MPWrapperSdk.none, nil)
+        let implementation = MPRoktKitImplementation(
+            roktClient: client,
+            identityClient: LayoutIdentityClient(),
+            storedWrapperSdk: { stored }
+        )
+        let owner = MPKitRokt()
+        implementation.setContext(owner: owner, kitAPI: nil)
+
+        _ = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        defer { implementation.stop() }
+        #expect(client.frameworkType == nil)
+
+        stored = (.flutter, "2.3.2")
+        implementation.start()
+
+        #expect(client.frameworkType == .Flutter)
+        #expect(client.wrapperSdkVersion == "2.3.2")
+    }
+
+    @Test func startWithoutAWrapperSetsNoFramework() {
+        let client = LayoutRoktClient()
+        let implementation = MPRoktKitImplementation(
+            roktClient: client,
+            identityClient: LayoutIdentityClient(),
+            storedWrapperSdk: { (MPWrapperSdk.none, nil) }
+        )
+        let owner = MPKitRokt()
+        implementation.setContext(owner: owner, kitAPI: nil)
+
+        _ = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        defer { implementation.stop() }
+        implementation.start()
+
+        #expect(client.frameworkType == nil)
+        #expect(client.wrapperSdkVersion == nil)
     }
 
     // The SwiftUI layout resolves the active kit instance, which only this serialized suite sets.
@@ -224,9 +276,10 @@ struct mParticle_Rokt_SwiftTests {
     @Test func testLayoutWithMalformedRoktConfiguration() throws {
         let initialize = try #require(class_getClassMethod(
             Rokt.self,
-            NSSelectorFromString("initWithRoktTagId:mParticleSdkVersion:mParticleKitVersion:")
+            NSSelectorFromString("initWithRoktTagId:mParticleSdkVersion:mParticleKitVersion:mParticleWrapperSdkVersion:")
         ))
-        let skipInitialization: @convention(block) (AnyObject, AnyObject?, AnyObject?, AnyObject?) -> Void = { _, _, _, _ in }
+        typealias InitializeBlock = @convention(block) (AnyObject, AnyObject?, AnyObject?, AnyObject?, AnyObject?) -> Void
+        let skipInitialization: InitializeBlock = { _, _, _, _, _ in }
         let initializationStub = imp_implementationWithBlock(skipInitialization)
         let originalInitialization = method_setImplementation(initialize, initializationStub)
         defer {
