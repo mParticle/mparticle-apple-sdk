@@ -119,6 +119,35 @@ final class MPKitApptimizeTests: XCTestCase {
         XCTAssertEqual(buildOptions(kit)?.count, defaultOptionCount + 3)
     }
 
+    func testTrackExperimentsRespectsBooleanConfiguration() {
+        let disabledCases: [Any] = ["false", "NO", "0", false, 0, NSNull(), [Any]()]
+        for value in disabledCases {
+            let kit = MPKitApptimize()
+            kit.configuration = ["trackExperiments": value]
+
+            XCTAssertEqual(kit.value(forKey: "shouldTrackExperiments") as? Bool, false,
+                           "trackExperiments \(value) should not enable experiment tracking")
+        }
+
+        let missingKit = MPKitApptimize()
+        missingKit.configuration = [:]
+        XCTAssertEqual(missingKit.value(forKey: "shouldTrackExperiments") as? Bool, false)
+
+        let enabledCases: [Any] = ["true", "YES", "1", true, 1]
+        for value in enabledCases {
+            let kit = MPKitApptimize()
+            kit.configuration = ["trackExperiments": value]
+
+            XCTAssertEqual(kit.value(forKey: "shouldTrackExperiments") as? Bool, true,
+                           "trackExperiments \(value) should enable experiment tracking")
+        }
+
+        let overriddenKit = MPKitApptimize()
+        overriddenKit.configuration = ["trackExperiments": "true"]
+        overriddenKit.launchOptions = ["trackExperiments": "false"]
+        XCTAssertEqual(overriddenKit.value(forKey: "shouldTrackExperiments") as? Bool, false)
+    }
+
     private func buildOptions(_ kit: MPKitApptimize) -> NSDictionary? {
         kit.perform(Selector(("buildApptimizeOptions")))?.takeUnretainedValue() as? NSDictionary
     }

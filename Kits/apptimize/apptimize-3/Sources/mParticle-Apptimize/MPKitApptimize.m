@@ -173,9 +173,15 @@ static NSString *const TRACK_EXPERIMENTS = @"trackExperiments";
     return @([value doubleValue]);
 }
 
+- (BOOL)shouldTrackExperiments {
+    return [[self configBoolForKey:TRACK_EXPERIMENTS] boolValue];
+}
+
 - (void) configureExperimentTracking {
-    BOOL enable = [self configValueForKey:TRACK_EXPERIMENTS] != nil;
-    if (enable) {
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:ApptimizeTestRunNotification
+                                                  object:nil];
+    if ([self shouldTrackExperiments]) {
         [[NSNotificationCenter defaultCenter] addObserver:self
                                                  selector:@selector(experimentDidGetViewed:)
                                                      name:ApptimizeTestRunNotification

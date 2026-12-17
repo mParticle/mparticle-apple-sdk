@@ -13,6 +13,7 @@
 }
 
 @property (nonatomic, strong) NSMutableDictionary *customDimensions;
+@property (nonatomic, strong, nullable) NSNumber *lastUserId;
 
 @end
 
@@ -241,12 +242,14 @@ static NSArray<NSString *> *MPLocalyticsIdentifierNames(void) {
     NSNumber *customDimensionValue = self.customDimensions[key];
     
     if (customDimensionValue) {
-        [Localytics setValue:value forCustomDimension:[customDimensionValue integerValue]];
+        if ([customDimensionValue integerValue] >= 0) {
+            [self setLocalyticsValue:value forCustomDimension:[customDimensionValue unsignedIntegerValue]];
+        }
     } else {
         if ([key isEqualToString:mParticleUserAttributeFirstName]) {
-            [Localytics setCustomerFirstName:value];
+            [self setLocalyticsCustomerFirstName:value];
         } else if ([key isEqualToString:mParticleUserAttributeLastName]) {
-            [Localytics setCustomerLastName:value];
+            [self setLocalyticsCustomerLastName:value];
         }
     }
     
@@ -315,10 +318,11 @@ static NSArray<NSString *> *MPLocalyticsIdentifierNames(void) {
     return execStatus;
 }
 
-- (nonnull MPKitExecStatus *)onLogoutComplete:(nonnull FilteredMParticleUser *)user request:(nonnull FilteredMPIdentityApiRequest *)request {
-    // setUserIdentity:identityType: only ever sets values, and the core never forwards a removed
-    // identity, so take back what the previous user left: the customer id, the email and every
-    // identifier the kit writes.
+- (void)resetUserStateForUser:(nonnull FilteredMParticleUser *)user {
+    // setUserIdentity:identityType: and setUserAttribute:value: only ever set values, and the core
+    // never forwards a removed identity or attribute on user change, so take back what the previous
+    // user left: the customer id, the email, every identifier the kit writes, the customer name and
+    // every mapped custom dimension.
     [self setLocalyticsCustomerId:nil];
     [self setLocalyticsCustomerEmail:nil];
     NSArray<NSString *> *identifierNames = MPLocalyticsIdentifierNames();
@@ -328,10 +332,24 @@ static NSArray<NSString *> *MPLocalyticsIdentifierNames(void) {
         }
         [self setLocalyticsValue:nil forIdentifier:identifierNames[type]];
     }
+    [self setLocalyticsCustomerFirstName:nil];
+    [self setLocalyticsCustomerLastName:nil];
 
-    // The core forwards a logout request's identities to setUserIdentity:identityType: before this
-    // callback, so apply the new user's identities again after the clear. Device identities share the
-    // dictionary and are skipped, as the core never forwards them to setUserIdentity:identityType:.
+    NSMutableSet<NSNumber *> *dimensionSet = [NSMutableSet set];
+    for (id value in self.customDimensions.allValues) {
+        if ([value isKindOfClass:[NSNumber class]] && [(NSNumber *)value integerValue] >= 0) {
+            [dimensionSet addObject:(NSNumber *)value];
+        }
+    }
+    NSArray<NSNumber *> *sortedDimensions = [dimensionSet.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    for (NSNumber *dimension in sortedDimensions) {
+        [self setLocalyticsValue:nil forCustomDimension:dimension.unsignedIntegerValue];
+    }
+
+    // The core forwards a request's identities to setUserIdentity:identityType: before this
+    // callback, so apply the current user's identities and mapped profile attributes again after
+    // the clear. Device identities share the dictionary and are skipped, as the core never forwards
+    // them to setUserIdentity:identityType:.
     [user.userIdentities enumerateKeysAndObjectsUsingBlock:^(NSNumber * _Nonnull identityType, NSString * _Nonnull identityString, BOOL * _Nonnull stop) {
         if ([identityType isKindOfClass:[NSNumber class]] && identityType.unsignedIntegerValue <= MPUserIdentityPhoneNumber3 &&
             [identityString isKindOfClass:[NSString class]] && identityString.length > 0) {
@@ -339,14 +357,72 @@ static NSArray<NSString *> *MPLocalyticsIdentifierNames(void) {
         }
     }];
 
-    MPKitExecStatus *execStatus = [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceLocalytics) returnCode:MPKitReturnCodeSuccess];
-    return execStatus;
+    NSDictionary<NSString *, id> *userAttributes = user.userAttributes;
+    if ([userAttributes isKindOfClass:[NSDictionary class]]) {
+        [userAttributes enumerateKeysAndObjectsUsingBlock:^(NSString * _Nonnull key, id _Nonnull obj, BOOL * _Nonnull stop) {
+            if (![key isKindOfClass:[NSString class]]) {
+                return;
+            }
+            NSString *stringValue = nil;
+            if ([obj isKindOfClass:[NSString class]]) {
+                stringValue = (NSString *)obj;
+            } else if ([obj isKindOfClass:[NSNumber class]]) {
+                stringValue = [(NSNumber *)obj stringValue];
+            }
+            if (stringValue.length == 0) {
+                return;
+            }
+            NSNumber *customDimensionValue = self.customDimensions[key];
+            if (customDimensionValue) {
+                if ([customDimensionValue isKindOfClass:[NSNumber class]] && customDimensionValue.integerValue >= 0) {
+                    [self setLocalyticsValue:stringValue forCustomDimension:customDimensionValue.unsignedIntegerValue];
+                }
+            } else if ([key isEqualToString:mParticleUserAttributeFirstName]) {
+                [self setLocalyticsCustomerFirstName:stringValue];
+            } else if ([key isEqualToString:mParticleUserAttributeLastName]) {
+                [self setLocalyticsCustomerLastName:stringValue];
+            }
+        }];
+    }
+
+    self.lastUserId = user.userId;
 }
 
-#pragma mark Localytics identity writes
+- (nullable NSNumber *)currentMParticleUserId {
+    return [MParticle sharedInstance].identity.currentUser.userId;
+}
 
-// Every Localytics identity write goes through one of these three methods, so tests can replace them
-// without starting the Localytics SDK. A nil value clears the field.
+- (nonnull MPKitExecStatus *)onIdentifyComplete:(nonnull FilteredMParticleUser *)user request:(nonnull FilteredMPIdentityApiRequest *)request {
+    NSNumber *currentUserId = [self currentMParticleUserId];
+    if (currentUserId && ![currentUserId isEqual:user.userId]) {
+        return [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceLocalytics) returnCode:MPKitReturnCodeSuccess];
+    }
+    if (![self.lastUserId isEqual:user.userId]) {
+        [self resetUserStateForUser:user];
+    }
+    return [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceLocalytics) returnCode:MPKitReturnCodeSuccess];
+}
+
+- (nonnull MPKitExecStatus *)onLoginComplete:(nonnull FilteredMParticleUser *)user request:(nonnull FilteredMPIdentityApiRequest *)request {
+    NSNumber *currentUserId = [self currentMParticleUserId];
+    if (currentUserId && ![currentUserId isEqual:user.userId]) {
+        return [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceLocalytics) returnCode:MPKitReturnCodeSuccess];
+    }
+    if (![self.lastUserId isEqual:user.userId]) {
+        [self resetUserStateForUser:user];
+    }
+    return [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceLocalytics) returnCode:MPKitReturnCodeSuccess];
+}
+
+- (nonnull MPKitExecStatus *)onLogoutComplete:(nonnull FilteredMParticleUser *)user request:(nonnull FilteredMPIdentityApiRequest *)request {
+    [self resetUserStateForUser:user];
+    return [[MPKitExecStatus alloc] initWithSDKCode:@(MPKitInstanceLocalytics) returnCode:MPKitReturnCodeSuccess];
+}
+
+#pragma mark Localytics identity and profile writes
+
+// Every Localytics identity, customer name and custom dimension write goes through one of these
+// methods, so tests can replace them without starting the Localytics SDK. A nil value clears the field.
 
 - (void)setLocalyticsCustomerId:(nullable NSString *)customerId {
     [Localytics setCustomerId:customerId];
@@ -358,6 +434,18 @@ static NSArray<NSString *> *MPLocalyticsIdentifierNames(void) {
 
 - (void)setLocalyticsValue:(nullable NSString *)value forIdentifier:(nonnull NSString *)identifier {
     [Localytics setValue:value forIdentifier:identifier];
+}
+
+- (void)setLocalyticsCustomerFirstName:(nullable NSString *)firstName {
+    [Localytics setCustomerFirstName:firstName];
+}
+
+- (void)setLocalyticsCustomerLastName:(nullable NSString *)lastName {
+    [Localytics setCustomerLastName:lastName];
+}
+
+- (void)setLocalyticsValue:(nullable NSString *)value forCustomDimension:(NSUInteger)dimension {
+    [Localytics setValue:value forCustomDimension:dimension];
 }
 
 - (MPKitExecStatus *)openURL:(NSURL *)url options:(NSDictionary<NSString *, id> *)options {
