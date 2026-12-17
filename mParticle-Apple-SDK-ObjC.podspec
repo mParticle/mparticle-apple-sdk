@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
     s.name             = "mParticle-Apple-SDK-ObjC"
-    s.version          = "9.9.0"
+    s.version          = "9.9.1"
     s.summary          = "mParticle Apple SDK."
 
     s.description      = <<-DESC

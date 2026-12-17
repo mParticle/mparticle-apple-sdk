@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
     s.name             = "mParticle-Radar-4"
     s.module_name      = 'mParticle_Radar'
-    s.version          = "9.8.2"
+    s.version          = "9.9.1"
     s.summary          = "Radar integration for mParticle"
     s.description      = <<-DESC
                        This is the Radar integration for mParticle.

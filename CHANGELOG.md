@@ -20,6 +20,22 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.9.1] - 2026-12-17
+
+### Kits
+
+#### Kits
+
+##### Added
+
+- Add radar-4 iOS kit track for Radar SDK 4.x
+
+#### Rokt
+
+##### Fixed
+
+- Avoid repeated identify on SwiftUI first render
+
 ## [9.9.0] - 2026-12-16
 
 ### Kits
@@ -3086,7 +3102,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.0...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.1...HEAD
+[9.9.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.0...v9.9.1
 [9.9.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.2...v9.9.0
 [9.8.2]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.1...v9.8.2
 [9.8.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.0...v9.8.1
