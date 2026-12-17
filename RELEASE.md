@@ -11,14 +11,16 @@ This bumps versions across podspecs, `Package.swift`, constants files, and `CHAN
 
 Review and merge the PR. On merge, the **Release – Publish** workflow runs automatically:
 
+- Runs a preflight check verifying every kit destination repo exists, has `rokt-releases` installed with `contents:write`, and is either empty (for a new track) or fast-forwardable from its existing mirror history
 - Builds xcframeworks for every kit
-- Mirrors each kit subtree to its own repo under `mparticle-integrations/` (and **RoktSDKPlus** to `ROKT/rokt-sdk-plus-ios`)
+- Mirrors each kit subtree to its own repo under `mparticle-integrations/` (and **RoktSDKPlus** to `ROKT/rokt-sdk-plus-ios`), pushing initial commits directly to `refs/heads/main` on an empty destination repo without requiring `mirror_force_push_main`
 - Creates GitHub releases and tags (used by SPM consumers)
+- Writes a consolidated **Release Summary** table with every kit's `Mirror & Release` result so a half-published release is immediately visible
 
 The repository retains the podspecs, but releases no longer publish to CocoaPods trunk.
 
 > [!NOTE]
-> The release GitHub App must be installed on **ROKT** with access to `rokt-sdk-plus-ios` for that mirror push to succeed (same app credentials as `mparticle-integrations` mirrors).
+> New kit track destination repos must be created completely empty (no README, `.gitignore`, or license) with the `rokt-releases` GitHub App installed (including on **ROKT** for `rokt-sdk-plus-ios`).
 
 ## Post-release verification
 

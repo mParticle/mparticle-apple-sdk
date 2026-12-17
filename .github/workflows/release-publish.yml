@@ -27,6 +27,8 @@ jobs:
   # ──────────────────────────────────────────────
   release-core-sdk:
     name: Build & Release Core SDK
+    needs: preflight-kit-mirrors
+    if: ${{ always() && !cancelled() && (github.event.inputs.dry_run == 'true' || needs.preflight-kit-mirrors.result == 'success') }}
     runs-on: macOS-latest
     environment: release
     permissions:
@@ -132,6 +134,51 @@ jobs:
           sparse-checkout-cone-mode: false
       - id: set
         run: echo "matrix=$(jq -c . Kits/matrix.json)" >> "$GITHUB_OUTPUT"
+
+  preflight-kit-mirrors:
+    name: Preflight kit mirror destinations
+    needs: load-matrix
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout monorepo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Generate rokt-releases token (mparticle-integrations)
+        id: token-mparticle-integrations
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
+          owner: mparticle-integrations
+          permission-contents: read
+
+      - name: Generate rokt-releases token (ROKT)
+        id: token-rokt
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
+          owner: ROKT
+          repositories: rokt-sdk-plus-ios
+          permission-contents: read
+
+      - name: Verify destination repos and rokt-releases access
+        env:
+          TOKEN_MPARTICLE_INTEGRATIONS: ${{ steps.token-mparticle-integrations.outputs.token }}
+          TOKEN_ROKT: ${{ steps.token-rokt.outputs.token }}
+          SDK_RELEASE_GITHUB_CLIENT_ID: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
+          SDK_RELEASE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ./Scripts/preflight_kit_mirrors.py
 
   build-kits:
     name: Build ${{ matrix.kit.name }}
@@ -277,7 +324,14 @@ jobs:
     runs-on: macOS-latest
     environment: release
     needs:
-      [load-matrix, build-kits, release-core-sdk, verify-kit-xcframework-import]
+      [
+        load-matrix,
+        preflight-kit-mirrors,
+        build-kits,
+        release-core-sdk,
+        verify-kit-xcframework-import,
+      ]
+    if: ${{ always() && !cancelled() && needs.load-matrix.result == 'success' && needs.build-kits.result == 'success' && needs.release-core-sdk.result == 'success' && needs.verify-kit-xcframework-import.result == 'success' && (github.event.inputs.dry_run == 'true' || needs.preflight-kit-mirrors.result == 'success') }}
     env:
       DEST_ORG: ${{ matrix.kit.dest_org || 'mparticle-integrations' }}
     strategy:
@@ -333,14 +387,70 @@ jobs:
         env:
           SAFE_STEPS_GENERATE_TOKEN_OUTPUTS_TOKEN: ${{ steps.generate-token.outputs.token }}
           SAFE_ENV_DEST_ORG: ${{ env.DEST_ORG }}
+          DEST_REPO: ${{ matrix.kit.dest_repo }}
+          KIT_NAME: ${{ matrix.kit.name }}
+          FORCE_PUSH: ${{ matrix.kit.mirror_force_push_main }}
         run: |
-          DEST_URL="https://x-access-token:${SAFE_STEPS_GENERATE_TOKEN_OUTPUTS_TOKEN}@github.com/${SAFE_ENV_DEST_ORG}/${{ matrix.kit.dest_repo }}.git"
-          if [ "${{ matrix.kit.mirror_force_push_main }}" = "true" ]; then
-            git push --force "$DEST_URL" "split/${{ matrix.kit.name }}:main"
+          set -euo pipefail
+          DEST_URL="https://github.com/${SAFE_ENV_DEST_ORG}/${DEST_REPO}.git"
+          AUTH_B64=$(printf 'x-access-token:%s' "$SAFE_STEPS_GENERATE_TOKEN_OUTPUTS_TOKEN" | base64 | tr -d '\r\n')
+          echo "::add-mask::${AUTH_B64}"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          SPLIT_BRANCH="split/${KIT_NAME}"
+
+          if [ "$FORCE_PUSH" = "true" ]; then
+            git push --force "$DEST_URL" "${SPLIT_BRANCH}:refs/heads/main"
           else
-            git push "$DEST_URL" "split/${{ matrix.kit.name }}:main"
+            LS_OK=false
+            REMOTE_REFS=""
+            for ATTEMPT in 1 2 3; do
+              if REMOTE_REFS=$(git ls-remote "$DEST_URL"); then
+                LS_OK=true
+                break
+              fi
+              sleep $((ATTEMPT * 2))
+            done
+            if [ "$LS_OK" != "true" ]; then
+              echo "::error::Failed to list refs on ${SAFE_ENV_DEST_ORG}/${DEST_REPO} after 3 attempts."
+              exit 1
+            fi
+            if [ -z "$REMOTE_REFS" ]; then
+              echo "Destination ${SAFE_ENV_DEST_ORG}/${DEST_REPO} is empty; pushing initial ${SPLIT_BRANCH} to refs/heads/main."
+              git push "$DEST_URL" "${SPLIT_BRANCH}:refs/heads/main"
+            else
+              REMOTE_MAIN_SHA=$(printf '%s\n' "$REMOTE_REFS" | awk '$2 == "refs/heads/main" && !found { print $1; found=1 }')
+              if [ -z "$REMOTE_MAIN_SHA" ]; then
+                if printf '%s\n' "$REMOTE_REFS" | awk '$2 ~ /^refs\/tags\/v[0-9]/ { found=1 } END { exit(found ? 0 : 1) }'; then
+                  echo "Existing tagged destination ${SAFE_ENV_DEST_ORG}/${DEST_REPO} has no refs/heads/main; creating refs/heads/main."
+                  git push "$DEST_URL" "${SPLIT_BRANCH}:refs/heads/main"
+                else
+                  echo "::error::Destination ${SAFE_ENV_DEST_ORG}/${DEST_REPO} is not empty and has no refs/heads/main. Recreate it empty (no README, .gitignore, or license) and reinstall rokt-releases."
+                  exit 1
+                fi
+              else
+                FETCH_OK=false
+                for ATTEMPT in 1 2 3; do
+                  if git fetch --no-tags "$DEST_URL" refs/heads/main; then
+                    FETCH_OK=true
+                    break
+                  fi
+                  sleep $((ATTEMPT * 2))
+                done
+                if [ "$FETCH_OK" != "true" ]; then
+                  echo "::error::Failed to fetch refs/heads/main from ${SAFE_ENV_DEST_ORG}/${DEST_REPO} after 3 attempts."
+                  exit 1
+                fi
+                if ! git merge-base --is-ancestor FETCH_HEAD "$SPLIT_BRANCH"; then
+                  echo "::error::Destination ${SAFE_ENV_DEST_ORG}/${DEST_REPO} main (${REMOTE_MAIN_SHA}) is not an ancestor of ${SPLIT_BRANCH}. Recreate a new track repo empty and reinstall rokt-releases, or set mirror_force_push_main for one-time recovery."
+                  exit 1
+                fi
+                git push "$DEST_URL" "${SPLIT_BRANCH}:refs/heads/main"
+              fi
+            fi
           fi
-          echo "sha=$(git rev-parse split/${{ matrix.kit.name }})" >> $GITHUB_OUTPUT
+          echo "sha=$(git rev-parse "$SPLIT_BRANCH")" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub release on mirror
         if: env.DRY_RUN != 'true'
@@ -388,3 +498,42 @@ jobs:
           ### Release notes
           ${SAFE_STEPS_RELEASE_NOTES_OUTPUTS_RELEASE_NOTES}
           EOF
+
+  release-summary:
+    name: Release Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      [
+        load-matrix,
+        preflight-kit-mirrors,
+        release-core-sdk,
+        build-kits,
+        verify-kit-xcframework-import,
+        mirror-and-release-kits,
+      ]
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout summary script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            Kits/matrix.json
+            VERSION
+            Scripts/release_publish_summary.py
+          sparse-checkout-cone-mode: false
+
+      - name: Write consolidated release summary
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ env.DRY_RUN }}
+          RELEASE_TAG: ${{ needs.release-core-sdk.outputs.tag }}
+          PREFLIGHT_RESULT: ${{ needs.preflight-kit-mirrors.result }}
+          CORE_SDK_RESULT: ${{ needs.release-core-sdk.result }}
+          BUILD_KITS_RESULT: ${{ needs.build-kits.result }}
+          VERIFY_IMPORT_RESULT: ${{ needs.verify-kit-xcframework-import.result }}
+          MIRROR_KITS_RESULT: ${{ needs.mirror-and-release-kits.result }}
+        run: python3 ./Scripts/release_publish_summary.py

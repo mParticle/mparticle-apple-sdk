@@ -1,0 +1,794 @@
+#!/usr/bin/env python3
+"""Preflight check for kit mirror destinations before Release - Publish mirrors kits.
+
+Verifies every track in Kits/matrix.json has:
+  1. An existing destination repository on GitHub.
+  2. The rokt-releases GitHub App installed with contents:write permission
+     (verified via GET /repos/{owner}/{repo}/installation using an App JWT,
+     while read-only installation tokens handle repository listing and git reads).
+  3. Either an empty repository (clean first publish), a legacy tagged mirror
+     without refs/heads/main, a fast-forwardable refs/heads/main that is an
+     ancestor of the kit's subtree split, or mirror_force_push_main=true.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_DEST_ORG = "mparticle-integrations"
+DEFAULT_API_URL = "https://api.github.com"
+TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+MAX_HTTP_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 2.0
+MAX_RETRY_AFTER_SECONDS = 60.0
+GIT_REMOTE_TIMEOUT_SECONDS = 60
+GIT_SUBTREE_TIMEOUT_SECONDS = 300
+JWT_TTL_SECONDS = 540
+JWT_REFRESH_AFTER_SECONDS = 420
+RELEASE_TAG_RE = re.compile(r"^refs/tags/v[0-9]")
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def create_app_jwt(client_id: str, private_key_pem: str, now: int | None = None) -> str:
+    """Create a GitHub App RS256 JWT using the openssl CLI (stdlib only)."""
+    issued_at = int(time.time()) if now is None else now
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload = _b64url(
+        json.dumps(
+            {
+                "iat": issued_at - 60,
+                "exp": issued_at + JWT_TTL_SECONDS,
+                "iss": client_id,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    signing_input = f"{header}.{payload}".encode("ascii")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        key_path = os.path.join(tmpdir, "app.pem")
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(private_key_pem)
+                if not private_key_pem.endswith("\n"):
+                    handle.write("\n")
+        except Exception:
+            try:
+                os.unlink(key_path)
+            except OSError:
+                pass
+            raise
+
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", key_path],
+            input=signing_input,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Failed to sign GitHub App JWT with openssl: {err}")
+        signature = _b64url(proc.stdout)
+    return f"{header}.{payload}.{signature}"
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization when redirected to a different origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_origin = urllib.parse.urlsplit(req.full_url)[:2]
+        new_origin = urllib.parse.urlsplit(new_req.full_url)[:2]
+        if old_origin != new_origin:
+            new_req.headers.pop("Authorization", None)
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _safe_urlopen(req, timeout=30):
+    return _SAFE_OPENER.open(req, timeout=timeout)
+
+
+@dataclass
+class CheckResult:
+    kit_name: str
+    dest_org: str
+    dest_repo: str
+    ok: bool
+    status: str
+    detail: str
+
+
+def _is_truthy_flag(value: Any) -> bool:
+    return value is True or value == "true"
+
+
+def _retry_delay_seconds(attempt: int, backoff_seconds: float, headers: Any = None) -> float:
+    if headers is not None:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+        if raw is not None:
+            try:
+                val = float(str(raw).strip())
+                if val > 0:
+                    return min(val, MAX_RETRY_AFTER_SECONDS)
+            except ValueError:
+                pass
+    return backoff_seconds * attempt
+
+
+def _is_transient_http(code: int, message: str, headers: Any = None) -> bool:
+    if code in TRANSIENT_HTTP_CODES:
+        return True
+    if code == 403:
+        if "rate limit" in message.lower():
+            return True
+        if headers is not None:
+            if headers.get("Retry-After") or headers.get("retry-after"):
+                return True
+            remaining = headers.get("X-RateLimit-Remaining") or headers.get("x-ratelimit-remaining")
+            if remaining is not None and str(remaining).strip() == "0":
+                return True
+    return False
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError) -> tuple[dict[str, Any] | list[Any] | None, str]:
+    if exc.fp is None:
+        return None, ""
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+    except (TimeoutError, OSError):
+        return None, ""
+    parsed = None
+    try:
+        parsed = json.loads(raw) if raw.strip() else None
+    except json.JSONDecodeError:
+        parsed = None
+    msg = parsed.get("message", raw.strip()) if isinstance(parsed, dict) else raw.strip()
+    return parsed, str(msg)
+
+
+def github_request(
+    method: str,
+    url: str,
+    token: str,
+    body: dict[str, Any] | None = None,
+    *,
+    max_attempts: int = MAX_HTTP_ATTEMPTS,
+    backoff_seconds: float = RETRY_BACKOFF_SECONDS,
+    urlopen_fn=_safe_urlopen,
+) -> tuple[int, dict[str, Any] | list[Any] | None, str]:
+    """Perform a GitHub REST API request with retries on transient failures."""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mparticle-apple-sdk-release-preflight",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+
+    last_err = ""
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urlopen_fn(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw.strip() else None
+                return resp.status, parsed, ""
+        except urllib.error.HTTPError as exc:
+            parsed, msg = _read_http_error_body(exc)
+            if _is_transient_http(exc.code, msg, exc.headers) and attempt < max_attempts:
+                time.sleep(_retry_delay_seconds(attempt, backoff_seconds, exc.headers))
+                continue
+            return exc.code, parsed, msg
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_err = str(exc.reason) if isinstance(exc, urllib.error.URLError) else str(exc)
+            if attempt < max_attempts:
+                time.sleep(backoff_seconds * attempt)
+                continue
+            return 0, None, f"network error: {last_err}"
+    return 0, None, f"network error: {last_err}"
+
+
+def fetch_installation_repos(
+    api_url: str,
+    token: str,
+    *,
+    request_fn=github_request,
+) -> dict[str, dict[str, Any]]:
+    """Return full_name.lower() -> repo metadata for every repository accessible to token."""
+    repos: dict[str, dict[str, Any]] = {}
+    page = 1
+    while True:
+        url = f"{api_url}/installation/repositories?per_page=100&page={page}"
+        status, parsed, msg = request_fn("GET", url, token)
+        if status != 200 or not isinstance(parsed, dict) or not isinstance(parsed.get("repositories"), list):
+            raise RuntimeError(f"Failed to list installation repositories (page {page}, HTTP {status}: {msg})")
+        page_repos = parsed["repositories"]
+        for repo in page_repos:
+            if isinstance(repo, dict) and repo.get("full_name"):
+                repos[str(repo["full_name"]).lower()] = repo
+        total_count = int(parsed.get("total_count", len(repos)))
+        if len(repos) >= total_count:
+            break
+        if not page_repos:
+            raise RuntimeError(
+                f"Incomplete installation repository listing: read {len(repos)} of {total_count} repositories."
+            )
+        page += 1
+    return repos
+
+
+def _git_auth_env(token: str) -> dict[str, str]:
+    """Pass the GitHub Basic auth header via GIT_CONFIG_* env vars instead of CLI args."""
+    encoded = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    env = os.environ.copy()
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+    env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {encoded}"
+    return env
+
+
+def ls_remote_refs(
+    dest_org: str,
+    dest_repo: str,
+    token: str,
+    *,
+    max_attempts: int = MAX_HTTP_ATTEMPTS,
+    backoff_seconds: float = RETRY_BACKOFF_SECONDS,
+    timeout_seconds: int = GIT_REMOTE_TIMEOUT_SECONDS,
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Return (heads, tags, all_refs) advertised by the destination repository."""
+    url = f"https://github.com/{dest_org}/{dest_repo}.git"
+    env = _git_auth_env(token)
+    last_stderr = ""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            proc = subprocess.run(
+                ["git", "ls-remote", url],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            last_stderr = f"timed out after {timeout_seconds}s"
+            if attempt < max_attempts:
+                time.sleep(backoff_seconds * attempt)
+                continue
+            raise RuntimeError(f"git ls-remote failed for {dest_org}/{dest_repo}: {last_stderr}") from None
+        if proc.returncode == 0:
+            heads: dict[str, str] = {}
+            tags: dict[str, str] = {}
+            all_refs: list[str] = []
+            for line in proc.stdout.splitlines():
+                parts = line.split("\t", 1)
+                if len(parts) != 2:
+                    continue
+                sha, ref = parts[0].strip(), parts[1].strip()
+                all_refs.append(ref)
+                if ref.startswith("refs/heads/"):
+                    heads[ref] = sha
+                elif ref.startswith("refs/tags/"):
+                    tags[ref] = sha
+            return heads, tags, all_refs
+        last_stderr = proc.stderr.strip()
+        if attempt < max_attempts:
+            time.sleep(backoff_seconds * attempt)
+    raise RuntimeError(f"git ls-remote failed for {dest_org}/{dest_repo}: {last_stderr}")
+
+
+def parse_subtree_split_sha(stdout: str, local_path: str) -> str:
+    """Extract the commit SHA from `git subtree split --prefix <path>` stdout."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError(f"git subtree split produced empty output for {local_path}")
+    sha = lines[-1]
+    if len(sha) != 40 or any(ch not in "0123456789abcdef" for ch in sha.lower()):
+        raise RuntimeError(f"git subtree split returned unexpected output for {local_path}: {sha!r}")
+    return sha
+
+
+def compute_subtree_split_sha(
+    local_path: str,
+    *,
+    repo_root: Path | None = None,
+    timeout_seconds: int = GIT_SUBTREE_TIMEOUT_SECONDS,
+) -> str:
+    cwd = str(repo_root) if repo_root is not None else None
+    try:
+        proc = subprocess.run(
+            ["git", "subtree", "split", "--prefix", local_path],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"git subtree split timed out after {timeout_seconds}s for {local_path}"
+        ) from None
+    if proc.returncode != 0:
+        raise RuntimeError(f"git subtree split failed for {local_path}: {proc.stderr.strip()}")
+    return parse_subtree_split_sha(proc.stdout, local_path)
+
+
+def is_remote_main_ancestor_of_subtree(
+    kit_name: str,
+    local_path: str,
+    dest_org: str,
+    dest_repo: str,
+    remote_main_sha: str,
+    token: str,
+    *,
+    repo_root: Path | None = None,
+    remote_url: str | None = None,
+    split_sha_fn=compute_subtree_split_sha,
+    max_attempts: int = MAX_HTTP_ATTEMPTS,
+    backoff_seconds: float = RETRY_BACKOFF_SECONDS,
+    timeout_seconds: int = GIT_REMOTE_TIMEOUT_SECONDS,
+) -> bool:
+    """Return True iff remote_main_sha is an ancestor of git subtree split for local_path."""
+    cwd = str(repo_root) if repo_root is not None else None
+    split_sha = split_sha_fn(local_path, repo_root=repo_root)
+
+    target_url = remote_url if remote_url is not None else f"https://github.com/{dest_org}/{dest_repo}.git"
+    temp_ref = f"refs/preflight/{kit_name}"
+    fetch_cmd = ["git", "fetch", "--no-tags", target_url, f"refs/heads/main:{temp_ref}"]
+    fetch_env = _git_auth_env(token) if remote_url is None else None
+
+    try:
+        last_err = ""
+        fetched = False
+        for attempt in range(1, max_attempts + 1):
+            try:
+                fetch_proc = subprocess.run(
+                    fetch_cmd,
+                    cwd=cwd,
+                    env=fetch_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                last_err = f"timed out after {timeout_seconds}s"
+                if attempt < max_attempts:
+                    time.sleep(backoff_seconds * attempt)
+                    continue
+                raise RuntimeError(
+                    f"git fetch refs/heads/main failed for {dest_org}/{dest_repo}: {last_err}"
+                ) from None
+            if fetch_proc.returncode == 0:
+                fetched = True
+                break
+            last_err = fetch_proc.stderr.strip()
+            if attempt < max_attempts:
+                time.sleep(backoff_seconds * attempt)
+        if not fetched:
+            raise RuntimeError(f"git fetch refs/heads/main failed for {dest_org}/{dest_repo}: {last_err}")
+
+        anc_proc = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", remote_main_sha, split_sha],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if anc_proc.returncode == 0:
+            return True
+        if anc_proc.returncode == 1:
+            return False
+        raise RuntimeError(f"git merge-base failed for {dest_org}/{dest_repo}: {anc_proc.stderr.strip()}")
+    finally:
+        subprocess.run(
+            ["git", "update-ref", "-d", temp_ref],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
+def _has_release_tag(tags: dict[str, str]) -> bool:
+    return any(RELEASE_TAG_RE.match(ref) for ref in tags)
+
+
+def check_kit(
+    kit: dict[str, Any],
+    *,
+    api_url: str,
+    org_tokens: dict[str, str],
+    org_installed_repos: dict[str, dict[str, dict[str, Any]]],
+    github_token: str,
+    app_jwt: str,
+    repo_root: Path,
+    request_fn=github_request,
+    ls_remote_fn=ls_remote_refs,
+    ancestor_fn=is_remote_main_ancestor_of_subtree,
+) -> CheckResult:
+    kit_name = str(kit["name"])
+    local_path = str(kit["local_path"])
+    dest_org = str(kit.get("dest_org") or DEFAULT_DEST_ORG)
+    dest_repo = str(kit["dest_repo"])
+    force_push = _is_truthy_flag(kit.get("mirror_force_push_main", False))
+
+    if not (repo_root / local_path).is_dir():
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="missing-local-path",
+            detail=f"Local kit path '{local_path}' does not exist in checkout.",
+        )
+
+    repo_url = (
+        f"{api_url}/repos/{urllib.parse.quote(dest_org, safe='')}/{urllib.parse.quote(dest_repo, safe='')}"
+    )
+    org_token = org_tokens.get(dest_org, "")
+    installed_map = org_installed_repos.get(dest_org)
+
+    if not org_token or installed_map is None:
+        repo_status, _, _ = request_fn("GET", repo_url, github_token)
+        if repo_status == 404:
+            return CheckResult(
+                kit_name=kit_name,
+                dest_org=dest_org,
+                dest_repo=dest_repo,
+                ok=False,
+                status="missing-repo",
+                detail=(
+                    f"Destination repository {dest_org}/{dest_repo} is missing (HTTP 404). "
+                    "Create it empty (no README, .gitignore, or license) and install rokt-releases."
+                ),
+            )
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="app-not-installed",
+            detail=f"No rokt-releases installation token available for organization '{dest_org}'.",
+        )
+
+    full_name_key = f"{dest_org}/{dest_repo}".lower()
+    repo_meta = installed_map.get(full_name_key)
+    if repo_meta is None:
+        repo_status, _, repo_msg = request_fn("GET", repo_url, github_token)
+        if repo_status == 404:
+            return CheckResult(
+                kit_name=kit_name,
+                dest_org=dest_org,
+                dest_repo=dest_repo,
+                ok=False,
+                status="missing-repo",
+                detail=(
+                    f"Destination repository {dest_org}/{dest_repo} is missing (HTTP 404). "
+                    "Create it empty (no README, .gitignore, or license) and install rokt-releases."
+                ),
+            )
+        if repo_status == 200:
+            return CheckResult(
+                kit_name=kit_name,
+                dest_org=dest_org,
+                dest_repo=dest_repo,
+                ok=False,
+                status="app-not-installed",
+                detail=(
+                    f"Destination repository {dest_org}/{dest_repo} exists, but rokt-releases is not "
+                    "installed on it. Install rokt-releases and have an org owner approve it."
+                ),
+            )
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="api-error",
+            detail=(
+                f"Could not verify {dest_org}/{dest_repo}: not in rokt-releases installation list "
+                f"and repo lookup returned HTTP {repo_status} ({repo_msg})."
+            ),
+        )
+
+    inst_url = f"{repo_url}/installation"
+    inst_status, inst_body, inst_msg = request_fn("GET", inst_url, app_jwt)
+    if inst_status == 404:
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="app-not-installed",
+            detail=(
+                f"Destination repository {dest_org}/{dest_repo} exists, but rokt-releases is not "
+                "installed on it. Install rokt-releases and have an org owner approve it."
+            ),
+        )
+    if inst_status != 200 or not isinstance(inst_body, dict):
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="api-error",
+            detail=(
+                f"Could not verify rokt-releases installation permissions for "
+                f"{dest_org}/{dest_repo} (HTTP {inst_status}: {inst_msg})."
+            ),
+        )
+    inst_perms = inst_body.get("permissions")
+    contents_perm = inst_perms.get("contents") if isinstance(inst_perms, dict) else None
+    if contents_perm != "write":
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="app-no-write",
+            detail=(
+                f"rokt-releases installation on {dest_org}/{dest_repo} does not grant "
+                f"contents:write (permissions.contents={contents_perm!r})."
+            ),
+        )
+
+    try:
+        heads, tags, all_refs = ls_remote_fn(dest_org, dest_repo, org_token)
+    except Exception as exc:
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="git-error",
+            detail=str(exc),
+        )
+
+    if not all_refs:
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=True,
+            status="empty-ready",
+            detail="Destination repo is empty and ready for initial push.",
+        )
+
+    if force_push:
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=True,
+            status="force-push-enabled",
+            detail="mirror_force_push_main=true is set for this track.",
+        )
+
+    remote_main_sha = heads.get("refs/heads/main")
+    if remote_main_sha is None:
+        if _has_release_tag(tags):
+            return CheckResult(
+                kit_name=kit_name,
+                dest_org=dest_org,
+                dest_repo=dest_repo,
+                ok=True,
+                status="existing-legacy-branch",
+                detail="Existing tagged mirror has no refs/heads/main; initial push will create main without force.",
+            )
+        sample = ", ".join(sorted(all_refs)[:5])
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="not-empty",
+            detail=(
+                f"Destination repository {dest_org}/{dest_repo} is not empty (found refs without "
+                f"refs/heads/main or v* release tags: {sample}). Recreate it empty (no README, "
+                ".gitignore, or license) and reinstall rokt-releases."
+            ),
+        )
+
+    try:
+        is_ancestor = ancestor_fn(
+            kit_name,
+            local_path,
+            dest_org,
+            dest_repo,
+            remote_main_sha,
+            org_token,
+            repo_root=repo_root,
+        )
+    except Exception as exc:
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="git-error",
+            detail=str(exc),
+        )
+
+    if is_ancestor:
+        status_label = "existing-track" if _has_release_tag(tags) else "first-push-retry"
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=True,
+            status=status_label,
+            detail=f"refs/heads/main ({remote_main_sha[:12]}) is an ancestor of {local_path}.",
+        )
+
+    if _has_release_tag(tags):
+        return CheckResult(
+            kit_name=kit_name,
+            dest_org=dest_org,
+            dest_repo=dest_repo,
+            ok=False,
+            status="diverged-main",
+            detail=(
+                f"Destination repository {dest_org}/{dest_repo} refs/heads/main ({remote_main_sha[:12]}) "
+                f"has diverged from {local_path} subtree history."
+            ),
+        )
+
+    return CheckResult(
+        kit_name=kit_name,
+        dest_org=dest_org,
+        dest_repo=dest_repo,
+        ok=False,
+        status="not-empty",
+        detail=(
+            f"Destination repository {dest_org}/{dest_repo} is not empty (refs/heads/main is at "
+            f"{remote_main_sha[:12]} with no v* release tags and is not an ancestor of {local_path} "
+            "— likely created with a README, .gitignore, or license). Recreate it empty and reinstall "
+            "rokt-releases."
+        ),
+    )
+
+
+def render_summary(results: list[CheckResult]) -> str:
+    failed = [r for r in results if not r.ok]
+    passed = [r for r in results if r.ok]
+    lines = ["## Kit Mirror Preflight", ""]
+    if failed:
+        lines.append(f"**FAILED**: {len(failed)} of {len(results)} kit destination(s) failed preflight.")
+    else:
+        lines.append(f"**PASSED**: all {len(results)} kit destination(s) are ready.")
+    lines.append("")
+
+    ordered = failed + passed
+    lines.append("| Kit | Destination | Status | Detail |")
+    lines.append("|-----|-------------|--------|--------|")
+    for r in ordered:
+        icon = "PASS" if r.ok else "FAIL"
+        safe_detail = r.detail.replace("|", "\\|")
+        lines.append(f"| `{r.kit_name}` | `{r.dest_org}/{r.dest_repo}` | **{icon}** (`{r.status}`) | {safe_detail} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _load_org_tokens_from_env() -> dict[str, str]:
+    tokens: dict[str, str] = {}
+    mp_tok = os.environ.get("TOKEN_MPARTICLE_INTEGRATIONS", "").strip()
+    if mp_tok:
+        tokens["mparticle-integrations"] = mp_tok
+    rokt_tok = os.environ.get("TOKEN_ROKT", "").strip()
+    if rokt_tok:
+        tokens["ROKT"] = rokt_tok
+    return tokens
+
+
+def main() -> int:
+    matrix_path = Path(os.environ.get("MATRIX_PATH", "Kits/matrix.json"))
+    api_url = os.environ.get("GITHUB_API_URL", DEFAULT_API_URL).rstrip("/")
+    github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    client_id = os.environ.get("SDK_RELEASE_GITHUB_CLIENT_ID", "").strip()
+    private_key_pem = os.environ.get("SDK_RELEASE_GITHUB_APP_PRIVATE_KEY", "").strip()
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+
+    if not github_token:
+        print("::error::Missing GITHUB_TOKEN for destination repository lookup.", file=sys.stderr)
+        return 1
+    if not client_id or not private_key_pem:
+        print(
+            "::error::Missing SDK_RELEASE_GITHUB_CLIENT_ID or SDK_RELEASE_GITHUB_APP_PRIVATE_KEY "
+            "for installation permission verification.",
+            file=sys.stderr,
+        )
+        return 1
+
+    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+    if not isinstance(matrix, list) or not matrix:
+        print(f"::error::Kit matrix at {matrix_path} is empty or invalid.", file=sys.stderr)
+        return 1
+
+    app_jwt = create_app_jwt(client_id, private_key_pem)
+    jwt_created_at = time.monotonic()
+
+    org_tokens = _load_org_tokens_from_env()
+    org_installed_repos: dict[str, dict[str, dict[str, Any]]] = {}
+    org_errors: dict[str, str] = {}
+    for org, tok in org_tokens.items():
+        try:
+            org_installed_repos[org] = fetch_installation_repos(api_url, tok)
+        except Exception as exc:
+            org_errors[org] = str(exc)
+
+    repo_root = Path.cwd()
+    results: list[CheckResult] = []
+
+    for kit in matrix:
+        if time.monotonic() - jwt_created_at >= JWT_REFRESH_AFTER_SECONDS:
+            app_jwt = create_app_jwt(client_id, private_key_pem)
+            jwt_created_at = time.monotonic()
+        dest_org = str(kit.get("dest_org") or DEFAULT_DEST_ORG)
+        if dest_org in org_errors:
+            res = CheckResult(
+                kit_name=str(kit["name"]),
+                dest_org=dest_org,
+                dest_repo=str(kit["dest_repo"]),
+                ok=False,
+                status="api-error",
+                detail=org_errors[dest_org],
+            )
+        else:
+            res = check_kit(
+                kit,
+                api_url=api_url,
+                org_tokens=org_tokens,
+                org_installed_repos=org_installed_repos,
+                github_token=github_token,
+                app_jwt=app_jwt,
+                repo_root=repo_root,
+            )
+        results.append(res)
+        if res.ok:
+            print(f"[PASS] {res.kit_name} ({res.dest_org}/{res.dest_repo}): {res.status} - {res.detail}")
+        else:
+            print(f"::error::{res.kit_name} ({res.dest_org}/{res.dest_repo}): {res.detail}")
+
+    summary_md = render_summary(results)
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(summary_md)
+
+    failed = [r for r in results if not r.ok]
+    if failed:
+        print(f"\nPreflight failed for {len(failed)} of {len(results)} kit(s).", file=sys.stderr)
+        return 1
+    print(f"\nPreflight passed for all {len(results)} kit(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

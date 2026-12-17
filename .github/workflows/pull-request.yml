@@ -43,6 +43,18 @@ jobs:
       - name: Check the exported header surface against the baseline
         run: Tools/abi-guard-selftest.sh
 
+  release-publish-helper-tests:
+    name: Release publish helper tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test release publish helper scripts
+        run: python3 -m unittest discover -s Scripts -p 'test_release_publish_helpers.py' -v
+
   build-and-lint:
     uses: ./.github/workflows/build-and-lint.yml # zizmor: ignore[self-repository]
     permissions:
