@@ -42,11 +42,15 @@ jobs:
         working-directory: ./RNExample
         run: npm ci
 
+      - name: Install Ruby dependencies
+        working-directory: ./RNExample
+        run: bundle install
+
       - name: Update CocoaPods repo
-        run: pod repo update
+        run: bundle exec pod repo update
 
       - name: Install CocoaPods dependencies
-        run: pod install
+        run: bundle exec pod install
 
       - name: Build iOS extension scheme
         env:

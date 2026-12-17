@@ -49,8 +49,19 @@ jobs:
       # This workflow publishes no binaries; a branch whose Package.swift fetches them needs its own release workflow.
       - name: Confirm Package.swift builds from source
         run: |
-          if grep -q 'binaryTarget' Package.swift; then
+          if [ ! -r Package.swift ]; then
+            echo "::error::Package.swift is missing or unreadable; cannot confirm this branch builds from source."
+            exit 1
+          fi
+          set +e
+          grep -q 'binaryTarget' Package.swift
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
             echo "::error::Package.swift declares binary targets, which this workflow does not publish. Use this branch's own release workflow."
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            echo "::error::Failed to inspect Package.swift (grep exited ${status})."
             exit 1
           fi
 
@@ -70,13 +81,29 @@ jobs:
           LEVEL: ${{ github.event.inputs.bump-type }}
         run: |
           set -euo pipefail
-          if [[ ! "${CURRENT_VERSION#v}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+          BASE_VERSION="${CURRENT_VERSION#v}"
+          if [[ ! "${BASE_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
             echo "::error::Unexpected current version: ${CURRENT_VERSION}"
             exit 1
           fi
-          MAJOR="${BASH_REMATCH[1]}"
-          MINOR="${BASH_REMATCH[2]}"
-          PATCH="${BASH_REMATCH[3]}"
+          MAJOR=$((10#${BASH_REMATCH[1]}))
+          MINOR=$((10#${BASH_REMATCH[2]}))
+          PATCH=$((10#${BASH_REMATCH[3]}))
+          if [ -f VERSION ]; then
+            FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+            if [[ "${FILE_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              F_MAJOR=$((10#${BASH_REMATCH[1]}))
+              F_MINOR=$((10#${BASH_REMATCH[2]}))
+              F_PATCH=$((10#${BASH_REMATCH[3]}))
+              if [ "${F_MAJOR}" -gt "${MAJOR}" ] ||
+                { [ "${F_MAJOR}" -eq "${MAJOR}" ] && [ "${F_MINOR}" -gt "${MINOR}" ]; } ||
+                { [ "${F_MAJOR}" -eq "${MAJOR}" ] && [ "${F_MINOR}" -eq "${MINOR}" ] && [ "${F_PATCH}" -gt "${PATCH}" ]; }; then
+                MAJOR="${F_MAJOR}"
+                MINOR="${F_MINOR}"
+                PATCH="${F_PATCH}"
+              fi
+            fi
+          fi
           case "${LEVEL}" in
             major)
               MAJOR=$((MAJOR + 1))
@@ -123,8 +150,8 @@ jobs:
           git config user.email "developers@mparticle.com"
           git config user.name "mParticle Automation"
 
-      # A short-lived GitHub App token, scoped to this repository, pushes the release branch and opens the PR.
-      - name: Generate GitHub App token
+      # A short-lived GitHub App token, scoped to this repository, cleans up any stale release branch.
+      - name: Generate GitHub App token for branch cleanup
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
@@ -133,7 +160,6 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: mparticle-apple-sdk
           permission-contents: write
-          permission-pull-requests: write
 
       - name: Delete existing release branch if present
         env:
@@ -234,25 +260,26 @@ jobs:
           echo "Generated changelog entry:"
           head -50 CHANGELOG.md
 
-      - name: Update version in MPIConstants.m
+      - name: Update SDK version files
+        env:
+          SAFE_GITHUB_EVENT_INPUTS_BUMP_TYPE: ${{ github.event.inputs.bump-type }}
         run: |
-          sed -i '' "s/kMParticleSDKVersion = @\"[^\"]*\"/kMParticleSDKVersion = @\"${VERSION}\"/" mParticle-Apple-SDK/MPIConstants.m
+          ./Scripts/bump_version.sh --core-only "${VERSION}" "${SAFE_GITHUB_EVENT_INPUTS_BUMP_TYPE}"
 
-      - name: Update version in MPConstants.swift
+      - name: Commit version changes
         run: |
-          sed -i '' "s/let kMParticleSDKVersion = \"[^\"]*\"/let kMParticleSDKVersion = \"${VERSION}\"/" mParticle-Apple-SDK/MPConstants.swift
+          git add \
+            CHANGELOG.md \
+            VERSION \
+            Framework/Info.plist \
+            mParticle-Apple-SDK.podspec \
+            mParticle-Apple-SDK-ObjC.podspec \
+            mParticle-Apple-SDK-Swift.podspec \
+            mParticle-Apple-SDK/MPIConstants.m
 
-      - name: Update version in Info.plist
-        run: |
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" Framework/Info.plist
+          git commit -m "chore: (release) ${VERSION}
 
-      - name: Update version in podspec
-        run: |
-          sed -i '' "s/s.version          = \"[^\"]*\"/s.version          = \"${VERSION}\"/" mParticle-Apple-SDK.podspec
-
-      - name: Update SDK version in integration test mappings
-        run: |
-          ./Scripts/update_mapping_versions.sh "${VERSION}"
+          Updates core SDK version to ${VERSION} across VERSION, CHANGELOG.md, Framework/Info.plist, core podspecs, and mParticle-Apple-SDK/MPIConstants.m."
 
       - name: Build framework artifacts
         run: |
@@ -268,30 +295,20 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-      - name: Commit version changes
-        run: |
-          # Only add the version-related files, exclude build artifacts
-          git add \
-            CHANGELOG.md \
-            Framework/Info.plist \
-            mParticle-Apple-SDK.podspec \
-            mParticle-Apple-SDK/MPConstants.swift \
-            mParticle-Apple-SDK/MPIConstants.m \
-            IntegrationTests/wiremock-recordings/mappings/*.json
-
-          git commit -m "chore: (release) ${VERSION}
-
-          Updates version to ${VERSION} in:
-          - CHANGELOG.md
-          - Framework/Info.plist
-          - mParticle-Apple-SDK.podspec
-          - mParticle-Apple-SDK/MPConstants.swift
-          - mParticle-Apple-SDK/MPIConstants.m
-          - IntegrationTests/wiremock-recordings/mappings/*.json"
+      - name: Generate GitHub App token for push and PR
+        id: push-app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: mparticle-apple-sdk
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Push release branch
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.push-app-token.outputs.token }}
         run: |
           gh auth setup-git
           git push origin chore/release-v${VERSION}
@@ -299,18 +316,29 @@ jobs:
       - name: Create Pull Request
         env:
           SAFE_GITHUB_REF_NAME: ${{ github.ref_name }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ steps.push-app-token.outputs.token }}
         run: |
+          BUILT_BASE_SHA=$(git rev-parse HEAD~1)
+          BUILT_RELEASE_SHA=$(git rev-parse HEAD)
+
           PR_BODY="## Release v${VERSION}
 
           This PR contains the version bump and changelog updates for release ${VERSION}.
 
           ### Files Updated
           - \`CHANGELOG.md\`
+          - \`VERSION\`
           - \`Framework/Info.plist\`
           - \`mParticle-Apple-SDK.podspec\`
-          - \`mParticle-Apple-SDK/MPConstants.swift\`
+          - \`mParticle-Apple-SDK-ObjC.podspec\`
+          - \`mParticle-Apple-SDK-Swift.podspec\`
           - \`mParticle-Apple-SDK/MPIConstants.m\`
+
+          ### Artifact Build Provenance
+          - Base \`${SAFE_GITHUB_REF_NAME}\` commit built: \`${BUILT_BASE_SHA}\`
+          - Release commit built: \`${BUILT_RELEASE_SHA}\`
+
+          **Branch freeze:** Keep \`${SAFE_GITHUB_REF_NAME}\` and \`chore/release-v${VERSION}\` frozen until this PR is merged and tagged. The uploaded xcframework artifacts were built from commit \`${BUILT_RELEASE_SHA}\`. If another commit lands on \`${SAFE_GITHUB_REF_NAME}\` before this PR merges, dispatch a new run of this workflow from \`${SAFE_GITHUB_REF_NAME}\`; if additional commits land on this PR or on \`${SAFE_GITHUB_REF_NAME}\` after merge and before tagging, rebuild the artifacts from the tagged commit with \`./Scripts/make_artifacts.sh\` so the binaries match the tag.
 
           ---
 
@@ -318,12 +346,17 @@ jobs:
 
           After merging this PR to \`${SAFE_GITHUB_REF_NAME}\`, complete the release with these steps:
 
-          ### 1. Create and push the git tag
+          ### 1. Verify the tagged tree matches the built commit, then tag
+          Confirm \`git diff --quiet ${BUILT_RELEASE_SHA} HEAD\` succeeds before tagging (if it fails, rebuild the artifacts from the tagged commit before publishing the release):
           \`\`\`bash
           git checkout ${SAFE_GITHUB_REF_NAME}
           git pull origin ${SAFE_GITHUB_REF_NAME}
-          git tag v${VERSION}
-          git push origin v${VERSION}
+          git fetch origin ${BUILT_RELEASE_SHA}
+          if ! git diff --quiet ${BUILT_RELEASE_SHA} HEAD; then
+            echo \"Tree differs from built commit ${BUILT_RELEASE_SHA}; rebuild artifacts before tagging.\" >&2
+          else
+            git tag v${VERSION} && git push origin v${VERSION}
+          fi
           \`\`\`
 
           ### 2. Create GitHub Release
@@ -331,7 +364,7 @@ jobs:
           - Select tag: \`v${VERSION}\`
           - Title: \`v${VERSION}\`
           - Copy release notes from CHANGELOG.md
-          - Attach the following artifacts (download them from this release workflow run's artifacts, or rebuild them with \`./Scripts/make_artifacts.sh\`):
+          - Attach the following artifacts (download them from this release workflow run's artifacts, or rebuild them locally with \`./Scripts/make_artifacts.sh\`, which requires the \`Apple Distribution: mParticle, inc (DLD43Y3TRP)\` signing identity installed in your keychain to codesign the xcframeworks):
             - \`mParticle_Apple_SDK.xcframework.zip\`
             - \`mParticle_Apple_SDK_Swift.xcframework.zip\`
 

@@ -14,9 +14,15 @@
 set -eu
 
 usage() {
-	echo "usage: $0 <version> <patch|minor|major>, where <version> is like 1.2.3" >&2
+	echo "usage: $0 [--core-only] <version> <patch|minor|major>, where <version> is like 1.2.3" >&2
 	exit 2
 }
+
+CORE_ONLY=0
+if [ "${1-}" = "--core-only" ]; then
+	CORE_ONLY=1
+	shift
+fi
 
 VERSION="${1-}"
 BUMP="${2-}"
@@ -72,8 +78,13 @@ SDK_PLUS_PACKAGE=Kits/rokt-sdk-plus/rokt-sdk-plus-ios/Package.swift
 CLEVERTAP_KIT=Kits/clevertap/clevertap-7/Sources/mParticle-CleverTap/MPKitCleverTap.m
 BRANCH_KIT=Kits/branchmetrics/branchmetrics-3/Sources/mParticle-BranchMetrics/MPKitBranchMetrics.m
 
-# -I keeps python3 from importing modules out of the current directory.
-KIT_PODSPECS="$(python3 -I -c '
+KIT_PODSPECS=""
+ALL_KIT_PODSPECS=""
+ALL_KIT_PACKAGES=""
+KIT_SOURCES=""
+if [ "${CORE_ONLY}" -eq 0 ]; then
+	# -I keeps python3 from importing modules out of the current directory.
+	KIT_PODSPECS="$(python3 -I -c '
 import json, re, sys
 for kit in json.load(open("Kits/matrix.json")):
     spec = kit.get("podspec")
@@ -82,18 +93,16 @@ for kit in json.load(open("Kits/matrix.json")):
             sys.exit("Kits/matrix.json: unexpected podspec path " + repr(spec))
         print(spec)
 ')"
+	if [ "${BUMP}" = major ]; then
+		ALL_KIT_PODSPECS="$(find Kits -type f -name '*.podspec' | sort)"
+		ALL_KIT_PACKAGES="$(find Kits -type f -name Package.swift | sort)"
+	fi
+	KIT_SOURCES="${ROKT_KIT} ${SDK_PLUS} ${SDK_PLUS_PACKAGE} ${CLEVERTAP_KIT} ${BRANCH_KIT}"
+fi
 PODSPECS="mParticle-Apple-SDK.podspec mParticle-Apple-SDK-ObjC.podspec mParticle-Apple-SDK-Swift.podspec ${KIT_PODSPECS}"
 
-ALL_KIT_PODSPECS=""
-ALL_KIT_PACKAGES=""
-if [ "${BUMP}" = major ]; then
-	ALL_KIT_PODSPECS="$(find Kits -type f -name '*.podspec' | sort)"
-	ALL_KIT_PACKAGES="$(find Kits -type f -name Package.swift | sort)"
-fi
-
 # Every file must exist, and every path must be plain, before the first edit.
-for file in ${PODSPECS} ${ALL_KIT_PODSPECS} ${ALL_KIT_PACKAGES} mParticle-Apple-SDK/MPIConstants.m Framework/Info.plist \
-	"${ROKT_KIT}" "${SDK_PLUS}" "${SDK_PLUS_PACKAGE}" "${CLEVERTAP_KIT}" "${BRANCH_KIT}"; do
+for file in ${PODSPECS} ${ALL_KIT_PODSPECS} ${ALL_KIT_PACKAGES} mParticle-Apple-SDK/MPIConstants.m Framework/Info.plist ${KIT_SOURCES}; do
 	case "${file}" in
 	*[!A-Za-z0-9._/-]*) fail "unexpected file name '${file}'" ;;
 	*) ;;
@@ -135,23 +144,25 @@ done
 replace mParticle-Apple-SDK/MPIConstants.m -e "s/kMParticleSDKVersion = @\"[^\"]*\"/kMParticleSDKVersion = @\"${VERSION}\"/"
 expect mParticle-Apple-SDK/MPIConstants.m "kMParticleSDKVersion = @\"${VERSION}\""
 
-replace "${ROKT_KIT}" -e "s/static let kitVersion = \"[^\"]*\"/static let kitVersion = \"${VERSION}\"/"
-expect "${ROKT_KIT}" "static let kitVersion = \"${VERSION}\""
-replace "${SDK_PLUS}" -e "s/public static let version = \"[^\"]*\"/public static let version = \"${VERSION}\"/"
-expect "${SDK_PLUS}" "public static let version = \"${VERSION}\""
-replace "${SDK_PLUS_PACKAGE}" -e "s/^let version = \"[^\"]*\"/let version = \"${VERSION}\"/"
-expect "${SDK_PLUS_PACKAGE}" "let version = \"${VERSION}\""
-replace "${CLEVERTAP_KIT}" -e "s/kLibVersion = @\"[^\"]*\"/kLibVersion = @\"${VERSION}\"/"
-expect "${CLEVERTAP_KIT}" "kLibVersion = @\"${VERSION}\""
-replace "${BRANCH_KIT}" -e "s/registerPluginName:@\"mParticleKit\" version:@\"[^\"]*\"/registerPluginName:@\"mParticleKit\" version:@\"${VERSION}\"/"
-expect "${BRANCH_KIT}" "registerPluginName:@\"mParticleKit\" version:@\"${VERSION}\""
+if [ "${CORE_ONLY}" -eq 0 ]; then
+	replace "${ROKT_KIT}" -e "s/static let kitVersion = \"[^\"]*\"/static let kitVersion = \"${VERSION}\"/"
+	expect "${ROKT_KIT}" "static let kitVersion = \"${VERSION}\""
+	replace "${SDK_PLUS}" -e "s/public static let version = \"[^\"]*\"/public static let version = \"${VERSION}\"/"
+	expect "${SDK_PLUS}" "public static let version = \"${VERSION}\""
+	replace "${SDK_PLUS_PACKAGE}" -e "s/^let version = \"[^\"]*\"/let version = \"${VERSION}\"/"
+	expect "${SDK_PLUS_PACKAGE}" "let version = \"${VERSION}\""
+	replace "${CLEVERTAP_KIT}" -e "s/kLibVersion = @\"[^\"]*\"/kLibVersion = @\"${VERSION}\"/"
+	expect "${CLEVERTAP_KIT}" "kLibVersion = @\"${VERSION}\""
+	replace "${BRANCH_KIT}" -e "s/registerPluginName:@\"mParticleKit\" version:@\"[^\"]*\"/registerPluginName:@\"mParticleKit\" version:@\"${VERSION}\"/"
+	expect "${BRANCH_KIT}" "registerPluginName:@\"mParticleKit\" version:@\"${VERSION}\""
+fi
 
 # The <string> on the line after the CFBundleShortVersionString key.
 replace Framework/Info.plist -e "/<key>CFBundleShortVersionString<\/key>/{n;s|<string>[^<]*</string>|<string>${VERSION}</string>|;}"
 sed -n '/<key>CFBundleShortVersionString<\/key>/{n;p;}' Framework/Info.plist | grep -Fq "<string>${VERSION}</string>" ||
 	fail "Framework/Info.plist has no CFBundleShortVersionString reading ${VERSION} after the bump"
 
-if [ "${BUMP}" = major ]; then
+if [ "${CORE_ONLY}" -eq 0 ] && [ "${BUMP}" = major ]; then
 	# Podspec: 'mParticle-Apple-SDK' (or a subspec), '~> X.Y' becomes '~> MAJOR.0'.
 	for spec in ${ALL_KIT_PODSPECS}; do
 		replace "${spec}" -e "s/\('mParticle-Apple-SDK[^']*'\), '~> [^']*'/\1, '~> ${MAJOR}.0'/"
