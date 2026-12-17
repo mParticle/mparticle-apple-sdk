@@ -1813,4 +1813,39 @@ static BOOL MPWaitForCondition(NSTimeInterval timeout, BOOL (^condition)(void)) 
     mockContainer = nil;
 }
 
+- (void)testConcurrentRoktAccessorReturnsSameInstance {
+    const NSInteger totalCalls = 32;
+    MParticle *instance = [MParticle sharedInstance];
+    MPRokt *originalRokt = [instance valueForKey:@"_rokt"];
+    [instance setValue:nil forKey:@"_rokt"];
+
+    dispatch_queue_t queue = dispatch_queue_create("com.mparticle.test.roktLazyInit", DISPATCH_QUEUE_CONCURRENT);
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableSet<MPRokt *> *instances = [NSMutableSet set];
+    __block NSInteger nonNilCount = 0;
+
+    for (NSInteger i = 0; i < totalCalls; i++) {
+        dispatch_group_async(group, queue, ^{
+            MPRokt *rokt = instance.rokt;
+            XCTAssertNotNil(rokt);
+            @synchronized (instances) {
+                if (rokt) {
+                    nonNilCount++;
+                    [instances addObject:rokt];
+                }
+            }
+        });
+    }
+
+    long waitResult = dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+    if (waitResult != 0) {
+        XCTFail(@"Timed out waiting for concurrent rokt initialization");
+        return;
+    }
+    XCTAssertEqual(nonNilCount, totalCalls);
+    XCTAssertEqual(instances.count, 1);
+
+    [instance setValue:originalRokt forKey:@"_rokt"];
+}
+
 @end

@@ -888,6 +888,122 @@ static atomic_bool gKitsInitializedBlockReturned;
     currentUser.isLoggedIn = false;
 }
 
+- (void)testStartKitsHeldBackForAnonymousUserSkipsUnstartableKits {
+    MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
+    currentUser.isLoggedIn = false;
+
+    // 1. Disabled kit with eau=true must not trigger reconfigure on login.
+    NSArray<NSDictionary *> *configurations = [self anonymousExcludingKitConfigurations];
+    [kitContainer configureKits:nil];
+    kitContainer.disabledKits = @[@42];
+    [kitContainer configureKits:configurations];
+
+    id mockAdapter = OCMPartialMock(kitContainer.executionAdapter);
+    OCMReject([mockAdapter configureKits:[OCMArg any]]);
+    currentUser.isLoggedIn = true;
+    [kitContainer startKitsHeldBackForAnonymousUser];
+    [self waitForMainQueue];
+    OCMVerifyAll(mockAdapter);
+    [mockAdapter stopMocking];
+    kitContainer.disabledKits = nil;
+
+    // 2. Empty-config kit with eau=true must not trigger reconfigure on login.
+    currentUser.isLoggedIn = false;
+    NSArray<NSDictionary *> *emptyConfig = @[@{@"id": @42, @"as": @{}, @"eau": @true}];
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:emptyConfig];
+
+    mockAdapter = OCMPartialMock(kitContainer.executionAdapter);
+    OCMReject([mockAdapter configureKits:[OCMArg any]]);
+    currentUser.isLoggedIn = true;
+    [kitContainer startKitsHeldBackForAnonymousUser];
+    [self waitForMainQueue];
+    OCMVerifyAll(mockAdapter);
+    [mockAdapter stopMocking];
+
+    // 3. Bracket-disabled kit (lo=0, hi=0 excludes all mpids) with eau=true must not trigger reconfigure.
+    currentUser.isLoggedIn = false;
+    NSArray<NSDictionary *> *bracketDisabledConfig = @[
+        @{
+            @"id": @42,
+            @"as": @{@"appId": @"MyAppId"},
+            @"bk": @{@"lo": @0, @"hi": @0},
+            @"eau": @true
+        }
+    ];
+    [kitContainer configureKits:nil];
+    [kitContainer configureKits:bracketDisabledConfig];
+
+    mockAdapter = OCMPartialMock(kitContainer.executionAdapter);
+    OCMReject([mockAdapter configureKits:[OCMArg any]]);
+    currentUser.isLoggedIn = true;
+    [kitContainer startKitsHeldBackForAnonymousUser];
+    [self waitForMainQueue];
+    OCMVerifyAll(mockAdapter);
+    [mockAdapter stopMocking];
+
+    currentUser.isLoggedIn = false;
+}
+
+- (void)testConcurrentPreInitForwardsAndReplayDoNotRace {
+    const NSInteger totalCalls = 40;
+    kitContainer.kitsInitialized = NO;
+
+    id kitRegisterMock = OCMProtocolMock(@protocol(MPExtensionKitProtocol));
+    id kitWrapperMock = OCMProtocolMock(@protocol(MPKitProtocol));
+    OCMStub([(id<MPExtensionKitProtocol>)kitRegisterMock code]).andReturn(@42);
+    OCMStub([(id<MPExtensionKitProtocol>)kitRegisterMock name]).andReturn(@"TestKit");
+    OCMStub([(id<MPExtensionKitProtocol>)kitRegisterMock wrapperInstance]).andReturn(kitWrapperMock);
+    OCMStub([(id<MPKitProtocol>)kitWrapperMock started]).andReturn(YES);
+
+    XCTestExpectation *allDelivered = [self expectationWithDescription:@"all concurrent forwards delivered"];
+    NSMutableSet<NSNumber *> *deliveredIndices = [NSMutableSet set];
+    __block NSInteger deliveredCount = 0;
+    MPKitExecStatus *successStatus = [[MPKitExecStatus alloc] initWithSDKCode:@42 returnCode:MPKitReturnCodeSuccess];
+    OCMStub([(id<MPKitProtocol>)kitWrapperMock logError:OCMOCK_ANY eventInfo:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained NSDictionary *eventInfo = nil;
+        [invocation getArgument:&eventInfo atIndex:3];
+        @synchronized (deliveredIndices) {
+            deliveredCount++;
+            if (eventInfo[@"index"] != nil) {
+                [deliveredIndices addObject:eventInfo[@"index"]];
+            }
+            if (deliveredCount == totalCalls) {
+                [allDelivered fulfill];
+            }
+        }
+    }).andReturn(successStatus);
+
+    id mockAdapter = OCMPartialMock(kitContainer.executionAdapter);
+    OCMStub([mockAdapter activeKitsRegistry]).andReturn(@[kitRegisterMock]);
+
+    dispatch_queue_t workerQueue = dispatch_queue_create("com.mparticle.test.forwardQueueRace", DISPATCH_QUEUE_CONCURRENT);
+    for (NSInteger i = 0; i < totalCalls; i++) {
+        dispatch_async(workerQueue, ^{
+            MPForwardQueueParameters *params = [[MPForwardQueueParameters alloc] init];
+            [params addParameter:[NSString stringWithFormat:@"item-%ld", (long)i]];
+            [params addParameter:@{@"index": @(i)}];
+            [self->kitContainer forwardSDKCall:@selector(logError:eventInfo:)
+                                         event:nil
+                                    parameters:params
+                                   messageType:MPMessageTypeUnknown
+                                      userInfo:nil];
+        });
+        if (i == totalCalls / 2) {
+            dispatch_async(workerQueue, ^{
+                self->kitContainer.kitsInitialized = YES;
+            });
+        }
+    }
+
+    [self waitForExpectationsWithTimeout:DEFAULT_TIMEOUT handler:nil];
+    XCTAssertEqual(deliveredCount, totalCalls);
+    XCTAssertEqual(deliveredIndices.count, (NSUInteger)totalCalls);
+    XCTAssertEqual(kitContainer.forwardQueue.count, 0);
+    XCTAssertFalse([kitContainer hasUnreplayedForwards]);
+    [mockAdapter stopMocking];
+}
+
 - (void)testConfigureKitsDoesNotStartAnExistingInstanceOfAKitExcludingAnonymousUsersForLoggedOutUser {
     MParticleUser *currentUser = [MParticle sharedInstance].identity.currentUser;
     currentUser.isLoggedIn = false;

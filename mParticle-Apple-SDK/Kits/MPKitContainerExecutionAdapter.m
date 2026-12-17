@@ -329,6 +329,7 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     // Guarded by forwardCountSemaphore, since callers read it from any thread.
     dispatch_semaphore_t forwardCountSemaphore;
     NSInteger unreplayedForwardCount;
+    BOOL replayPending;
 }
 
 - (nullable NSArray<id<MPExtensionKitProtocol>> *)activeKitsRegistryWhenLocked;
@@ -551,23 +552,30 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
 
 #pragma mark Private accessors
 - (NSMutableArray<MPForwardQueueItem *> *)forwardQueue {
-    if (_forwardQueue) {
-        return _forwardQueue;
+    dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
+    if (!_forwardQueue) {
+        _forwardQueue = [[NSMutableArray alloc] initWithCapacity:DEFAULT_ALLOCATION_FOR_KITS];
     }
-    
-    _forwardQueue = [[NSMutableArray alloc] initWithCapacity:DEFAULT_ALLOCATION_FOR_KITS];
-    return _forwardQueue;
+    NSMutableArray<MPForwardQueueItem *> *queue = _forwardQueue;
+    dispatch_semaphore_signal(forwardCountSemaphore);
+    return queue;
 }
 
 - (BOOL)kitsInitialized {
-    return _kitsInitialized;
+    dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
+    BOOL initialized = _kitsInitialized;
+    dispatch_semaphore_signal(forwardCountSemaphore);
+    return initialized;
 }
 
 - (void)setKitsInitialized:(BOOL)kitsInitialized {
+    dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
     _kitsInitialized = kitsInitialized;
+    replayPending = kitsInitialized && (_forwardQueue.count > 0);
+    dispatch_semaphore_signal(forwardCountSemaphore);
     MPILogDebug(@"kitsInitialized set to: %@", kitsInitialized ? @"YES" : @"NO");
     
-    if (_kitsInitialized) {
+    if (kitsInitialized) {
         // Dispatch to main queue to ensure thread safety with forwardQueue access.
         dispatch_async(dispatch_get_main_queue(), ^{
             [self replayQueuedItems];
@@ -618,10 +626,17 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
         BOOL kitHeldBack = NO;
         for (id<MPExtensionKitProtocol> kitRegister in [MPKitContainer_PRIVATE registeredKits]) {
             MPKitConfiguration *kitConfiguration = kitRegister.code != nil ? self.kitConfigurations[kitRegister.code] : nil;
-            if (kitConfiguration.excludeAnonymousUsers && !MPKitIsStarted(kitRegister.wrapperInstance)) {
-                kitHeldBack = YES;
-                break;
+            if (!kitConfiguration.excludeAnonymousUsers || MPKitIsStarted(kitRegister.wrapperInstance)) {
+                continue;
             }
+            if ([self isExcludedAsAnonymousUser:kitConfiguration] ||
+                [self isKitDisabled:kitRegister.code] ||
+                [self isDisabledByBracketConfiguration:kitConfiguration.bracketConfiguration] ||
+                (kitRegister.wrapperInstance == nil && kitConfiguration.configuration.count == 0)) {
+                continue;
+            }
+            kitHeldBack = YES;
+            break;
         }
         NSArray<NSDictionary *> *kitConfigurations = kitHeldBack ? [self.originalConfig copy] : nil;
         dispatch_semaphore_signal(self->kitsSemaphore);
@@ -870,14 +885,21 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
 }
 
 - (void)replayQueuedItems {
-    if (!_forwardQueue || _forwardQueue.count == 0) {
+    NSArray<MPForwardQueueItem *> *forwardQueueCopy = nil;
+    dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
+    if (_forwardQueue.count > 0) {
+        forwardQueueCopy = [_forwardQueue copy];
+        [_forwardQueue removeAllObjects];
+    }
+    replayPending = NO;
+    dispatch_semaphore_signal(forwardCountSemaphore);
+
+    if (forwardQueueCopy.count == 0) {
         MPILogDebug(@"replayQueuedItems - no items to replay");
         return;
     }
 
-    MPILogDebug(@"replayQueuedItems - replaying %lu queued item(s)", (unsigned long)_forwardQueue.count);
-    NSArray<MPForwardQueueItem *> *forwardQueueCopy = [_forwardQueue copy];
-    [_forwardQueue removeAllObjects];
+    MPILogDebug(@"replayQueuedItems - replaying %lu queued item(s)", (unsigned long)forwardQueueCopy.count);
     
     for (MPForwardQueueItem *forwardQueueItem in forwardQueueCopy) {
         switch (forwardQueueItem.queueItemType) {
@@ -908,10 +930,19 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     }
 }
 
-- (void)markForwardQueued {
+- (BOOL)enqueueForwardItemIfUninitialized:(MPForwardQueueItem *)forwardQueueItem {
     dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
+    if (_kitsInitialized && !replayPending) {
+        dispatch_semaphore_signal(forwardCountSemaphore);
+        return NO;
+    }
+    if (!_forwardQueue) {
+        _forwardQueue = [[NSMutableArray alloc] initWithCapacity:DEFAULT_ALLOCATION_FOR_KITS];
+    }
+    [_forwardQueue addObject:forwardQueueItem];
     unreplayedForwardCount++;
     dispatch_semaphore_signal(forwardCountSemaphore);
+    return YES;
 }
 
 - (void)markForwardReplayed {
@@ -2030,15 +2061,15 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
 #pragma mark Forward methods
 - (void)forwardCommerceEventCall:(MPCommerceEvent *)commerceEvent {
     if (!self.kitsInitialized) {
-        MPILogWarning(@"Kits not initialized - queueing commerce event");
         MPForwardQueueItem *forwardQueueItem = [[MPForwardQueueItem alloc] initWithCommerceEvent:commerceEvent];
-        
-        if (forwardQueueItem) {
-            [self.forwardQueue addObject:forwardQueueItem];
-            [self markForwardQueued];
+        if (!forwardQueueItem) {
+            return;
         }
-        
-        return;
+
+        if ([self enqueueForwardItemIfUninitialized:forwardQueueItem]) {
+            MPILogWarning(@"Kits not initialized - queueing commerce event");
+            return;
+        }
     }
     
     NSArray<id<MPExtensionKitProtocol>> *activeKitsRegistry = [self activeKitsRegistry];
@@ -2119,21 +2150,25 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
             return;
         }
         
-        MPForwardQueueItem *forwardQueueItem;
+        MPForwardQueueItem *forwardQueueItem = nil;
         if (event) {
             forwardQueueItem = [[MPForwardQueueItem alloc] initWithSelector:selector event:event messageType:messageType];
-            MPILogVerbose(@"Kits not initialized - queueing event message: %@", event);
         } else if (selector != @selector(logEvent:)) {
             forwardQueueItem = [[MPForwardQueueItem alloc] initWithSelector:selector parameters:parameters messageType:messageType];
-            MPILogVerbose(@"Kits not initialized - queueing message with selector: %@", NSStringFromSelector(selector));
         }
         
-        if (forwardQueueItem) {
-            [self.forwardQueue addObject:forwardQueueItem];
-            [self markForwardQueued];
+        if (!forwardQueueItem) {
+            return;
         }
-        
-        return;
+
+        if ([self enqueueForwardItemIfUninitialized:forwardQueueItem]) {
+            if (event) {
+                MPILogVerbose(@"Kits not initialized - queueing event message: %@", event);
+            } else {
+                MPILogVerbose(@"Kits not initialized - queueing message with selector: %@", NSStringFromSelector(selector));
+            }
+            return;
+        }
     }
     
     NSArray<id<MPExtensionKitProtocol>> *activeKitsRegistry = [self activeKitsRegistry];

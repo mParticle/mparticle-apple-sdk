@@ -317,12 +317,14 @@ MPLog* logger;
 }
 
 - (MPRokt *)rokt {
-    if (_rokt) {
+    @synchronized(self) {
+        if (_rokt) {
+            return _rokt;
+        }
+        
+        _rokt = [[MPRokt alloc] init];
         return _rokt;
     }
-    
-    _rokt = [[MPRokt alloc] init];
-    return _rokt;
 }
 
 - (MPEnvironment)environment {

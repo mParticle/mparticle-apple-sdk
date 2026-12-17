@@ -42,6 +42,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *beautifiedAttributes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *objectDictionary;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *userDefinedAttributes;
+@property (nonatomic, strong) NSMutableSet<NSString *> *withheldBuiltInKeys;
 
 @end
 
@@ -140,16 +141,40 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     self.beautifiedAttributes[kMPExpProductTotalAmount] = totalAmount;
 }
 
+static NSDictionary<NSString *, NSString *> *MPProductExpandedToShortKeyMap(void) {
+    static NSDictionary<NSString *, NSString *> *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            kMPExpProductBrand: kMPProductBrand,
+            kMPExpProductName: kMPProductName,
+            kMPExpProductSKU: kMPProductSKU,
+            kMPExpProductUnitPrice: kMPProductUnitPrice,
+            kMPExpProductQuantity: kMPProductQuantity,
+            kMPExpProductCategory: kMPProductCategory,
+            kMPExpProductCouponCode: kMPProductCouponCode,
+            kMPExpProductVariant: kMPProductVariant,
+            kMPExpProductPosition: kMPProductPosition,
+            kMPExpProductTotalAmount: kMPProductTotalAmount
+        };
+    });
+    return map;
+}
+
 #pragma mark Subscripting
 - (id)objectForKeyedSubscript:(NSString *const)key {
     NSAssert(key != nil, @"'key' cannot be nil.");
 
-    id object = [self.userDefinedAttributes objectForKey:key];
-    
-    if (!object) {
-        object = [self.objectDictionary objectForKey:key];
+    if ([_withheldBuiltInKeys containsObject:key]) {
+        return nil;
     }
-    
+
+    id object = [_objectDictionary objectForKey:key];
+
+    if (!object) {
+        object = [_userDefinedAttributes objectForKey:key];
+    }
+
     return object;
 }
 
@@ -164,22 +189,29 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 }
 
 - (NSArray *)allKeys {
-    NSMutableArray *keys = [[NSMutableArray alloc] initWithCapacity:self.count];
-    
+    NSMutableArray *keys = [[NSMutableArray alloc] init];
+
     if (_objectDictionary) {
-        [keys addObjectsFromArray:[_objectDictionary allKeys]];
+        for (NSString *key in [_objectDictionary allKeys]) {
+            if (![_withheldBuiltInKeys containsObject:key]) {
+                [keys addObject:key];
+            }
+        }
     }
-    
+
     if (_userDefinedAttributes) {
-        [keys addObjectsFromArray:[_userDefinedAttributes allKeys]];
+        for (NSString *key in [_userDefinedAttributes allKeys]) {
+            if (![_withheldBuiltInKeys containsObject:key] && ![keys containsObject:key]) {
+                [keys addObject:key];
+            }
+        }
     }
-    
+
     return (NSArray *)keys;
 }
 
 - (NSUInteger)count {
-    NSUInteger count = self.objectDictionary.count + self.userDefinedAttributes.count;
-    return count;
+    return [self allKeys].count;
 }
 
 #pragma mark NSCopying
@@ -190,6 +222,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
         copyObject->_beautifiedAttributes = _beautifiedAttributes ? [[NSMutableDictionary alloc] initWithDictionary:[_beautifiedAttributes copy]] : nil;
         copyObject->_objectDictionary = _objectDictionary ? [[NSMutableDictionary alloc] initWithDictionary:[_objectDictionary copy]] : nil;
         copyObject->_userDefinedAttributes = _userDefinedAttributes ? [[NSMutableDictionary alloc] initWithDictionary:[_userDefinedAttributes copy]] : nil;
+        copyObject->_withheldBuiltInKeys = _withheldBuiltInKeys ? [_withheldBuiltInKeys mutableCopy] : nil;
     }
     
     return copyObject;
@@ -208,25 +241,30 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     if (_userDefinedAttributes) {
         [coder encodeObject:_userDefinedAttributes forKey:@"userDefinedAttributes"];
     }
+
+    if (_withheldBuiltInKeys.count > 0) {
+        [coder encodeObject:_withheldBuiltInKeys forKey:@"withheldBuiltInKeys"];
+    }
 }
 
 - (id)initWithCoder:(NSCoder *)coder {
     self = [super init];
     
+    NSSet<Class> *dictionaryClasses = [NSSet setWithObjects:[NSDictionary class], [NSString class], [NSNumber class], nil];
     NSDictionary *dictionary;
     
-    dictionary = [coder decodeObjectOfClass:[NSDictionary class] forKey:@"beautifiedAttributes"];
-    if (dictionary) {
+    dictionary = [coder decodeObjectOfClasses:dictionaryClasses forKey:@"beautifiedAttributes"];
+    if ([dictionary isKindOfClass:[NSDictionary class]]) {
         self->_beautifiedAttributes = [[NSMutableDictionary alloc] initWithDictionary:dictionary];
     }
     
-    dictionary = [coder decodeObjectOfClass:[NSDictionary class] forKey:@"productDictionary"];
-    if (dictionary) {
+    dictionary = [coder decodeObjectOfClasses:dictionaryClasses forKey:@"productDictionary"];
+    if ([dictionary isKindOfClass:[NSDictionary class]]) {
         self->_objectDictionary = [[NSMutableDictionary alloc] initWithDictionary:dictionary];
     }
     
     @try {
-        dictionary = [coder decodeObjectOfClass:[NSDictionary class] forKey:@"userDefinedAttributes"];
+        dictionary = [coder decodeObjectOfClasses:dictionaryClasses forKey:@"userDefinedAttributes"];
     }
     
     @catch ( NSException *e) {
@@ -235,9 +273,19 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     }
     
     @finally {
-        if (dictionary.count > 0) {
+        if ([dictionary isKindOfClass:[NSDictionary class]] && dictionary.count > 0) {
             self->_userDefinedAttributes = [[NSMutableDictionary alloc] initWithDictionary:dictionary];
         }
+    }
+
+    @try {
+        NSSet<Class> *withheldClasses = [NSSet setWithObjects:[NSSet class], [NSString class], nil];
+        NSSet<NSString *> *withheld = [coder decodeObjectOfClasses:withheldClasses forKey:@"withheldBuiltInKeys"];
+        if ([withheld isKindOfClass:[NSSet class]] && withheld.count > 0) {
+            self->_withheldBuiltInKeys = [withheld mutableCopy];
+        }
+    } @catch (NSException *e) {
+        MPILogError(@"Exception decoding MPProduct Withheld Built-In Keys: %@", [e reason]);
     }
     
     return self;
@@ -256,7 +304,11 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     }
     
     if (_objectDictionary) {
-        [commerceDictionary addEntriesFromDictionary:[_objectDictionary transformValuesToString]];
+        [[_objectDictionary transformValuesToString] enumerateKeysAndObjectsUsingBlock:^(NSString *key, id obj, __unused BOOL *stop) {
+            if (![_withheldBuiltInKeys containsObject:key]) {
+                commerceDictionary[key] = obj;
+            }
+        }];
     }
     
     return commerceDictionary.count > 0 ? (NSDictionary *)commerceDictionary : nil;
@@ -265,26 +317,43 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 - (NSDictionary<NSString *, id> *)dictionaryRepresentation {
     NSMutableDictionary<NSString *, id> *dictionary = [[NSMutableDictionary alloc] init];
     
-    if (_objectDictionary) {
-        [dictionary addEntriesFromDictionary:[_objectDictionary transformValuesToString]];
-    }
-    
     if (_userDefinedAttributes) {
-        [dictionary addEntriesFromDictionary:[_userDefinedAttributes transformValuesToString]];
+        [[_userDefinedAttributes transformValuesToString] enumerateKeysAndObjectsUsingBlock:^(NSString *key, id obj, __unused BOOL *stop) {
+            if (![_withheldBuiltInKeys containsObject:key]) {
+                dictionary[key] = obj;
+            }
+        }];
     }
     
-    return dictionary.count > 0 ? (NSDictionary *)dictionary : nil;
+    if (_objectDictionary) {
+        [[_objectDictionary transformValuesToString] enumerateKeysAndObjectsUsingBlock:^(NSString *key, id obj, __unused BOOL *stop) {
+            if (![_withheldBuiltInKeys containsObject:key]) {
+                dictionary[key] = obj;
+            }
+        }];
+    }
+    
+    if (dictionary.count > 0) {
+        return (NSDictionary *)dictionary;
+    }
+    return _withheldBuiltInKeys.count > 0 ? @{} : nil;
 }
 
 - (NSDictionary<NSString *, id> *)beautifiedDictionaryRepresentation {
     NSMutableDictionary<NSString *, id> *dictionary = [[NSMutableDictionary alloc] init];
     
-    if (_beautifiedAttributes) {
-        [dictionary addEntriesFromDictionary:[_beautifiedAttributes transformValuesToString]];
+    if (_userDefinedAttributes) {
+        NSDictionary<NSString *, NSString *> *expandedToShort = MPProductExpandedToShortKeyMap();
+        [[_userDefinedAttributes transformValuesToString] enumerateKeysAndObjectsUsingBlock:^(NSString *key, id obj, __unused BOOL *stop) {
+            NSString *shortKey = expandedToShort[key];
+            if (!shortKey || ![_withheldBuiltInKeys containsObject:shortKey]) {
+                dictionary[key] = obj;
+            }
+        }];
     }
     
-    if (_userDefinedAttributes) {
-        [dictionary addEntriesFromDictionary:[_userDefinedAttributes transformValuesToString]];
+    if (_beautifiedAttributes) {
+        [dictionary addEntriesFromDictionary:[_beautifiedAttributes transformValuesToString]];
     }
     
     return dictionary.count > 0 ? (NSDictionary *)dictionary : nil;
@@ -298,14 +367,19 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     }
 }
 
-// Withholds a built-in field from the typed accessors and the dictionary representations, which
-// read _objectDictionary, so a kit sees the field blocked whichever way it reads the product.
+// Withholds a built-in field from the typed accessors and the dictionary representations.
+// Name, sku, and quantity are nonnull in MPProduct.h, so their typed accessors keep the
+// nonnull fallback while _withheldBuiltInKeys omits them from dictionary representations
+// and keyed subscript reads so kits can distinguish withheld fields.
 - (void)withholdBuiltInFieldWithKey:(NSString *)shortKey {
+    if (!_withheldBuiltInKeys) {
+        _withheldBuiltInKeys = [[NSMutableSet alloc] init];
+    }
+    [_withheldBuiltInKeys addObject:shortKey];
+
     if ([shortKey isEqualToString:kMPProductName] || [shortKey isEqualToString:kMPProductSKU]) {
-        // name and sku are nonnull in the public header, so a withheld one reads as empty.
         _objectDictionary[shortKey] = @"";
     } else if ([shortKey isEqualToString:kMPProductQuantity]) {
-        // quantity is nonnull too, so a withheld one reads as the default the initializer uses.
         _objectDictionary[shortKey] = @1;
     } else {
         [_objectDictionary removeObjectForKey:shortKey];
@@ -313,6 +387,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 
     if ([shortKey isEqualToString:kMPProductUnitPrice] || [shortKey isEqualToString:kMPProductQuantity]) {
         // The total is price times quantity, so it would give a withheld factor away.
+        [_withheldBuiltInKeys addObject:kMPProductTotalAmount];
         [_objectDictionary removeObjectForKey:kMPProductTotalAmount];
         [_beautifiedAttributes removeObjectForKey:kMPExpProductTotalAmount];
     }
@@ -375,6 +450,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 }
 
 - (void)setBrand:(NSString *)brand {
+    [_withheldBuiltInKeys removeObject:kMPProductBrand];
     if (brand) {
         self.objectDictionary[kMPProductBrand] = brand;
         self.beautifiedAttributes[kMPExpProductBrand] = brand;
@@ -389,6 +465,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 }
 
 - (void)setCategory:(NSString *)category {
+    [_withheldBuiltInKeys removeObject:kMPProductCategory];
     if (category) {
         self.objectDictionary[kMPProductCategory] = category;
         self.beautifiedAttributes[kMPExpProductCategory] = category;
@@ -403,6 +480,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 }
 
 - (void)setCouponCode:(NSString *)couponCode {
+    [_withheldBuiltInKeys removeObject:kMPProductCouponCode];
     if (couponCode) {
         self.objectDictionary[kMPProductCouponCode] = couponCode;
         self.beautifiedAttributes[kMPExpProductCouponCode] = couponCode;
@@ -420,6 +498,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     NSAssert(!MPIsNull(name), @"'name' is a required property.");
     
     if (name) {
+        [_withheldBuiltInKeys removeObject:kMPProductName];
         self.objectDictionary[kMPProductName] = name;
         self.beautifiedAttributes[kMPExpProductName] = name;
     }
@@ -434,6 +513,8 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     NSAssert(validPrice, @"'price' is a required property. Use @0 if the product does not have a price.");
 
     if (validPrice) {
+        [_withheldBuiltInKeys removeObject:kMPProductUnitPrice];
+        [_withheldBuiltInKeys removeObject:kMPProductTotalAmount];
         NSNumber *formattedPrice = [price formatWithNonScientificNotation];
         self.objectDictionary[kMPProductUnitPrice] = formattedPrice;
         self.beautifiedAttributes[kMPExpProductUnitPrice] = formattedPrice;
@@ -449,6 +530,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     NSAssert(!MPIsNull(sku), @"'sku' is a required property.");
     
     if (sku) {
+        [_withheldBuiltInKeys removeObject:kMPProductSKU];
         self.objectDictionary[kMPProductSKU] = sku;
         self.beautifiedAttributes[kMPExpProductSKU] = sku;
     }
@@ -460,6 +542,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 
 - (void)setVariant:(NSString *)variant {
     if (variant) {
+        [_withheldBuiltInKeys removeObject:kMPProductVariant];
         self.objectDictionary[kMPProductVariant] = variant;
         self.beautifiedAttributes[kMPExpProductVariant] = variant;
     }
@@ -470,6 +553,7 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
 }
 
 - (void)setPosition:(NSUInteger)position {
+    [_withheldBuiltInKeys removeObject:kMPProductPosition];
     NSNumber *positionNumber = @(position);
     self.objectDictionary[kMPProductPosition] = positionNumber;
     self.beautifiedAttributes[kMPExpProductPosition] = positionNumber;
@@ -484,6 +568,8 @@ NSString *const kMPExpProductTotalAmount = @"Total Product Amount";
     NSAssert(validQuantity, @"The 'quantity' variable is not valid.");
 
     if (validQuantity) {
+        [_withheldBuiltInKeys removeObject:kMPProductQuantity];
+        [_withheldBuiltInKeys removeObject:kMPProductTotalAmount];
         self.objectDictionary[kMPProductQuantity] = quantity;
         self.beautifiedAttributes[kMPExpProductQuantity] = quantity;
         [self calculateTotalAmount];

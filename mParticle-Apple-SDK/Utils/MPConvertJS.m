@@ -167,6 +167,8 @@
     if (fields.quantity != nil) { product.quantity = fields.quantity; }
 
     // Custom attributes, not key-value coding: a page key must not reach the product's own properties.
+    // MPProduct keeps built-in fields taking precedence in keyed reads and flat dictionaries while
+    // preserving custom attributes under kMPAttributesKey in commerceDictionaryRepresentation.
     [fields.attributes enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, __unused BOOL *stop) {
         product[key] = value;
     }];

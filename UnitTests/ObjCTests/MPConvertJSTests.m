@@ -2,6 +2,7 @@
 #import "MPConvertJS.h"
 #import "mParticle.h"
 #import "MPBaseTestCase.h"
+#import "MPProduct+Dictionary.h"
 #import "MPPromotion.h"
 #import "MPPromotion+Dictionary.h"
 #import "MPTransactionAttributes+Dictionary.h"
@@ -405,6 +406,76 @@
     XCTAssertNotNil(commerceEvent);
     XCTAssertEqual(commerceEvent.products.count, 1);
     XCTAssertEqualObjects(commerceEvent.products.firstObject[@"color"], @"blue");
+}
+
+- (void)testConvertProductPreservesCustomAttributesWithoutShadowingBuiltIns {
+    NSDictionary *json = @{
+        @"Name": @"Real Name",
+        @"Sku": @"REAL-SKU",
+        @"Price": @25,
+        @"Quantity": @3,
+        @"Attributes": @{
+            @"id": @"spoofed-id",
+            @"nm": @"spoofed-nm",
+            @"pr": @"0",
+            @"qt": @"99",
+            @"br": @"spoofed-brand",
+            @"Id": @"SpoofedId",
+            @"Name": @"SpoofedName",
+            @"Item Price": @"0",
+            @"Quantity": @"99",
+            @"Brand": @"SpoofedBrand",
+            @"tt": @"custom-tt",
+            @"color": @"blue"
+        }
+    };
+
+    MPProduct *product = [MPConvertJS_PRIVATE product:json];
+    XCTAssertNotNil(product);
+    XCTAssertEqualObjects(product.name, @"Real Name");
+    XCTAssertEqualObjects(product.sku, @"REAL-SKU");
+    XCTAssertEqualObjects(product.price, @25);
+    XCTAssertEqualObjects(product.quantity, @3);
+    XCTAssertEqualObjects(product[@"color"], @"blue");
+    XCTAssertEqualObjects(product[@"tt"], @"custom-tt");
+    XCTAssertEqualObjects(product[@"br"], @"spoofed-brand");
+
+    // Custom attributes stay nested under attrs in commerceDictionaryRepresentation for upload.
+    NSDictionary *userDefined = [product userDefinedAttributes];
+    XCTAssertEqualObjects(userDefined[@"color"], @"blue");
+    XCTAssertEqualObjects(userDefined[@"tt"], @"custom-tt");
+    XCTAssertEqualObjects(userDefined[@"id"], @"spoofed-id");
+    XCTAssertEqualObjects(userDefined[@"Name"], @"SpoofedName");
+    XCTAssertEqualObjects(userDefined[@"Brand"], @"SpoofedBrand");
+
+    NSDictionary *commerce = [product commerceDictionaryRepresentation];
+    XCTAssertEqualObjects(commerce[@"nm"], @"Real Name");
+    XCTAssertEqualObjects(commerce[@"id"], @"REAL-SKU");
+    XCTAssertNil(commerce[@"br"]);
+    XCTAssertEqualObjects(commerce[@"attrs"][@"id"], @"spoofed-id");
+    XCTAssertEqualObjects(commerce[@"attrs"][@"Name"], @"SpoofedName");
+    XCTAssertEqualObjects(commerce[@"attrs"][@"Brand"], @"SpoofedBrand");
+    XCTAssertEqualObjects(commerce[@"attrs"][@"color"], @"blue");
+
+    // Built-in fields win over colliding custom keys in flat dictionaries;
+    // custom attributes for unset, non-withheld built-in fields are preserved.
+    NSDictionary *dictionary = [product dictionaryRepresentation];
+    XCTAssertEqualObjects(dictionary[@"nm"], @"Real Name");
+    XCTAssertEqualObjects(dictionary[@"id"], @"REAL-SKU");
+    XCTAssertEqualObjects(dictionary[@"pr"], @"25");
+    XCTAssertEqualObjects(dictionary[@"qt"], @"3");
+    XCTAssertEqualObjects(dictionary[@"br"], @"spoofed-brand");
+    XCTAssertEqualObjects(dictionary[@"color"], @"blue");
+    XCTAssertEqualObjects(dictionary[@"tt"], @"custom-tt");
+
+    NSDictionary *beautified = [product beautifiedDictionaryRepresentation];
+    XCTAssertEqualObjects(beautified[@"Name"], @"Real Name");
+    XCTAssertEqualObjects(beautified[@"Id"], @"REAL-SKU");
+    XCTAssertEqualObjects(beautified[@"Item Price"], @"25");
+    XCTAssertEqualObjects(beautified[@"Quantity"], @"3");
+    XCTAssertEqualObjects(beautified[@"Brand"], @"SpoofedBrand");
+    XCTAssertEqualObjects(beautified[@"color"], @"blue");
+    XCTAssertEqualObjects(beautified[@"tt"], @"custom-tt");
 }
 
 @end

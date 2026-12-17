@@ -258,19 +258,31 @@
     XCTAssertNil(filteredProduct.variant);
     XCTAssertNil(filteredProduct.price);
     XCTAssertEqual(filteredProduct.position, 0);
-    // name and sku are nonnull, so a withheld one reads as empty
+    // name and sku are nonnull in MPProduct.h, while dictionary representations and keyed reads omit withheld fields.
     XCTAssertEqualObjects(filteredProduct.name, @"");
     XCTAssertEqualObjects(filteredProduct.sku, @"");
+    XCTAssertNil(filteredProduct[@"nm"]);
+    XCTAssertNil(filteredProduct[@"id"]);
     XCTAssertEqualObjects(filteredProduct.quantity, @2);
+    XCTAssertEqualObjects(filteredProduct.allKeys, @[@"qt"]);
+    XCTAssertEqual(filteredProduct.count, 1);
 
     NSDictionary *dictionary = [filteredProduct dictionaryRepresentation];
+    XCTAssertNotNil(dictionary);
+    XCTAssertEqualObjects(dictionary[@"qt"], @"2");
     XCTAssertNil(dictionary[@"br"]);
     XCTAssertNil(dictionary[@"va"]);
     XCTAssertNil(dictionary[@"ps"]);
     XCTAssertNil(dictionary[@"pr"]);
     XCTAssertNil(dictionary[@"tpa"]);
-    XCTAssertEqualObjects(dictionary[@"nm"], @"");
-    XCTAssertEqualObjects(dictionary[@"id"], @"");
+    XCTAssertNil(dictionary[@"nm"]);
+    XCTAssertNil(dictionary[@"id"]);
+
+    NSDictionary *commerce = [filteredProduct commerceDictionaryRepresentation];
+    XCTAssertNotNil(commerce);
+    XCTAssertEqualObjects(commerce[@"qt"], @"2");
+    XCTAssertNil(commerce[@"nm"]);
+    XCTAssertNil(commerce[@"id"]);
 
     NSDictionary *beautified = [filteredProduct beautifiedDictionaryRepresentation];
     for (NSString *key in @[@"Brand", @"Variant", @"Position", @"Name", @"Id", @"Item Price", @"Total Product Amount"]) {
@@ -291,14 +303,148 @@
     // -1285004149 is the hash of "Quantity"
     MPProduct *filteredProduct = [product copyMatchingHashedProperties:@{@"-1285004149":@0}];
 
-    // quantity is nonnull, so a withheld one reads as the initializer's default, and the total,
-    // price times quantity, is withheld with it
+    // quantity is nonnull in MPProduct.h, while dictionary representations and keyed reads omit withheld fields.
     XCTAssertEqualObjects(filteredProduct.quantity, @1);
+    XCTAssertNil(filteredProduct[@"qt"]);
     XCTAssertNotNil(filteredProduct.price);
-    XCTAssertNil([filteredProduct dictionaryRepresentation][@"tpa"]);
+    NSDictionary *dictionary = [filteredProduct dictionaryRepresentation];
+    XCTAssertNotNil(dictionary);
+    XCTAssertEqualObjects(dictionary[@"nm"], @"DeLorean");
+    XCTAssertEqualObjects(dictionary[@"id"], @"OutATime");
+    XCTAssertNil(dictionary[@"qt"]);
+    XCTAssertNil(dictionary[@"tpa"]);
+    NSDictionary *commerce = [filteredProduct commerceDictionaryRepresentation];
+    XCTAssertNotNil(commerce);
+    XCTAssertEqualObjects(commerce[@"nm"], @"DeLorean");
+    XCTAssertNil(commerce[@"qt"]);
     XCTAssertNil([filteredProduct beautifiedDictionaryRepresentation][@"Quantity"]);
     XCTAssertNil([filteredProduct beautifiedDictionaryRepresentation][@"Total Product Amount"]);
     XCTAssertEqualObjects(product.quantity, @5);
+}
+
+- (void)testProductFullyWithheldReturnsEmptyDictionaryAndZeroKeys {
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@2 price:@4.32];
+
+    // The hashes of "Name", "Id", "Item Price", and "Quantity"
+    NSDictionary *hashedMap = @{@"3373707":@0, @"3355":@0, @"536503804":@0, @"-1285004149":@0};
+    MPProduct *filteredProduct = [product copyMatchingHashedProperties:hashedMap];
+
+    NSDictionary *dictionary = [filteredProduct dictionaryRepresentation];
+    XCTAssertNotNil(dictionary);
+    XCTAssertEqualObjects(dictionary, @{});
+
+    // Kits such as Kochava pass product.dictionaryRepresentation directly to NSMutableArray addObject:.
+    NSMutableArray *productArray = [[NSMutableArray alloc] init];
+    XCTAssertNoThrow([productArray addObject:filteredProduct.dictionaryRepresentation]);
+    XCTAssertEqual(productArray.count, 1);
+
+    XCTAssertEqualObjects(filteredProduct.allKeys, @[]);
+    XCTAssertEqual(filteredProduct.count, 0);
+    XCTAssertNil(filteredProduct[@"nm"]);
+    XCTAssertNil(filteredProduct[@"id"]);
+    XCTAssertNil(filteredProduct[@"qt"]);
+    XCTAssertNil(filteredProduct[@"pr"]);
+    XCTAssertNil(filteredProduct[@"tpa"]);
+}
+
+- (void)testProductFilteredWithheldKeysSurviveSecureCodingRoundTrip {
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@5 price:@4.32];
+    product.brand = @"DLC";
+    product[@"color"] = @"silver";
+
+    // The hashes of "Name", "Id", "Quantity", and "Brand"
+    NSDictionary *hashedMap = @{@"3373707":@0, @"3355":@0, @"-1285004149":@0, @"93997959":@0};
+    MPProduct *filteredProduct = [product copyMatchingHashedProperties:hashedMap];
+
+    NSError *archiveError = nil;
+    NSData *archivedData = [NSKeyedArchiver archivedDataWithRootObject:filteredProduct requiringSecureCoding:YES error:&archiveError];
+    XCTAssertNil(archiveError);
+    XCTAssertNotNil(archivedData);
+
+    NSError *unarchiveError = nil;
+    MPProduct *restored = [NSKeyedUnarchiver unarchivedObjectOfClass:[MPProduct class] fromData:archivedData error:&unarchiveError];
+    XCTAssertNil(unarchiveError);
+    XCTAssertNotNil(restored);
+
+    XCTAssertEqualObjects(restored.name, @"");
+    XCTAssertEqualObjects(restored.sku, @"");
+    XCTAssertEqualObjects(restored.quantity, @1);
+    XCTAssertNil(restored.brand);
+    XCTAssertNil(restored[@"nm"]);
+    XCTAssertNil(restored[@"id"]);
+    XCTAssertNil(restored[@"qt"]);
+    XCTAssertNil(restored[@"br"]);
+    XCTAssertEqualObjects(restored[@"color"], @"silver");
+    XCTAssertFalse([restored.allKeys containsObject:@"nm"]);
+    XCTAssertFalse([restored.allKeys containsObject:@"id"]);
+    XCTAssertFalse([restored.allKeys containsObject:@"qt"]);
+    XCTAssertTrue([restored.allKeys containsObject:@"pr"]);
+    XCTAssertTrue([restored.allKeys containsObject:@"color"]);
+    XCTAssertEqual(restored.count, restored.allKeys.count);
+
+    NSDictionary *dictionary = [restored dictionaryRepresentation];
+    XCTAssertNotNil(dictionary);
+    XCTAssertNil(dictionary[@"nm"]);
+    XCTAssertNil(dictionary[@"id"]);
+    XCTAssertNil(dictionary[@"qt"]);
+    XCTAssertNil(dictionary[@"br"]);
+    XCTAssertNil(dictionary[@"tpa"]);
+    XCTAssertEqualObjects(dictionary[@"pr"], @"4.32");
+    XCTAssertEqualObjects(dictionary[@"color"], @"silver");
+
+    NSDictionary *commerce = [restored commerceDictionaryRepresentation];
+    XCTAssertNotNil(commerce);
+    XCTAssertNil(commerce[@"nm"]);
+    XCTAssertNil(commerce[@"id"]);
+    XCTAssertNil(commerce[@"qt"]);
+    XCTAssertEqualObjects(commerce[@"pr"], @"4.32");
+    XCTAssertEqualObjects(commerce[@"attrs"][@"color"], @"silver");
+}
+
+- (void)testProductCustomAttributesDoNotShadowBuiltInFields {
+    MPProduct *product = [[MPProduct alloc] initWithName:@"DeLorean" sku:@"OutATime" quantity:@2 price:@4.32];
+    product[@"nm"] = @"SpoofedShortName";
+    product[@"id"] = @"SpoofedShortId";
+    product[@"Name"] = @"SpoofedExpandedName";
+    product[@"Id"] = @"SpoofedExpandedId";
+    product[@"Item Price"] = @"0";
+    product[@"Category"] = @"shoes";
+    product[@"br"] = @"custom-br";
+    product[@"tt"] = @"custom-tt";
+    product[@"custom"] = @"kept";
+
+    XCTAssertEqualObjects(product[@"nm"], @"DeLorean");
+    XCTAssertEqualObjects(product[@"id"], @"OutATime");
+    XCTAssertEqualObjects(product[@"br"], @"custom-br");
+    XCTAssertEqualObjects(product[@"tt"], @"custom-tt");
+    XCTAssertEqualObjects(product[@"custom"], @"kept");
+    XCTAssertTrue([product.allKeys containsObject:@"br"]);
+
+    NSDictionary *dictionary = [product dictionaryRepresentation];
+    XCTAssertEqualObjects(dictionary[@"nm"], @"DeLorean");
+    XCTAssertEqualObjects(dictionary[@"id"], @"OutATime");
+    XCTAssertEqualObjects(dictionary[@"br"], @"custom-br");
+    XCTAssertEqualObjects(dictionary[@"tt"], @"custom-tt");
+    XCTAssertEqualObjects(dictionary[@"custom"], @"kept");
+
+    NSDictionary *beautified = [product beautifiedDictionaryRepresentation];
+    XCTAssertEqualObjects(beautified[@"Name"], @"DeLorean");
+    XCTAssertEqualObjects(beautified[@"Id"], @"OutATime");
+    XCTAssertEqualObjects(beautified[@"Item Price"], @"4.32");
+    XCTAssertEqualObjects(beautified[@"Category"], @"shoes");
+    XCTAssertEqualObjects(beautified[@"tt"], @"custom-tt");
+    XCTAssertEqualObjects(beautified[@"custom"], @"kept");
+
+    // When a built-in field is withheld, colliding custom short and expanded keys are omitted.
+    product.brand = @"DLC";
+    product[@"Total Product Amount"] = @"99.99";
+    // The hashes of "Brand" (93997959) and "Quantity" (-1285004149, which also withholds Total Product Amount)
+    MPProduct *filtered = [product copyMatchingHashedProperties:@{@"93997959":@0, @"-1285004149":@0}];
+    XCTAssertNil(filtered[@"br"]);
+    XCTAssertFalse([filtered.allKeys containsObject:@"br"]);
+    XCTAssertNil([filtered dictionaryRepresentation][@"br"]);
+    XCTAssertNil([filtered beautifiedDictionaryRepresentation][@"Total Product Amount"]);
+    XCTAssertEqualObjects([filtered beautifiedDictionaryRepresentation][@"Category"], @"shoes");
 }
 
 - (void)testPromotionHashedFilterWithholdsTypedFields {
