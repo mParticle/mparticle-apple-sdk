@@ -593,7 +593,7 @@ class ReleasePublishSummaryTests(unittest.TestCase):
         rows = summary.build_kit_rows(matrix, jobs)
         md = summary.render_summary(
             rows,
-            release_tag="v9.9.1",
+            release_tag="v0.0.1",
             dry_run=False,
             stage_results=[("Preflight kit mirrors", "success"), ("Mirror & Release kits", "failure")],
         )
@@ -608,7 +608,7 @@ class ReleasePublishSummaryTests(unittest.TestCase):
             summary.KitSummaryRow("kit-a", "org", "repo-a", "success", "", ""),
             summary.KitSummaryRow("kit-b", "org", "repo-b", "failure", "Split", ""),
         ]
-        md = summary.render_summary(rows, release_tag="v9.9.1", dry_run=True, stage_results=[])
+        md = summary.render_summary(rows, release_tag="v0.0.1", dry_run=True, stage_results=[])
         self.assertIn("WARNING: Partial dry-run failure", md)
         self.assertNotIn("Half-published release", md)
 
