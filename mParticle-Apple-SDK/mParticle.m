@@ -1128,15 +1128,83 @@ typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
                  completion:completion];
 }
 
-- (void)mp_claimSwiftUIScreen:(NSString *)screenName attributes:(nullable NSDictionary<NSString *, id> *)attributes {
+- (void)mp_logSwiftUIClaimScreen:(NSString *)screenName
+                      attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                      controller:(nullable UIViewController *)controller
+                           scene:(nullable UIWindowScene *)scene
+                      completion:(nullable void (^)(BOOL))completion {
     if (screenName.length == 0) {
+        if (completion) {
+            completion(NO);
+        }
         return;
     }
-    [[MPAutoScreenTracker shared] claimSwiftUIScreenWithName:screenName controller:nil scene:nil];
     MPEvent *event = [[MPEvent alloc] initWithName:screenName type:MPEventTypeNavigation];
-    event.customAttributes = attributes;
+    event.customAttributes = attributes.count > 0 ? [attributes copy] : nil;
     event.shouldUploadEvent = YES;
-    [self mp_logScreenEvent:event origin:MPScreenLoggingOriginSwiftUIClaim controller:nil scene:nil completion:nil];
+    [self mp_logScreenEvent:event
+                     origin:MPScreenLoggingOriginSwiftUIClaim
+                 controller:controller
+                      scene:scene
+                 completion:completion];
+}
+
+static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
+    id val = attrs[key];
+    return [val isKindOfClass:cls] ? val : nil;
+}
+
+- (void)mp_claimSwiftUIScreen:(NSString *)screenName attributes:(nullable NSDictionary<NSString *, id> *)attributes {
+    static NSString *const kKeys[6] = {
+        @"__mp_swiftui_controller", @"__mp_swiftui_scene", @"__mp_swiftui_no_track",
+        @"__mp_swiftui_release_claim", @"__mp_swiftui_claim_name", @"__mp_swiftui_claim_id"
+    };
+    UIViewController *controller = MPSwiftUIAttr(attributes, kKeys[0], [UIViewController class]);
+    UIWindowScene *scene = MPSwiftUIAttr(attributes, kKeys[1], [UIWindowScene class]);
+    NSString *claimId = MPSwiftUIAttr(attributes, kKeys[5], [NSString class]);
+    if (screenName.length == 0) {
+        NSNumber *noTrack = MPSwiftUIAttr(attributes, kKeys[2], [NSNumber class]);
+        if (noTrack != nil) {
+            if (controller != nil) {
+                [[MPAutoScreenTracker shared] setNoTrack:noTrack.boolValue forController:controller];
+            }
+            return;
+        }
+        NSNumber *release = MPSwiftUIAttr(attributes, kKeys[3], [NSNumber class]);
+        if (release.boolValue && controller != nil) {
+            NSString *releaseName = MPSwiftUIAttr(attributes, kKeys[4], [NSString class]);
+            [[MPAutoScreenTracker shared] releaseSwiftUIScreenClaimWithName:releaseName
+                                                                    claimId:claimId
+                                                              forController:controller
+                                                                      scene:scene];
+        }
+        return;
+    }
+    if (self.stateMachine.optOut) {
+        return;
+    }
+    NSDictionary<NSString *, id> *cleanAttributes = nil;
+    if (attributes.count > 0) {
+        NSMutableDictionary<NSString *, id> *filtered = [attributes mutableCopy];
+        for (NSUInteger i = 0; i < 6; i++) {
+            [filtered removeObjectForKey:kKeys[i]];
+        }
+        cleanAttributes = filtered.count > 0 ? [filtered copy] : nil;
+    }
+    uint64_t claimToken = [[MPAutoScreenTracker shared] claimSwiftUIScreenWithName:screenName
+                                                                           claimId:claimId
+                                                                        attributes:cleanAttributes
+                                                                        controller:controller
+                                                                             scene:scene];
+    [self mp_logSwiftUIClaimScreen:screenName
+                        attributes:cleanAttributes
+                        controller:controller
+                             scene:scene
+                        completion:^(BOOL succeeded) {
+        if (!succeeded) {
+            [[MPAutoScreenTracker shared] rollbackSwiftUIScreenClaimWithToken:claimToken controller:nil scene:nil];
+        }
+    }];
 }
 
 - (void)mp_logScreenEvent:(MPEvent *)event

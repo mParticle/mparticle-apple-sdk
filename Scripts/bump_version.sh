@@ -99,7 +99,7 @@ for kit in json.load(open("Kits/matrix.json")):
 	fi
 	KIT_SOURCES="${ROKT_KIT} ${SDK_PLUS} ${SDK_PLUS_PACKAGE} ${CLEVERTAP_KIT} ${BRANCH_KIT}"
 fi
-PODSPECS="mParticle-Apple-SDK.podspec mParticle-Apple-SDK-ObjC.podspec mParticle-Apple-SDK-Swift.podspec ${KIT_PODSPECS}"
+PODSPECS="mParticle-Apple-SDK.podspec mParticle-Apple-SDK-ObjC.podspec mParticle-Apple-SDK-Swift.podspec mParticle-SwiftUI.podspec ${KIT_PODSPECS}"
 
 # Every file must exist, and every path must be plain, before the first edit.
 for file in ${PODSPECS} ${ALL_KIT_PODSPECS} ${ALL_KIT_PACKAGES} mParticle-Apple-SDK/MPIConstants.m Framework/Info.plist ${KIT_SOURCES}; do

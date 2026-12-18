@@ -801,6 +801,8 @@ static NSError *MPIdentityErrorWithResponse(MPIdentityHTTPErrorResponse *errorRe
         [tracker resetSessionState];
     } else if (event == 3) {
         [tracker reEvaluateVisibleScreenIfEnabled];
+    } else if (event == 7) {
+        [tracker resetAllState];
     }
     return NO;
 }

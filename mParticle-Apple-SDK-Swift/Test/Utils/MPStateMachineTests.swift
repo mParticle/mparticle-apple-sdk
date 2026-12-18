@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import mParticle_Apple_SDK_Swift
 
@@ -239,6 +240,23 @@ final class MPStateMachineTests: XCTestCase {
 
         let expectedPrefix = (Bundle.main.bundleIdentifier ?? "") + "|"
         XCTAssertTrue(state.currentAppVersionToken().hasPrefix(expectedPrefix))
+    }
+
+    func testMintScreenViewIdUsesExplicitClaimControllerAndScene() {
+        let detachedHost = UIViewController()
+        let mintedId = state.mintOrAdoptScreenViewId(
+            callerId: nil,
+            controller: detachedHost,
+            scene: nil
+        )
+        XCTAssertNotNil(mintedId)
+        XCTAssertFalse(mintedId?.isEmpty ?? true)
+    }
+
+    func testClearScreenViewIdsAndOptOutDispatchDistinctAutoScreenEvents() {
+        state.clearScreenViewIds()
+        state.optOut = true
+        XCTAssertEqual(connector.autoScreenEvents, [2, 7])
     }
 
     func testManualLatchDisablesAutoTrackingMatchingOnScreenViewIdManager() {

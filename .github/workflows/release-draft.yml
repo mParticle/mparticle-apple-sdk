@@ -121,6 +121,7 @@ jobs:
             "mParticle-Apple-SDK.podspec"
             "mParticle-Apple-SDK-ObjC.podspec"
             "mParticle-Apple-SDK-Swift.podspec"
+            "mParticle-SwiftUI.podspec"
           )
           while IFS= read -r spec; do
             PODSPECS+=("$spec")
@@ -183,6 +184,7 @@ jobs:
             mParticle-Apple-SDK.podspec \
             mParticle-Apple-SDK-ObjC.podspec \
             mParticle-Apple-SDK-Swift.podspec \
+            mParticle-SwiftUI.podspec \
             mParticle-Apple-SDK/MPIConstants.m \
             IntegrationTests/wiremock-recordings/mappings/*.json \
             Kits/

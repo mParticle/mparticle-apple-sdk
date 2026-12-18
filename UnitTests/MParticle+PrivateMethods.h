@@ -27,6 +27,11 @@
                    controller:(nullable UIViewController *)controller
                         scene:(nullable UIWindowScene *)scene
                    completion:(nullable void (^)(BOOL))completion;
+- (void)mp_logSwiftUIClaimScreen:(NSString *)screenName
+                      attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                      controller:(nullable UIViewController *)controller
+                           scene:(nullable UIWindowScene *)scene
+                      completion:(nullable void (^)(BOOL))completion;
 - (void)logScreen:(NSString *)screenName eventInfo:(NSDictionary<NSString *, id> *)eventInfo;
 - (void)logScreen:(NSString *)screenName eventInfo:(NSDictionary<NSString *, id> *)eventInfo shouldUploadEvent:(BOOL)shouldUploadEvent;
 - (void)logScreenCallback:(MPEvent *)event execStatus:(MPExecStatus)execStatus;

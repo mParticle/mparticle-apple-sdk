@@ -1,3 +1,6 @@
+#if canImport(SwiftUI)
+import SwiftUI
+#endif
 import UIKit
 import XCTest
 @testable import mParticle_Apple_SDK_Swift
@@ -407,6 +410,269 @@ final class MPScreenViewIdTests: XCTestCase {
         }
         XCTAssertNil(manager.currentScopedPlacementScreenViewId())
     }
+
+    func testChildControllerSnapshotMatchesRootPlacementSnapshotInBothDirections() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let rootHost = UIViewController()
+        let childNav = UINavigationController()
+        let childHost = UIViewController()
+        window.rootViewController = rootHost
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        rootHost.addChild(childNav)
+        childNav.view.frame = rootHost.view.bounds
+        rootHost.view.addSubview(childNav.view)
+        childNav.didMove(toParent: rootHost)
+        childNav.setViewControllers([childHost], animated: false)
+        childHost.loadViewIfNeeded()
+        window.layoutIfNeeded()
+        defer {
+            childNav.willMove(toParent: nil)
+            childNav.view.removeFromSuperview()
+            childNav.removeFromParent()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let manager = MPScreenViewIdManager(
+            clock: { self.now },
+            snapshotProvider: { MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil) }
+        )
+
+        // Claim first, then placement resolves via root visible snapshot.
+        let claimSnapshot = MPScreenViewIdManager.snapshot(for: childHost, scene: nil)
+        let rootSnapshot = MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil)
+        XCTAssertTrue(claimSnapshot.controller === rootHost)
+        XCTAssertTrue(claimSnapshot.scene === rootSnapshot.scene)
+        let claimedId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: claimSnapshot)
+        XCTAssertNotNil(claimedId)
+        let placementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertEqual(claimedId, placementId)
+
+        // Placement first, then child-host claim adopts the pending placement ID.
+        manager.clear()
+        let pendingPlacementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(pendingPlacementId)
+        let adoptedId = manager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: MPScreenViewIdManager.snapshot(for: childHost, scene: nil)
+        )
+        XCTAssertEqual(pendingPlacementId, adoptedId)
+    }
+
+    func testChildControllerBehindUnrelatedPresentedModalDoesNotBindToModal() {
+        final class StubPresentingRootViewController: UIViewController {
+            var stubPresented: UIViewController?
+
+            override var presentedViewController: UIViewController? {
+                stubPresented ?? super.presentedViewController
+            }
+        }
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let rootHost = StubPresentingRootViewController()
+        let childHost = UIViewController()
+        let modalVC = UIViewController()
+        window.rootViewController = rootHost
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        rootHost.addChild(childHost)
+        childHost.view.frame = rootHost.view.bounds
+        rootHost.view.addSubview(childHost.view)
+        childHost.didMove(toParent: rootHost)
+
+        modalVC.loadViewIfNeeded()
+        window.addSubview(modalVC.view)
+        rootHost.stubPresented = modalVC
+        defer {
+            rootHost.stubPresented = nil
+            modalVC.view.removeFromSuperview()
+            childHost.willMove(toParent: nil)
+            childHost.view.removeFromSuperview()
+            childHost.removeFromParent()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let snapshot = MPScreenViewIdManager.snapshot(for: childHost, scene: nil)
+        XCTAssertTrue(snapshot.controller === childHost)
+    }
+
+    func testPartnerChildClaimWhileOverlayPresentedStillMintsId() {
+        final class StubPresentingRootViewController: UIViewController {
+            var stubPresented: UIViewController?
+
+            override var presentedViewController: UIViewController? {
+                stubPresented ?? super.presentedViewController
+            }
+        }
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let rootHost = StubPresentingRootViewController()
+        let childHost = UIViewController()
+        let overlayVC = RoktOverlayTestViewController()
+        window.rootViewController = rootHost
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        rootHost.addChild(childHost)
+        childHost.view.frame = rootHost.view.bounds
+        rootHost.view.addSubview(childHost.view)
+        childHost.didMove(toParent: rootHost)
+
+        overlayVC.loadViewIfNeeded()
+        window.addSubview(overlayVC.view)
+        overlayVC.stubPresenting = rootHost
+        rootHost.stubPresented = overlayVC
+        defer {
+            rootHost.stubPresented = nil
+            overlayVC.stubPresenting = nil
+            overlayVC.view.removeFromSuperview()
+            childHost.willMove(toParent: nil)
+            childHost.view.removeFromSuperview()
+            childHost.removeFromParent()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let snapshot = MPScreenViewIdManager.snapshot(for: childHost, scene: nil)
+        XCTAssertTrue(snapshot.controller === rootHost)
+        XCTAssertFalse(snapshot.isOverlay)
+
+        let manager = MPScreenViewIdManager(clock: { self.now })
+        let mintedId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: snapshot)
+        XCTAssertNotNil(mintedId)
+    }
+
+    #if canImport(SwiftUI)
+    func testOuterHostingControllerClaimMatchesNestedContainerPlacementScreenViewId() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let rootHost = UIHostingController(rootView: Text("Root"))
+        let childNav = UINavigationController()
+        let childHost = UIHostingController(rootView: Text("Child"))
+        window.rootViewController = rootHost
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        rootHost.addChild(childNav)
+        childNav.view.frame = rootHost.view.bounds
+        rootHost.view.addSubview(childNav.view)
+        childNav.didMove(toParent: rootHost)
+        childNav.setViewControllers([childHost], animated: false)
+        childHost.loadViewIfNeeded()
+        window.layoutIfNeeded()
+        defer {
+            childNav.willMove(toParent: nil)
+            childNav.view.removeFromSuperview()
+            childNav.removeFromParent()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let manager = MPScreenViewIdManager(
+            clock: { self.now },
+            snapshotProvider: { MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil) }
+        )
+
+        // Outer .mpScreen claim on rootHost adopts nested childHost so placement shares the same ID.
+        let claimSnapshot = MPScreenViewIdManager.snapshot(for: rootHost, scene: nil)
+        XCTAssertTrue(claimSnapshot.controller === childHost)
+        let claimedId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: claimSnapshot)
+        XCTAssertNotNil(claimedId)
+        let placementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertEqual(claimedId, placementId)
+    }
+
+    func testHostingControllerWithExpandedSplitViewFallsBackToHostSnapshot() {
+        final class ExpandedSplitViewController: UISplitViewController {
+            override var isCollapsed: Bool { false }
+        }
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        let rootHost = UIHostingController(rootView: Text("SplitRoot"))
+        let split = ExpandedSplitViewController()
+        let sidebar = UIViewController()
+        let detail = UIViewController()
+        split.viewControllers = [sidebar, detail]
+        window.rootViewController = rootHost
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        rootHost.addChild(split)
+        split.view.frame = rootHost.view.bounds
+        rootHost.view.addSubview(split.view)
+        split.didMove(toParent: rootHost)
+        window.layoutIfNeeded()
+        defer {
+            split.willMove(toParent: nil)
+            split.view.removeFromSuperview()
+            split.removeFromParent()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let snapshot = MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil)
+        XCTAssertTrue(snapshot.controller === rootHost)
+        XCTAssertFalse(snapshot.isAmbiguous)
+
+        let manager = MPScreenViewIdManager(
+            clock: { self.now },
+            snapshotProvider: { MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil) }
+        )
+        let placementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(placementId)
+    }
+
+    #if !os(tvOS)
+    func testHostingControllerIgnoresSmallEmbeddedPageViewControllerAcrossPageChanges() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let rootHost = UIHostingController(rootView: Text("Product"))
+        let pager = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
+        let page1 = UIHostingController(rootView: Text("Slide 1"))
+        let page2 = UIHostingController(rootView: Text("Slide 2"))
+        window.rootViewController = rootHost
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        rootHost.addChild(pager)
+        pager.view.frame = CGRect(x: 0, y: 100, width: 390, height: 220)
+        rootHost.view.addSubview(pager.view)
+        pager.didMove(toParent: rootHost)
+        pager.setViewControllers([page1], direction: .forward, animated: false)
+        page1.loadViewIfNeeded()
+        window.layoutIfNeeded()
+        defer {
+            pager.willMove(toParent: nil)
+            pager.view.removeFromSuperview()
+            pager.removeFromParent()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let manager = MPScreenViewIdManager(
+            clock: { self.now },
+            snapshotProvider: { MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil) }
+        )
+
+        let firstSnapshot = MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil)
+        XCTAssertTrue(firstSnapshot.controller === rootHost)
+        let screenId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: firstSnapshot)
+        XCTAssertNotNil(screenId)
+        XCTAssertEqual(screenId, manager.resolvePlacementScreenViewId(optOut: false))
+
+        pager.setViewControllers([page2], direction: .forward, animated: false)
+        page2.loadViewIfNeeded()
+        window.layoutIfNeeded()
+
+        let secondSnapshot = MPScreenViewIdManager.resolveFromRoot(rootHost, scene: nil)
+        XCTAssertTrue(secondSnapshot.controller === rootHost)
+        XCTAssertEqual(screenId, manager.resolvePlacementScreenViewId(optOut: false))
+    }
+    #endif
+    #endif
 
     func testPrimaryWindowPrefersFullSizeAppWindowOverKeyBannerWindow() {
         let fullBounds = UIScreen.main.bounds

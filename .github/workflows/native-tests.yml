@@ -18,7 +18,10 @@ jobs:
       max-parallel: 4
       matrix:
         platform: [iOS, tvOS]
-        scheme: [mParticle-Apple-SDK, mParticle-Apple-SDK-Swift]
+        scheme:
+          - mParticle-Apple-SDK
+          - mParticle-Apple-SDK-Swift
+          - mParticle-SwiftUI
         include:
           - platform: iOS
             device: iPhone 16 Pro

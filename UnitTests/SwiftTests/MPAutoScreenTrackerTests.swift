@@ -36,8 +36,29 @@ private extension MPAutoScreenTracker {
         setEnabled(newEnabled, installSwizzles: true)
     }
 
-    func claimSwiftUIScreen(name: String) {
-        claimSwiftUIScreen(name: name, controller: nil, scene: nil)
+    @discardableResult
+    func claimSwiftUIScreen(
+        name: String,
+        claimId: String? = nil,
+        attributes: [String: Any]? = nil,
+        controller: UIViewController? = nil,
+        scene: UIWindowScene? = nil
+    ) -> UInt64 {
+        claimSwiftUIScreenRaw(
+            name: name,
+            claimId: claimId,
+            attributes: attributes,
+            controller: controller,
+            scene: scene
+        )
+    }
+
+    func releaseSwiftUIScreenClaim(
+        name: String?,
+        for viewController: UIViewController,
+        scene: UIWindowScene? = nil
+    ) {
+        releaseSwiftUIScreenClaim(name: name, claimId: nil, for: viewController, scene: scene)
     }
 }
 
@@ -135,6 +156,11 @@ private final class SampleDismissableSheetController: UIViewController {
 private final class SampleDismissableNavController: UINavigationController {
     var stubbedIsBeingDismissed = false
     weak var stubbedPresenting: UIViewController?
+    var stubbedPresentedController: UIViewController?
+
+    override var presentedViewController: UIViewController? {
+        stubbedPresentedController ?? super.presentedViewController
+    }
 
     override var isBeingDismissed: Bool {
         stubbedIsBeingDismissed
@@ -901,12 +927,13 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController", "SamplePartnerDetailViewController"])
         let firstTId = emitted.last?.1
 
-        // Push mpNoTrack inside the sub-60% sheet: must clear T's active record.
+        // Push mpNoTrack inside the sub-60% sheet: must clear T's active record without logging the presenter.
         let noTrack = SampleNoTrackViewController()
         sheetNav.pushViewController(noTrack, animated: false)
         sheetNav.view.layoutIfNeeded()
         tracker.handleViewDidAppear(noTrack)
-        XCTAssertEqual(emitted.count, 2)
+        drainMainQueue(description: "sub-60% sheet push mpNoTrack does not log presenter")
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController", "SamplePartnerDetailViewController"])
 
         // Pop back to T: must log T again with a new screen_view_id.
         sheetNav.popViewController(animated: false)
@@ -1472,6 +1499,1023 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertTrue(tracker.shouldSkipController(SampleIsMpNoTrackViewController()))
     }
 
+    func testSetNoTrackSuppressesAndReenablesAutomaticTracking() {
+        let tracker = MPAutoScreenTracker()
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let home = SamplePartnerHomeViewController()
+        window.rootViewController = home
+        window.makeKeyAndVisible()
+        _ = home.view
+
+        tracker.setNoTrack(true, for: home)
+        tracker.setNoTrack(true, for: home)
+        tracker.evaluateVisibleScreenNow(root: home, scene: nil)
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Removing one of two overlapping opt-outs keeps the controller opted out.
+        tracker.setNoTrack(false, for: home)
+        tracker.evaluateVisibleScreenNow(root: home, scene: nil)
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Removing the final opt-out re-enables tracking and schedules evaluation.
+        tracker.setNoTrack(false, for: home)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+    }
+
+    func testNoTrackAppliedAndRemovedOnAlreadyLoggedScreenDoesNotDuplicate() {
+        let tracker = MPAutoScreenTracker()
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let home = SamplePartnerHomeViewController()
+        window.rootViewController = home
+        window.makeKeyAndVisible()
+        _ = home.view
+
+        // Screen is already logged automatically.
+        tracker.evaluateVisibleScreenNow(root: home, scene: nil)
+        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+
+        // A transient .mpNoTrack view appears and disappears in the same host.
+        tracker.setNoTrack(true, for: home)
+        tracker.handleViewDidAppear(home)
+        tracker.setNoTrack(false, for: home)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+
+        // Same guarantee for a SwiftUI-claimed screen whose claim was already consumed.
+        let detail = SamplePartnerDetailViewController()
+        window.rootViewController = detail
+        _ = detail.view
+        tracker.claimSwiftUIScreen(name: "CustomDetail", controller: detail, scene: nil)
+        tracker.evaluateVisibleScreenNow(root: detail, scene: nil)
+        tracker.setNoTrack(true, for: detail)
+        tracker.handleViewDidAppear(detail)
+        tracker.setNoTrack(false, for: detail)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+    }
+
+    func testNoTrackRootStillTracksPresentedModal() {
+        let tracker = MPAutoScreenTracker()
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let root = SamplePresentingViewController()
+        let modal = SamplePartnerDetailViewController()
+        modal.modalPresentationStyle = .fullScreen
+        root.stubbedPresentedController = modal
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        _ = root.view
+        modal.view.frame = window.bounds
+        window.addSubview(modal.view)
+        tracker.setNoTrack(true, for: root)
+
+        tracker.evaluateVisibleScreenNow(root: root, scene: nil)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+    }
+
+    func testSwiftUIClaimSurvivesToggleAndClearsOnReleaseOrRollback() {
+        let tracker = MPAutoScreenTracker()
+        var autoEmitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            autoEmitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let home = SamplePartnerHomeViewController()
+        window.rootViewController = home
+        window.makeKeyAndVisible()
+        _ = home.view
+
+        // Claim suppresses duplicate even across AutoLogPageView off -> on toggle.
+        let token = tracker.claimSwiftUIScreen(name: "CustomSwiftUIScreen", controller: home, scene: nil)
+        tracker.setEnabled(false, installSwizzles: false)
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: home, scene: nil)
+        XCTAssertTrue(autoEmitted.isEmpty)
+
+        // Rollback clears failed claim by token without retaining controller or scene so automatic fallback can emit.
+        tracker.rollbackSwiftUIScreenClaim(token: token, controller: nil, scene: nil)
+        tracker.evaluateVisibleScreenNow(root: home, scene: nil)
+        XCTAssertEqual(autoEmitted, ["SamplePartnerHomeViewController"])
+
+        // Release clears claim when named SwiftUI route disappears.
+        tracker.claimSwiftUIScreen(name: "AnotherSwiftUIScreen", controller: home, scene: nil)
+        tracker.releaseSwiftUIScreenClaim(name: "AnotherSwiftUIScreen", for: home, scene: nil)
+        tracker.evaluateVisibleScreenNow(root: home, scene: nil)
+        XCTAssertEqual(autoEmitted.count, 2)
+    }
+
+    func testErasedSwiftUIHostAppearPreservesOwnClaim() {
+        let tracker = MPAutoScreenTracker()
+        var autoEmitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            autoEmitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let root = SamplePresentingViewController()
+        let erasedHost = UIHostingController(rootView: AnyView(Text("Erased")))
+        erasedHost.modalPresentationStyle = .fullScreen
+        root.stubbedPresentedController = erasedHost
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        _ = root.view
+        erasedHost.view.frame = window.bounds
+        window.addSubview(erasedHost.view)
+
+        tracker.claimSwiftUIScreen(name: "ErasedScreen", controller: erasedHost, scene: nil)
+        tracker.handleViewDidAppear(erasedHost)
+
+        // Release schedules a settle pass for the underlying root only if the claim survived viewDidAppear.
+        root.stubbedPresentedController = nil
+        tracker.releaseSwiftUIScreenClaim(name: "ErasedScreen", for: erasedHost, scene: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(autoEmitted, ["SamplePresentingViewController"])
+    }
+
+    func testOutgoingSameNameClaimTokenDoesNotReleaseIncomingClaim() {
+        let tracker = MPAutoScreenTracker()
+        var autoEmitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            autoEmitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let home = SamplePartnerHomeViewController()
+        window.rootViewController = home
+        window.makeKeyAndVisible()
+        _ = home.view
+
+        // Outgoing appearance claims "Product" with token A; incoming claims "Product" with token B on the same host.
+        tracker.claimSwiftUIScreen(name: "Product", claimId: "claim-A", controller: home, scene: nil)
+        tracker.claimSwiftUIScreen(name: "Product", claimId: "claim-B", controller: home, scene: nil)
+
+        // Outgoing disappear releases token A; incoming claim B must stay active and suppress automatic emission.
+        tracker.releaseSwiftUIScreenClaim(name: "Product", claimId: "claim-A", for: home, scene: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        tracker.evaluateVisibleScreenNow(root: home, scene: nil)
+        XCTAssertTrue(autoEmitted.isEmpty)
+
+        // Incoming disappear releases token B; automatic tracking is allowed again.
+        tracker.releaseSwiftUIScreenClaim(name: "Product", claimId: "claim-B", for: home, scene: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(autoEmitted, ["SamplePartnerHomeViewController"])
+    }
+
+    func testPushingSkippedScreenInPageSheetNavDoesNotLogUnderlyingPresenter() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.handleViewDidAppear(presenting)
+        drainMainQueue(description: "presenting appear before page-sheet nav")
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        let sheetRoot = SamplePartnerHomeViewController()
+        let sheetNav = SampleDismissableNavController(rootViewController: sheetRoot)
+        #if !os(tvOS)
+        sheetNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetNav.modalPresentationStyle = .overFullScreen
+        #endif
+        sheetNav.stubbedPresenting = presenting
+        sheetNav.view.frame = window.bounds
+        window.addSubview(sheetNav.view)
+        sheetNav.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheetNav
+
+        tracker.handleViewDidAppear(sheetRoot)
+        drainMainQueue(description: "page-sheet root appear")
+        XCTAssertEqual(emitted, ["SamplePresentingViewController", "SamplePartnerHomeViewController"])
+
+        let skipped = SampleNoTrackViewController()
+        sheetNav.pushViewController(skipped, animated: false)
+        sheetNav.view.layoutIfNeeded()
+        tracker.handleViewDidAppear(skipped)
+        drainMainQueue(description: "skipped push in page-sheet nav does not log presenter")
+        XCTAssertEqual(emitted, ["SamplePresentingViewController", "SamplePartnerHomeViewController"])
+
+        sheetNav.popViewController(animated: false)
+        sheetNav.view.layoutIfNeeded()
+        tracker.handleViewDidAppear(sheetRoot)
+        drainMainQueue(description: "pop back to page-sheet root logs return")
+        XCTAssertEqual(
+            emitted,
+            [
+                "SamplePresentingViewController",
+                "SamplePartnerHomeViewController",
+                "SamplePartnerHomeViewController"
+            ]
+        )
+    }
+
+    func testOuterHostClaimWithNestedNavigationChildSuppressesForegroundSettleAndReleasesByOwner() {
+        let tracker = MPAutoScreenTracker()
+        let outerHost = UIHostingController(rootView: AnyView(Text("Outer")))
+        let childHost = UIHostingController(rootView: SampleSwiftUIRootView())
+        let nav = UINavigationController(rootViewController: childHost)
+        let window = makeTestWindow(rootViewController: outerHost)
+        defer { teardownWindow(window) }
+
+        outerHost.addChild(nav)
+        nav.view.frame = outerHost.view.bounds
+        outerHost.view.addSubview(nav.view)
+        nav.didMove(toParent: outerHost)
+        nav.view.layoutIfNeeded()
+        childHost.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        let idManager = MPScreenViewIdManager(snapshotProvider: {
+            MPScreenViewIdManager.resolveFromRoot(outerHost, scene: window.windowScene)
+        })
+        let claimSnapshot = MPScreenViewIdManager.snapshot(for: outerHost, scene: window.windowScene)
+        let originalVisitId = idManager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: claimSnapshot
+        )
+        XCTAssertNotNil(originalVisitId)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            _ = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "OuterScreen",
+            claimId: "claim-outer",
+            controller: outerHost,
+            scene: window.windowScene
+        )
+
+        // Foreground reactivation / settle passes must suppress the nested child and preserve the visit ID.
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+        XCTAssertEqual(idManager.currentScreenViewId(), originalVisitId)
+
+        // Releasing by the owning outer host clears the consumed claim and resumes automatic tracking.
+        tracker.releaseSwiftUIScreenClaim(
+            name: "OuterScreen",
+            claimId: "claim-outer",
+            for: outerHost,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "release outer nested host claim")
+        XCTAssertEqual(emitted, ["SampleSwiftUIRootView"])
+
+        // Re-claiming and pushing a new child must still track the pushed destination.
+        emitted.removeAll()
+        tracker.claimSwiftUIScreen(
+            name: "OuterScreen",
+            claimId: "claim-outer-2",
+            controller: outerHost,
+            scene: window.windowScene
+        )
+        let detail = SamplePartnerDetailViewController()
+        nav.pushViewController(detail, animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+    }
+
+    func testOuterHostClaimBeforeNestedNavigationLayoutSuppressesInitialChildAndTracksLaterPush() {
+        let tracker = MPAutoScreenTracker()
+        let outerHost = UIHostingController(rootView: AnyView(Text("Outer")))
+        let childHost = UIHostingController(rootView: SampleSwiftUIRootView())
+        let nav = UINavigationController(rootViewController: childHost)
+        let window = makeTestWindow(rootViewController: outerHost)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // Claim fires before the nested navigation controller is attached and laid out.
+        tracker.claimSwiftUIScreen(
+            name: "OuterScreen",
+            claimId: "claim-pre-layout",
+            controller: outerHost,
+            scene: window.windowScene
+        )
+
+        outerHost.addChild(nav)
+        nav.view.frame = outerHost.view.bounds
+        outerHost.view.addSubview(nav.view)
+        nav.didMove(toParent: outerHost)
+        nav.view.layoutIfNeeded()
+        childHost.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Releasing the claim confirms childHost is trackable and was suppressed by the deferred claim.
+        tracker.releaseSwiftUIScreenClaim(
+            name: "OuterScreen",
+            claimId: "claim-pre-layout",
+            for: outerHost,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "release pre-layout outer host claim")
+        XCTAssertEqual(emitted, ["SampleSwiftUIRootView"])
+
+        // A named destination pushed onto the nested navigation stack still emits.
+        emitted.removeAll()
+        let detail = SamplePartnerDetailViewController()
+        nav.pushViewController(detail, animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+    }
+
+    func testOuterHostClaimWithAlreadyLaidOutUnnamedChildStillTracksPushedNamedChild() {
+        let tracker = MPAutoScreenTracker()
+        let outerHost = UIHostingController(rootView: AnyView(Text("Outer")))
+        let unnamedChild = UIHostingController(rootView: AnyView(Text("Inner")))
+        let nav = UINavigationController(rootViewController: unnamedChild)
+        let window = makeTestWindow(rootViewController: outerHost)
+        defer { teardownWindow(window) }
+
+        outerHost.addChild(nav)
+        nav.view.frame = outerHost.view.bounds
+        outerHost.view.addSubview(nav.view)
+        nav.didMove(toParent: outerHost)
+        nav.view.layoutIfNeeded()
+        unnamedChild.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "OuterScreen",
+            claimId: "claim-unnamed-child",
+            controller: outerHost,
+            scene: window.windowScene
+        )
+
+        let detail = SamplePartnerDetailViewController()
+        nav.pushViewController(detail, animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+    }
+
+    func testClaimedSkippedSheetPreservesClaimAcrossSceneActivationAndLogsReturnOnDismissal() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        let sheet = UIHostingController(rootView: AnyView(Text("Settings")))
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overFullScreen
+        sheet.view.backgroundColor = .clear
+        #endif
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        sheet.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheet
+        XCTAssertTrue(tracker.shouldSkipController(sheet))
+
+        tracker.claimSwiftUIScreen(
+            name: "Settings",
+            claimId: "claim-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+
+        // Direct settle and repeated scene reactivations must not re-log the underlying presenter.
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        if let scene = window.windowScene {
+            tracker.handleSceneDidActivate(
+                Notification(name: UIScene.didActivateNotification, object: scene)
+            )
+            drainMainQueue(description: "first scene activation with claimed skipped sheet")
+            tracker.handleSceneDidActivate(
+                Notification(name: UIScene.didActivateNotification, object: scene)
+            )
+            drainMainQueue(description: "second scene activation with claimed skipped sheet")
+        } else {
+            tracker.evaluateVisibleScreenNow(root: presenting, scene: nil)
+        }
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        // Once the claimed sheet is dismissed, scene activation settle logs the return to the presenter.
+        presenting.stubbedPresentedController = nil
+        sheet.view.removeFromSuperview()
+        if let scene = window.windowScene {
+            tracker.handleSceneDidActivate(
+                Notification(name: UIScene.didActivateNotification, object: scene)
+            )
+            drainMainQueue(description: "scene activation after claimed sheet dismissal")
+        } else {
+            tracker.evaluateVisibleScreenNow(root: presenting, scene: nil)
+        }
+        XCTAssertEqual(
+            emitted,
+            ["SamplePresentingViewController", "SamplePresentingViewController"]
+        )
+    }
+
+    func testSiblingContextLocalClaimedSheetDoesNotSuppressNewTrackableSibling() {
+        let tracker = MPAutoScreenTracker()
+        let container = UIViewController()
+        let window = makeTestWindow(rootViewController: container)
+        defer { teardownWindow(window) }
+
+        let firstChild = SamplePresentingViewController()
+        container.addChild(firstChild)
+        firstChild.view.frame = container.view.bounds
+        container.view.addSubview(firstChild.view)
+        firstChild.didMove(toParent: container)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let sheetRoot = UIHostingController(rootView: AnyView(Text("Settings")))
+        let sheetNav = SampleDismissableNavController(rootViewController: sheetRoot)
+        #if !os(tvOS)
+        sheetNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetNav.modalPresentationStyle = .overFullScreen
+        sheetNav.view.backgroundColor = .clear
+        sheetRoot.view.backgroundColor = .clear
+        #endif
+        sheetNav.stubbedPresenting = firstChild
+        sheetNav.view.frame = window.bounds
+        window.addSubview(sheetNav.view)
+        sheetNav.view.layoutIfNeeded()
+        firstChild.stubbedPresentedController = sheetNav
+
+        tracker.claimSwiftUIScreen(
+            name: "Settings",
+            claimId: "claim-sibling-sheet",
+            controller: sheetRoot,
+            scene: window.windowScene
+        )
+
+        // Bring a trackable sibling to the front in the same container; firstChild's sheet must not suppress it.
+        let secondChild = SamplePartnerDetailViewController()
+        container.addChild(secondChild)
+        secondChild.view.frame = container.view.bounds
+        container.view.addSubview(secondChild.view)
+        secondChild.didMove(toParent: container)
+        container.view.layoutIfNeeded()
+
+        tracker.evaluateVisibleScreenNow(root: container, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+    }
+
+    func testClaimedSkippedSheetDoesNotSuppressTrackableModalPresentedAboveIt() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        let sheetRoot = UIHostingController(rootView: AnyView(Text("Settings")))
+        let sheetNav = SampleDismissableNavController(rootViewController: sheetRoot)
+        #if !os(tvOS)
+        sheetNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetNav.modalPresentationStyle = .overFullScreen
+        sheetNav.view.backgroundColor = .clear
+        sheetRoot.view.backgroundColor = .clear
+        #endif
+        sheetNav.stubbedPresenting = presenting
+        sheetNav.view.frame = window.bounds
+        window.addSubview(sheetNav.view)
+        sheetNav.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheetNav
+
+        tracker.claimSwiftUIScreen(
+            name: "Settings",
+            claimId: "claim-sheet-nav",
+            controller: sheetRoot,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        // A trackable modal presented above the claimed sheet must still emit.
+        let modal = SamplePartnerDetailViewController()
+        modal.view.frame = window.bounds
+        window.addSubview(modal.view)
+        sheetNav.stubbedPresentedController = modal
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(
+            emitted,
+            ["SamplePresentingViewController", "SamplePartnerDetailViewController"]
+        )
+    }
+
+    func testStackedClaimedSheetsSuppressPresenterAfterTopSheetDismisses() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        let sheetARoot = UIHostingController(rootView: AnyView(Text("Sheet A")))
+        let sheetANav = SampleDismissableNavController(rootViewController: sheetARoot)
+        #if !os(tvOS)
+        sheetANav.modalPresentationStyle = .pageSheet
+        #else
+        sheetANav.modalPresentationStyle = .overFullScreen
+        sheetANav.view.backgroundColor = .clear
+        sheetARoot.view.backgroundColor = .clear
+        #endif
+        sheetANav.stubbedPresenting = presenting
+        sheetANav.view.frame = window.bounds
+        window.addSubview(sheetANav.view)
+        sheetANav.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheetANav
+
+        tracker.claimSwiftUIScreen(
+            name: "SheetA",
+            claimId: "claim-sheet-a",
+            controller: sheetARoot,
+            scene: window.windowScene
+        )
+
+        let sheetBRoot = UIHostingController(rootView: AnyView(Text("Sheet B")))
+        let sheetBNav = SampleDismissableNavController(rootViewController: sheetBRoot)
+        #if !os(tvOS)
+        sheetBNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetBNav.modalPresentationStyle = .overFullScreen
+        sheetBNav.view.backgroundColor = .clear
+        sheetBRoot.view.backgroundColor = .clear
+        #endif
+        sheetBNav.stubbedPresenting = sheetANav
+        sheetBNav.view.frame = window.bounds
+        window.addSubview(sheetBNav.view)
+        sheetBNav.view.layoutIfNeeded()
+        sheetANav.stubbedPresentedController = sheetBNav
+
+        tracker.claimSwiftUIScreen(
+            name: "SheetB",
+            claimId: "claim-sheet-b",
+            controller: sheetBRoot,
+            scene: window.windowScene
+        )
+
+        // Dismiss top sheet B while sheet A remains visible; presenter must not be re-logged.
+        sheetBNav.stubbedIsBeingDismissed = true
+        sheetANav.stubbedPresentedController = nil
+        sheetBNav.view.removeFromSuperview()
+        tracker.releaseSwiftUIScreenClaim(
+            name: "SheetB",
+            claimId: "claim-sheet-b",
+            for: sheetBRoot,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "settle after dismissing top stacked sheet")
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        // Dismiss sheet A; return to presenter must now be logged.
+        sheetANav.stubbedIsBeingDismissed = true
+        presenting.stubbedPresentedController = nil
+        sheetANav.view.removeFromSuperview()
+        tracker.releaseSwiftUIScreenClaim(
+            name: "SheetA",
+            claimId: "claim-sheet-a",
+            for: sheetARoot,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "settle after dismissing bottom stacked sheet")
+        XCTAssertEqual(
+            emitted,
+            ["SamplePresentingViewController", "SamplePresentingViewController"]
+        )
+    }
+
+    func testDismissingTrackableModalAboveClaimedSheetDoesNotRelogUnderlyingPresenter() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        let sheetRoot = UIHostingController(rootView: AnyView(Text("Settings")))
+        let sheetNav = SampleDismissableNavController(rootViewController: sheetRoot)
+        #if !os(tvOS)
+        sheetNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetNav.modalPresentationStyle = .overFullScreen
+        sheetNav.view.backgroundColor = .clear
+        sheetRoot.view.backgroundColor = .clear
+        #endif
+        sheetNav.stubbedPresenting = presenting
+        sheetNav.view.frame = window.bounds
+        window.addSubview(sheetNav.view)
+        sheetNav.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheetNav
+
+        tracker.claimSwiftUIScreen(
+            name: "Settings",
+            claimId: "claim-settings-sheet",
+            controller: sheetRoot,
+            scene: window.windowScene
+        )
+
+        let modal = SampleDismissableSheetController()
+        modal.stubbedPresenting = sheetNav
+        modal.view.frame = window.bounds
+        window.addSubview(modal.view)
+        sheetNav.stubbedPresentedController = modal
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(
+            emitted,
+            ["SamplePresentingViewController", "SampleDismissableSheetController"]
+        )
+
+        // Dismiss the trackable modal while the claimed sheet stays open; presenter must not be re-logged.
+        modal.stubbedIsBeingDismissed = true
+        sheetNav.stubbedPresentedController = nil
+        modal.view.removeFromSuperview()
+        tracker.handleViewDidDisappear(modal)
+        drainMainQueue(description: "settle after dismissing modal above claimed sheet")
+        XCTAssertEqual(
+            emitted,
+            ["SamplePresentingViewController", "SampleDismissableSheetController"]
+        )
+
+        // Dismiss the claimed sheet; return to presenter is now logged.
+        sheetNav.stubbedIsBeingDismissed = true
+        presenting.stubbedPresentedController = nil
+        sheetNav.view.removeFromSuperview()
+        tracker.releaseSwiftUIScreenClaim(
+            name: "Settings",
+            claimId: "claim-settings-sheet",
+            for: sheetRoot,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "settle after dismissing claimed sheet")
+        XCTAssertEqual(
+            emitted,
+            [
+                "SamplePresentingViewController",
+                "SampleDismissableSheetController",
+                "SamplePresentingViewController"
+            ]
+        )
+    }
+
+    func testNavigationPushUnderInteractiveClaimedSheetLogsPushedScreen() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePartnerHomeViewController()
+        let nav = SampleDismissableNavController(rootViewController: home)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+
+        let sheetRoot = UIHostingController(rootView: AnyView(Text("Interactive Sheet")))
+        let sheetNav = SampleDismissableNavController(rootViewController: sheetRoot)
+        #if !os(tvOS)
+        sheetNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetNav.modalPresentationStyle = .overFullScreen
+        sheetNav.view.backgroundColor = .clear
+        sheetRoot.view.backgroundColor = .clear
+        #endif
+        sheetNav.stubbedPresenting = nav
+        sheetNav.view.frame = window.bounds
+        window.addSubview(sheetNav.view)
+        sheetNav.view.layoutIfNeeded()
+        nav.stubbedPresentedController = sheetNav
+
+        tracker.claimSwiftUIScreen(
+            name: "InteractiveSheet",
+            claimId: "claim-interactive-sheet",
+            controller: sheetRoot,
+            scene: window.windowScene
+        )
+
+        // Original underlying screen stays suppressed while sheet is open.
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+
+        // Pushing a new screen underneath the interactive sheet must emit it.
+        let detail = SamplePartnerDetailViewController()
+        nav.pushViewController(detail, animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.handleViewDidAppear(detail)
+        drainMainQueue(description: "settle after pushing screen under interactive sheet")
+        XCTAssertEqual(
+            emitted,
+            ["SamplePartnerHomeViewController", "SamplePartnerDetailViewController"]
+        )
+
+        // Reactivation while still on detail under the sheet does not duplicate detail.
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(
+            emitted,
+            ["SamplePartnerHomeViewController", "SamplePartnerDetailViewController"]
+        )
+
+        // Pushing an mpNoTrack screen underneath the sheet clears detail's active record so popping back re-logs detail.
+        let skipped = SampleNoTrackViewController()
+        nav.pushViewController(skipped, animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.handleViewDidAppear(skipped)
+        drainMainQueue(description: "settle after pushing mpNoTrack under interactive sheet")
+        XCTAssertEqual(
+            emitted,
+            ["SamplePartnerHomeViewController", "SamplePartnerDetailViewController"]
+        )
+
+        nav.popViewController(animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.handleViewDidAppear(detail)
+        drainMainQueue(description: "settle after popping mpNoTrack back to detail under interactive sheet")
+        XCTAssertEqual(
+            emitted,
+            [
+                "SamplePartnerHomeViewController",
+                "SamplePartnerDetailViewController",
+                "SamplePartnerDetailViewController"
+            ]
+        )
+
+        // Popping back to home underneath the sheet logs the return to home.
+        nav.popToRootViewController(animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "settle after popping back under interactive sheet")
+        XCTAssertEqual(
+            emitted,
+            [
+                "SamplePartnerHomeViewController",
+                "SamplePartnerDetailViewController",
+                "SamplePartnerDetailViewController",
+                "SamplePartnerHomeViewController"
+            ]
+        )
+
+        // Dismissing the sheet does not duplicate the already-active home screen.
+        sheetNav.stubbedIsBeingDismissed = true
+        nav.stubbedPresentedController = nil
+        sheetNav.view.removeFromSuperview()
+        tracker.releaseSwiftUIScreenClaim(
+            name: "InteractiveSheet",
+            claimId: "claim-interactive-sheet",
+            for: sheetRoot,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "settle after dismissing interactive sheet")
+        XCTAssertEqual(
+            emitted,
+            [
+                "SamplePartnerHomeViewController",
+                "SamplePartnerDetailViewController",
+                "SamplePartnerDetailViewController",
+                "SamplePartnerHomeViewController"
+            ]
+        )
+    }
+
+    func testSkippedSheetPresentedOverTrackableClaimedSheetSuppressesTrackableSheet() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        let trackableSheet = SamplePartnerDetailViewController()
+        let sheetANav = SampleDismissableNavController(rootViewController: trackableSheet)
+        #if !os(tvOS)
+        sheetANav.modalPresentationStyle = .pageSheet
+        #else
+        sheetANav.modalPresentationStyle = .overFullScreen
+        sheetANav.view.backgroundColor = .clear
+        #endif
+        sheetANav.stubbedPresenting = presenting
+        sheetANav.view.frame = window.bounds
+        window.addSubview(sheetANav.view)
+        sheetANav.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheetANav
+
+        tracker.claimSwiftUIScreen(
+            name: "TrackableSheet",
+            claimId: "claim-trackable-sheet",
+            controller: trackableSheet,
+            scene: window.windowScene
+        )
+
+        let skippedSheetRoot = UIHostingController(rootView: AnyView(Text("Skipped Sheet")))
+        let sheetBNav = SampleDismissableNavController(rootViewController: skippedSheetRoot)
+        #if !os(tvOS)
+        sheetBNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetBNav.modalPresentationStyle = .overFullScreen
+        sheetBNav.view.backgroundColor = .clear
+        skippedSheetRoot.view.backgroundColor = .clear
+        #endif
+        sheetBNav.stubbedPresenting = sheetANav
+        sheetBNav.view.frame = window.bounds
+        window.addSubview(sheetBNav.view)
+        sheetBNav.view.layoutIfNeeded()
+        sheetANav.stubbedPresentedController = sheetBNav
+
+        tracker.claimSwiftUIScreen(
+            name: "SkippedSheet",
+            claimId: "claim-skipped-sheet",
+            controller: skippedSheetRoot,
+            scene: window.windowScene
+        )
+
+        // Scene reactivation while skippedSheetRoot is presented above trackableSheet must not emit trackableSheet.
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+    }
+
+    func testPushingSkippedScreenInClaimedSheetNavDoesNotLogUnderlyingPresenter() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        let sheetRoot = UIHostingController(rootView: AnyView(Text("Sheet A")))
+        let sheetNav = SampleDismissableNavController(rootViewController: sheetRoot)
+        #if !os(tvOS)
+        sheetNav.modalPresentationStyle = .pageSheet
+        #else
+        sheetNav.modalPresentationStyle = .overFullScreen
+        sheetNav.view.backgroundColor = .clear
+        sheetRoot.view.backgroundColor = .clear
+        #endif
+        sheetNav.stubbedPresenting = presenting
+        sheetNav.view.frame = window.bounds
+        window.addSubview(sheetNav.view)
+        sheetNav.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheetNav
+
+        tracker.claimSwiftUIScreen(
+            name: "SheetA",
+            claimId: "claim-sheet-a",
+            controller: sheetRoot,
+            scene: window.windowScene
+        )
+
+        // Pushing a skipped destination inside the sheet's navigation stack moves sheetRoot off-window
+        // while sheetNav remains presented; releasing sheetRoot's claim must not log presenting.
+        let skippedDestination = UIHostingController(rootView: AnyView(Text("Sheet B")))
+        sheetNav.pushViewController(skippedDestination, animated: false)
+        sheetNav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.releaseSwiftUIScreenClaim(
+            name: "SheetA",
+            claimId: "claim-sheet-a",
+            for: sheetRoot,
+            scene: window.windowScene
+        )
+        tracker.handleViewDidAppear(skippedDestination)
+        drainMainQueue(description: "pushing skipped destination in claimed sheet nav")
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        // A later settle pass while still on the skipped destination in the sheet must keep suppressing presenting.
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+
+        // Dismissing the sheet from the skipped destination logs the return to presenting.
+        sheetNav.stubbedIsBeingDismissed = true
+        presenting.stubbedPresentedController = nil
+        sheetNav.view.removeFromSuperview()
+        tracker.handleViewDidDisappear(sheetNav)
+        drainMainQueue(description: "dismissing sheet from skipped destination")
+        XCTAssertEqual(
+            emitted,
+            ["SamplePresentingViewController", "SamplePresentingViewController"]
+        )
+    }
+
     func testConcurrentCallbackConfigurationAndEvaluationIsThreadSafe() {
         let tracker = MPAutoScreenTracker()
         let home = SamplePartnerHomeViewController()
@@ -1570,6 +2614,154 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         tracker.evaluateVisibleScreenNow(root: parent, scene: window.windowScene)
         XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
     }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testClaimedErasedHostingChildOfNamedParentSuppressesParentFallbackAndReleasesByOwner() {
+        let tracker = MPAutoScreenTracker()
+        let parent = SamplePartnerHomeViewController()
+        let nav = UINavigationController(rootViewController: parent)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+
+        nav.view.frame = window.bounds
+        nav.view.layoutIfNeeded()
+        parent.view.frame = nav.view.bounds
+        let erased = UIHostingController(rootView: AnyView(EmptyView()))
+        parent.addChild(erased)
+        erased.view.frame = parent.view.bounds
+        parent.view.addSubview(erased.view)
+        erased.didMove(toParent: parent)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Foo",
+            claimId: "claim-foo",
+            controller: erased,
+            scene: window.windowScene
+        )
+        tracker.handleViewDidAppear(erased)
+        drainMainQueue(description: "erased hosting child appear after claim")
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted, [])
+
+        // Pushing an unrelated named controller still emits normally.
+        let pushed = SamplePartnerDetailViewController()
+        nav.pushViewController(pushed, animated: false)
+        nav.view.layoutIfNeeded()
+        pushed.view.frame = nav.view.bounds
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+
+        // Returning to parent and re-claiming suppresses parent again, and release restores parent tracking.
+        nav.popViewController(animated: false)
+        nav.view.layoutIfNeeded()
+        tracker.claimSwiftUIScreen(
+            name: "Foo",
+            claimId: "claim-foo-2",
+            controller: erased,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+
+        tracker.releaseSwiftUIScreenClaim(
+            name: "Foo",
+            claimId: "claim-foo-2",
+            for: erased,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "release erased hosting child claim")
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController", "SamplePartnerHomeViewController"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testNamedSiblingReplacingClaimedErasedHostingChildBeforeSettleEmitsSibling() {
+        let tracker = MPAutoScreenTracker()
+        let parent = SamplePartnerHomeViewController()
+        let window = makeTestWindow(rootViewController: parent)
+        defer { teardownWindow(window) }
+
+        parent.view.frame = window.bounds
+        let erased = UIHostingController(rootView: AnyView(EmptyView()))
+        parent.addChild(erased)
+        erased.view.frame = parent.view.bounds
+        parent.view.addSubview(erased.view)
+        erased.didMove(toParent: parent)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Foo",
+            claimId: "claim-foo",
+            controller: erased,
+            scene: window.windowScene
+        )
+
+        erased.willMove(toParent: nil)
+        erased.view.removeFromSuperview()
+        erased.removeFromParent()
+
+        let sibling = SamplePartnerDetailViewController()
+        parent.addChild(sibling)
+        sibling.view.frame = parent.view.bounds
+        parent.view.addSubview(sibling.view)
+        sibling.didMove(toParent: parent)
+
+        tracker.evaluateVisibleScreenNow(root: parent, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerDetailViewController"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testClippedErasedHostingChildClaimDoesNotSuppressNamedParent() {
+        let tracker = MPAutoScreenTracker()
+        let parent = SamplePartnerHomeViewController()
+        let window = makeTestWindow(rootViewController: parent)
+        defer { teardownWindow(window) }
+
+        parent.view.frame = window.bounds
+        let scrollView = UIScrollView(frame: CGRect(
+            x: 0,
+            y: 0,
+            width: parent.view.bounds.width,
+            height: parent.view.bounds.height * 0.4
+        ))
+        scrollView.clipsToBounds = true
+        parent.view.addSubview(scrollView)
+
+        let erased = UIHostingController(rootView: AnyView(EmptyView()))
+        parent.addChild(erased)
+        erased.view.frame = parent.view.bounds
+        scrollView.addSubview(erased.view)
+        erased.didMove(toParent: parent)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Foo",
+            claimId: "claim-foo",
+            controller: erased,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: parent, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+    }
     #endif
 
     func testNamedParentDoesNotFallBackWhenFullBoundsChildIsWrapperOrNoTrack() {
@@ -1636,6 +2828,239 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         tracker.handleViewDidAppear(host)
         drainMainQueue(description: "host return after embedded nav removal")
         XCTAssertEqual(emitted, ["SamplePartnerHomeViewController", "SamplePartnerHomeViewController"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testResetSessionStatePreservesConsumedSwiftUIClaimAcrossSessionBoundary() {
+        let tracker = MPAutoScreenTracker()
+        let host = UIHostingController(rootView: SampleSwiftUIRootView())
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [(String, [String: Any])] = []
+        tracker.configureCallbacks(emit: { name, attrs, completion in
+            emitted.append((name, attrs))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Product",
+            claimId: "claim-product",
+            attributes: ["sku": "sku-42"],
+            controller: host,
+            scene: window.windowScene
+        )
+        // Consume _activeClaim on the initial evaluation.
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), [])
+
+        // Session boundary while the .mpScreen host remains mounted re-emits the explicit claim with custom attributes and no auto flag.
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Product"])
+        XCTAssertEqual(emitted[0].1["sku"] as? String, "sku-42")
+        XCTAssertNil(emitted[0].1["is_auto_page_view"])
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Product"])
+
+        // A second session boundary still preserves claim ownership and custom attributes.
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Product", "Product"])
+        XCTAssertEqual(emitted[1].1["sku"] as? String, "sku-42")
+        XCTAssertNil(emitted[1].1["is_auto_page_view"])
+
+        // Releasing the claim restores automatic emission for the host.
+        tracker.releaseSwiftUIScreenClaim(
+            name: "Product",
+            claimId: "claim-product",
+            for: host,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "release preserved SwiftUI claim after session reset")
+        XCTAssertEqual(emitted.map(\.0), ["Product", "Product", "SampleSwiftUIRootView"])
+        XCTAssertEqual(emitted[2].1["is_auto_page_view"] as? String, "true")
+        XCTAssertNil(emitted[2].1["sku"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testResetSessionStatePreservesPresentedSheetClaimAcrossSessionBoundary() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        var emitted: [(String, [String: Any])] = []
+        tracker.configureCallbacks(emit: { name, attrs, completion in
+            emitted.append((name, attrs))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+        XCTAssertEqual(emitted[0].1["is_auto_page_view"] as? String, "true")
+
+        let sheet = UIHostingController(rootView: AnyView(Text("Sheet")))
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overFullScreen
+        sheet.view.backgroundColor = .clear
+        #endif
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        sheet.view.layoutIfNeeded()
+        presenting.stubbedPresentedController = sheet
+
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet",
+            attributes: ["sheet_id": "checkout-summary"],
+            controller: sheet,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+
+        // Session boundary while the claimed sheet remains presented re-emits the sheet's explicit claim with custom attributes and no auto flag.
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController", "Sheet"])
+        XCTAssertEqual(emitted[1].1["sheet_id"] as? String, "checkout-summary")
+        XCTAssertNil(emitted[1].1["is_auto_page_view"])
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController", "Sheet"])
+
+        // Dismissing the sheet after the session boundary allows automatic return logging.
+        presenting.stubbedPresentedController = nil
+        sheet.view.removeFromSuperview()
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(
+            emitted.map(\.0),
+            ["SamplePresentingViewController", "Sheet", "SamplePresentingViewController"]
+        )
+        XCTAssertEqual(emitted[2].1["is_auto_page_view"] as? String, "true")
+        XCTAssertNil(emitted[2].1["sheet_id"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testResetSessionStateReemitRollbackPreservesSwiftUIClaimAttributes() {
+        let tracker = MPAutoScreenTracker()
+        let host = UIHostingController(rootView: SampleSwiftUIRootView())
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [(String, [String: Any])] = []
+        var shouldSucceed = false
+        tracker.configureCallbacks(emit: { name, attrs, completion in
+            emitted.append((name, attrs))
+            completion(shouldSucceed)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Product",
+            claimId: "claim-rollback",
+            attributes: ["sku": "sku-99"],
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+
+        // First re-emit fails and rolls back, keeping custom attributes intact for retry.
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Product"])
+        XCTAssertEqual(emitted[0].1["sku"] as? String, "sku-99")
+        XCTAssertNil(emitted[0].1["is_auto_page_view"])
+
+        shouldSucceed = true
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Product", "Product"])
+        XCTAssertEqual(emitted[1].1["sku"] as? String, "sku-99")
+        XCTAssertNil(emitted[1].1["is_auto_page_view"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testResetSessionStateDoesNotSuppressDifferentTabUnderOuterClaimedTabView() {
+        let tracker = MPAutoScreenTracker()
+        let outerHost = UIHostingController(rootView: AnyView(Text("Main")))
+        let tab1 = SamplePartnerHomeViewController()
+        let tab2 = SamplePartnerDetailViewController()
+        let tabBar = UITabBarController()
+        tabBar.viewControllers = [tab1, tab2]
+        tabBar.selectedIndex = 0
+        let window = makeTestWindow(rootViewController: outerHost)
+        defer { teardownWindow(window) }
+
+        outerHost.addChild(tabBar)
+        tabBar.view.frame = outerHost.view.bounds
+        outerHost.view.addSubview(tabBar.view)
+        tabBar.didMove(toParent: outerHost)
+        tabBar.view.layoutIfNeeded()
+        tab1.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-main",
+            controller: outerHost,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, [])
+
+        // Staying on the same suppressed tab across a session reset re-emits the explicit claim name.
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["Main"])
+
+        // Switching to a different tab after a background session end must emit the new tab.
+        tracker.resetSessionState()
+        tabBar.selectedIndex = 1
+        tabBar.view.layoutIfNeeded()
+        tab2.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["Main", "SamplePartnerDetailViewController"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testResetAllStateWipesSwiftUIClaimsForOptOut() {
+        let tracker = MPAutoScreenTracker()
+        let host = UIHostingController(rootView: SampleSwiftUIRootView())
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Product",
+            claimId: "claim-product",
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, [])
+
+        tracker.resetAllState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["SampleSwiftUIRootView"])
     }
     #endif
 

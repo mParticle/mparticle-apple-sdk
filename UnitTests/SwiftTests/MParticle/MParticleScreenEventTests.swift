@@ -223,6 +223,28 @@ final class MParticleScreenEventTests: MParticleTestBase {
         XCTAssertNil(state.mintOrAdoptScreenViewIdSceneParam)
     }
 
+    func test_logSwiftUIClaimScreen_preservesCustomAttributesWithoutAutoFlagAndBindsController() {
+        state.optOut = false
+        let controller = UIViewController()
+
+        mparticle.mp_logSwiftUIClaimScreen(
+            "Product",
+            attributes: ["sku": "sku-42"],
+            controller: controller,
+            scene: nil,
+            completion: nil
+        )
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(backendController.logScreenEventParam?.name, "Product")
+        XCTAssertEqual(backendController.logScreenEventParam?.customAttributes?["sku"] as? String, "sku-42")
+        XCTAssertNil(backendController.logScreenEventParam?.customAttributes?["is_auto_page_view"])
+        XCTAssertEqual(state.recordNativeManualScreenLoggingCallCount, 0)
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+        XCTAssertTrue(state.mintOrAdoptScreenViewIdControllerParam === controller)
+        XCTAssertNil(state.mintOrAdoptScreenViewIdSceneParam)
+    }
+
     func test_logScreenEvent_optedOutNativeManualCallDoesNotLatchManualScreenLogging() {
         state.optOut = true
 

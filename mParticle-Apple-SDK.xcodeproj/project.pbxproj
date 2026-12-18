@@ -210,6 +210,13 @@
 		B5A005042F8A000000000001 /* MPAutoScreenTracker.h in Headers */ = {isa = PBXBuildFile; fileRef = B5A005012F8A000000000001 /* MPAutoScreenTracker.h */; };
 		B5A005052F8A000000000001 /* MPAutoScreenTracker.m in Sources */ = {isa = PBXBuildFile; fileRef = B5A005022F8A000000000001 /* MPAutoScreenTracker.m */; };
 		B5A005062F8A000000000001 /* MPAutoScreenTrackerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5A005032F8A000000000001 /* MPAutoScreenTrackerTests.swift */; };
+		9A2200012F9000000000000C /* mParticle_Apple_SDK.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 53A79DC629CE23F700E7489F /* mParticle_Apple_SDK.framework */; };
+		9A2200012F9000000000000E /* MPScreenModifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A2200012F9000000000000D /* MPScreenModifier.swift */; };
+		9A2200012F9000000000001B /* mParticle_SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9A2200012F90000000000002 /* mParticle_SwiftUI.framework */; };
+		9A2200012F9000000000001C /* mParticle_Apple_SDK.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 53A79DC629CE23F700E7489F /* mParticle_Apple_SDK.framework */; };
+		9A2200012F9000000000001E /* MPScreenModifierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A2200012F9000000000001D /* MPScreenModifierTests.swift */; };
+		52E85F7B0EC9E0B299C16C1D /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3BE2884C03E5BF243E9A8441 /* Foundation.framework */; };
+		BD561C1FEE707CD2B17C7749 /* SwiftUITestHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 476502AA1F8B65C029C9DE65 /* SwiftUITestHost.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -233,6 +240,27 @@
 			proxyType = 1;
 			remoteGlobalIDString = 53A79D0029CE23F700E7489F;
 			remoteInfo = "mParticle-Apple-SDK-NoLocation";
+		};
+		9A2200012F9000000000000A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 53A79A7029CCCD6400E7489F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 53A79D0029CE23F700E7489F;
+			remoteInfo = "mParticle-Apple-SDK";
+		};
+		9A2200012F90000000000019 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 53A79A7029CCCD6400E7489F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9A2200012F90000000000001;
+			remoteInfo = "mParticle-SwiftUI";
+		};
+		53A55132012330A7A43E09EF /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 53A79A7029CCCD6400E7489F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 9FA8B96DDB7CA5BB46B9B8B9;
+			remoteInfo = MPSwiftUITestHost;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -464,6 +492,13 @@
 		B5A005012F8A000000000001 /* MPAutoScreenTracker.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MPAutoScreenTracker.h; sourceTree = "<group>"; };
 		B5A005022F8A000000000001 /* MPAutoScreenTracker.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = MPAutoScreenTracker.m; sourceTree = "<group>"; };
 		B5A005032F8A000000000001 /* MPAutoScreenTrackerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPAutoScreenTrackerTests.swift; sourceTree = "<group>"; };
+		9A2200012F90000000000002 /* mParticle_SwiftUI.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = mParticle_SwiftUI.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		9A2200012F9000000000000D /* MPScreenModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPScreenModifier.swift; sourceTree = "<group>"; };
+		9A2200012F90000000000012 /* mParticle-SwiftUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "mParticle-SwiftUITests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
+		9A2200012F9000000000001D /* MPScreenModifierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPScreenModifierTests.swift; sourceTree = "<group>"; };
+		3BE2884C03E5BF243E9A8441 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		476502AA1F8B65C029C9DE65 /* SwiftUITestHost.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SwiftUITestHost.swift; path = "mParticle-SwiftUI/TestHost/SwiftUITestHost.swift"; sourceTree = "<group>"; };
+		9A06371636C50DAE7398A00F /* MPSwiftUITestHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MPSwiftUITestHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -751,6 +786,31 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		9A2200012F90000000000005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9A2200012F9000000000000C /* mParticle_Apple_SDK.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9A2200012F90000000000014 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9A2200012F9000000000001B /* mParticle_SwiftUI.framework in Frameworks */,
+				9A2200012F9000000000001C /* mParticle_Apple_SDK.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F1B46828EC4AB1D2AB413B35 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				52E85F7B0EC9E0B299C16C1D /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -782,8 +842,10 @@
 				53A79A7B29CCCD6400E7489F /* mParticle-Apple-SDK */,
 				53A79C6729CE019E00E7489F /* UnitTests */,
 				35DBFDC92F2103FD00E872F5 /* mParticle-Apple-SDK-Swift */,
+				9A2200012F90000000000020 /* mParticle-SwiftUI */,
 				53A79A7A29CCCD6400E7489F /* Products */,
 				53A79CFA29CE046800E7489F /* Frameworks */,
+				476502AA1F8B65C029C9DE65 /* SwiftUITestHost.swift */,
 			);
 			sourceTree = "<group>";
 		};
@@ -794,8 +856,36 @@
 				534CD2AA29CE2CE1008452B3 /* mParticle-Apple-SDKTests.xctest */,
 				35DBFDC82F2103FD00E872F5 /* mParticle_Apple_SDK_Swift.framework */,
 				35DBFDD02F2103FD00E872F5 /* mParticle-Apple-SDK-SwiftTests.xctest */,
+				9A2200012F90000000000002 /* mParticle_SwiftUI.framework */,
+				9A2200012F90000000000012 /* mParticle-SwiftUITests.xctest */,
+				9A06371636C50DAE7398A00F /* MPSwiftUITestHost.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		9A2200012F90000000000020 /* mParticle-SwiftUI */ = {
+			isa = PBXGroup;
+			children = (
+				9A2200012F90000000000021 /* Sources */,
+				9A2200012F90000000000022 /* Tests */,
+			);
+			path = "mParticle-SwiftUI";
+			sourceTree = "<group>";
+		};
+		9A2200012F90000000000021 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				9A2200012F9000000000000D /* MPScreenModifier.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		9A2200012F90000000000022 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				9A2200012F9000000000001D /* MPScreenModifierTests.swift */,
+			);
+			path = Tests;
 			sourceTree = "<group>";
 		};
 		53A79A7B29CCCD6400E7489F /* mParticle-Apple-SDK */ = {
@@ -1029,6 +1119,7 @@
 			isa = PBXGroup;
 			children = (
 				53A79CFB29CE046800E7489F /* libsqlite3.tbd */,
+				FA9241598B6743C249A0A9A0 /* iOS */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -1142,6 +1233,14 @@
 			path = MParticle;
 			sourceTree = "<group>";
 		};
+		FA9241598B6743C249A0A9A0 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				3BE2884C03E5BF243E9A8441 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXHeadersBuildPhase section */
@@ -1212,6 +1311,13 @@
 				D3CEDACB2CB027E1001B32DE /* MPConvertJS.h in Headers */,
 				B5A005042F8A000000000001 /* MPAutoScreenTracker.h in Headers */,
 				D3724C192AE02AF60074CD67 /* mParticle_Apple_SDK.h in Headers */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9A2200012F90000000000003 /* Headers */ = {
+			isa = PBXHeadersBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1302,6 +1408,65 @@
 			productReference = 53A79DC629CE23F700E7489F /* mParticle_Apple_SDK.framework */;
 			productType = "com.apple.product-type.framework";
 		};
+		9A2200012F90000000000001 /* mParticle-SwiftUI */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 9A2200012F90000000000007 /* Build configuration list for PBXNativeTarget "mParticle-SwiftUI" */;
+			buildPhases = (
+				9A2200012F90000000000003 /* Headers */,
+				9A2200012F90000000000004 /* Sources */,
+				9A2200012F90000000000005 /* Frameworks */,
+				9A2200012F90000000000006 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				9A2200012F9000000000000B /* PBXTargetDependency */,
+			);
+			name = "mParticle-SwiftUI";
+			packageProductDependencies = (
+			);
+			productName = "mParticle-SwiftUI";
+			productReference = 9A2200012F90000000000002 /* mParticle_SwiftUI.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		9A2200012F90000000000011 /* mParticle-SwiftUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 9A2200012F90000000000016 /* Build configuration list for PBXNativeTarget "mParticle-SwiftUITests" */;
+			buildPhases = (
+				9A2200012F90000000000013 /* Sources */,
+				9A2200012F90000000000014 /* Frameworks */,
+				9A2200012F90000000000015 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				9A2200012F9000000000001A /* PBXTargetDependency */,
+				CC3BA53F81F509541FB255B5 /* PBXTargetDependency */,
+			);
+			name = "mParticle-SwiftUITests";
+			packageProductDependencies = (
+			);
+			productName = "mParticle-SwiftUITests";
+			productReference = 9A2200012F90000000000012 /* mParticle-SwiftUITests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		9FA8B96DDB7CA5BB46B9B8B9 /* MPSwiftUITestHost */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 640A337F232895B0FAE742CD /* Build configuration list for PBXNativeTarget "MPSwiftUITestHost" */;
+			buildPhases = (
+				04772C59011880EAE64CF5BB /* Sources */,
+				F1B46828EC4AB1D2AB413B35 /* Frameworks */,
+				4BB4E7149133D9FA68697259 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MPSwiftUITestHost;
+			productName = MPSwiftUITestHost;
+			productReference = 9A06371636C50DAE7398A00F /* MPSwiftUITestHost.app */;
+			productType = "com.apple.product-type.application";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -1317,6 +1482,14 @@
 						LastSwiftMigration = 1640;
 					};
 					35DBFDCF2F2103FD00E872F5 = {
+						CreatedOnToolsVersion = 16.4;
+					};
+					9A2200012F90000000000001 = {
+						CreatedOnToolsVersion = 16.4;
+						LastSwiftMigration = 1640;
+					};
+					9A2200012F90000000000011 = {
+						TestTargetID = 9FA8B96DDB7CA5BB46B9B8B9;
 						CreatedOnToolsVersion = 16.4;
 					};
 				};
@@ -1341,6 +1514,9 @@
 				534CD26029CE2CE1008452B3 /* mParticle-Apple-SDKTests */,
 				35DBFDC72F2103FD00E872F5 /* mParticle-Apple-SDK-Swift */,
 				35DBFDCF2F2103FD00E872F5 /* mParticle-Apple-SDK-SwiftTests */,
+				9A2200012F90000000000001 /* mParticle-SwiftUI */,
+				9A2200012F90000000000011 /* mParticle-SwiftUITests */,
+				9FA8B96DDB7CA5BB46B9B8B9 /* MPSwiftUITestHost */,
 			);
 		};
 /* End PBXProject section */
@@ -1373,6 +1549,27 @@
 			buildActionMask = 2147483647;
 			files = (
 				53A6A9ED2B88EDD9007ABD7A /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9A2200012F90000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9A2200012F90000000000015 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4BB4E7149133D9FA68697259 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1544,6 +1741,30 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		9A2200012F90000000000004 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9A2200012F9000000000000E /* MPScreenModifier.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9A2200012F90000000000013 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9A2200012F9000000000001E /* MPScreenModifierTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		04772C59011880EAE64CF5BB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BD561C1FEE707CD2B17C7749 /* SwiftUITestHost.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1562,6 +1783,22 @@
 			isa = PBXTargetDependency;
 			target = 53A79D0029CE23F700E7489F /* mParticle-Apple-SDK */;
 			targetProxy = 53FE85E829CE2F330005FDF0 /* PBXContainerItemProxy */;
+		};
+		9A2200012F9000000000000B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 53A79D0029CE23F700E7489F /* mParticle-Apple-SDK */;
+			targetProxy = 9A2200012F9000000000000A /* PBXContainerItemProxy */;
+		};
+		9A2200012F9000000000001A /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 9A2200012F90000000000001 /* mParticle-SwiftUI */;
+			targetProxy = 9A2200012F90000000000019 /* PBXContainerItemProxy */;
+		};
+		CC3BA53F81F509541FB255B5 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = MPSwiftUITestHost;
+			target = 9FA8B96DDB7CA5BB46B9B8B9 /* MPSwiftUITestHost */;
+			targetProxy = 53A55132012330A7A43E09EF /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1965,6 +2202,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = "com.mparticle.mParticle-Apple-SDK";
 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
 				SDKROOT = iphoneos;
+				STRIP_STYLE = "non-global";
 				SUPPORTED_PLATFORMS = "appletvos appletvsimulator iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
@@ -1977,6 +2215,189 @@
 				TVOS_DEPLOYMENT_TARGET = 15.0;
 			};
 			name = Release;
+		};
+		9A2200012F90000000000008 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.mparticle.mParticle.mParticle-SwiftUI";
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_INSTALL_MODULE = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,3";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+			};
+			name = Debug;
+		};
+		9A2200012F90000000000009 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.mparticle.mParticle.mParticle-SwiftUI";
+				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_INSTALL_MODULE = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,3";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+			};
+			name = Release;
+		};
+		9A2200012F90000000000017 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.mparticle.mParticle.mParticle-SwiftUITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,3";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MPSwiftUITestHost.app/MPSwiftUITestHost";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+			};
+			name = Debug;
+		};
+		9A2200012F90000000000018 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.mparticle.mParticle.mParticle-SwiftUITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,3";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MPSwiftUITestHost.app/MPSwiftUITestHost";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		5AA2B73BAE4CA08099D440B3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_IDENTITY = "-";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.mparticle.tests.swiftui-host";
+				PRODUCT_NAME = MPSwiftUITestHost;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,3";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A056F67FA936B2A87F55E417 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_IDENTITY = "-";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.mparticle.tests.swiftui-host";
+				PRODUCT_NAME = MPSwiftUITestHost;
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "appletvos appletvsimulator iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,3";
+				TVOS_DEPLOYMENT_TARGET = 15.0;
+			};
+			name = Debug;
 		};
 /* End XCBuildConfiguration section */
 
@@ -2022,6 +2443,33 @@
 			buildConfigurations = (
 				53A79DC429CE23F700E7489F /* Debug */,
 				53A79DC529CE23F700E7489F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		9A2200012F90000000000007 /* Build configuration list for PBXNativeTarget "mParticle-SwiftUI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9A2200012F90000000000008 /* Debug */,
+				9A2200012F90000000000009 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		9A2200012F90000000000016 /* Build configuration list for PBXNativeTarget "mParticle-SwiftUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9A2200012F90000000000017 /* Debug */,
+				9A2200012F90000000000018 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		640A337F232895B0FAE742CD /* Build configuration list for PBXNativeTarget "MPSwiftUITestHost" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5AA2B73BAE4CA08099D440B3 /* Release */,
+				A056F67FA936B2A87F55E417 /* Debug */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

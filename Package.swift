@@ -9,6 +9,10 @@ let package = Package(
         .library(
             name: "mParticle-Apple-SDK",
             targets: ["mParticle_Apple_SDK"]
+        ),
+        .library(
+            name: "mParticle-SwiftUI",
+            targets: ["mParticle_SwiftUI"]
         )
     ],
     dependencies: [
@@ -68,6 +72,23 @@ let package = Package(
                 .product(name: "RoktContracts", package: "rokt-contracts-apple")
             ],
             path: "MParticle/Sources"
+        ),
+        .target(
+            name: "mParticle_SwiftUI",
+            dependencies: ["mParticle_Apple_SDK"],
+            path: "mParticle-SwiftUI/Sources",
+            linkerSettings: [
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("UIKit")
+            ]
+        ),
+        .testTarget(
+            name: "mParticle_SwiftUITests",
+            dependencies: [
+                "mParticle_SwiftUI",
+                "mParticle_Apple_SDK"
+            ],
+            path: "mParticle-SwiftUI/Tests"
         )
     ]
 )

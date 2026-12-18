@@ -318,7 +318,7 @@ public final class MPStateMachinePRIVATE: NSObject,
             userDefaults[Miscellaneous.kMPOptOutStatus] = NSNumber(value: storedOptOut)
             if newValue {
                 screenViewIdManager.clear()
-                connector.handleAutoScreenEvent(2, object: nil)
+                connector.handleAutoScreenEvent(7, object: nil)
             }
         }
     }
@@ -334,10 +334,21 @@ public final class MPStateMachinePRIVATE: NSObject,
         controller: UIViewController?,
         scene: UIScene?
     ) -> String? {
-        let snapshot: MPScreenSnapshot? = controller != nil
-            ? MPScreenSnapshot(controller: controller, scene: scene, isOverlay: false)
-            : nil
-        return screenViewIdManager.mintOrAdoptScreenViewId(callerId: callerId, optOut: optOut, snapshot: snapshot)
+        let snapshot: MPScreenSnapshot?
+        if let controller {
+            snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: enableAutoLogPageView
+            )
+        } else {
+            snapshot = nil
+        }
+        return screenViewIdManager.mintOrAdoptScreenViewId(
+            callerId: callerId,
+            optOut: optOut,
+            snapshot: snapshot
+        )
     }
 
     @objc(clearScreenViewIdForNonUploadedScreen)

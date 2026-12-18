@@ -33,11 +33,29 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)reEvaluateVisibleScreenIfEnabled;
 - (void)resetSessionState;
+- (void)resetAllState;
 
-- (void)claimSwiftUIScreenWithName:(NSString *)name
-                        controller:(nullable UIViewController *)controller
-                             scene:(nullable UIWindowScene *)scene
-    NS_SWIFT_NAME(claimSwiftUIScreen(name:controller:scene:));
+- (uint64_t)claimSwiftUIScreenWithName:(NSString *)name
+                               claimId:(nullable NSString *)claimId
+                            attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                            controller:(nullable UIViewController *)controller
+                                 scene:(nullable UIWindowScene *)scene
+    NS_SWIFT_NAME(claimSwiftUIScreenRaw(name:claimId:attributes:controller:scene:));
+
+- (void)rollbackSwiftUIScreenClaimWithToken:(uint64_t)token
+                                 controller:(nullable UIViewController *)controller
+                                      scene:(nullable UIWindowScene *)scene
+    NS_SWIFT_NAME(rollbackSwiftUIScreenClaim(token:controller:scene:));
+
+- (void)releaseSwiftUIScreenClaimWithName:(nullable NSString *)name
+                                  claimId:(nullable NSString *)claimId
+                            forController:(UIViewController *)viewController
+                                    scene:(nullable UIWindowScene *)scene
+    NS_SWIFT_NAME(releaseSwiftUIScreenClaim(name:claimId:for:scene:));
+
+- (void)setNoTrack:(BOOL)disabled
+     forController:(UIViewController *)viewController
+    NS_SWIFT_NAME(setNoTrack(_:for:));
 
 - (void)handleViewDidAppear:(UIViewController *)viewController
     NS_SWIFT_NAME(handleViewDidAppear(_:));

@@ -44,6 +44,11 @@ jobs:
             -scheme "mParticle-Apple-SDK" \
             -destination "generic/platform=iOS" \
             clean build | xcpretty
+          xcodebuild \
+            -project "mParticle-Apple-SDK.xcodeproj" \
+            -scheme "mParticle-SwiftUI" \
+            -destination "generic/platform=iOS" \
+            clean build | xcpretty
 
   run-analyzer:
     runs-on: macOS-15

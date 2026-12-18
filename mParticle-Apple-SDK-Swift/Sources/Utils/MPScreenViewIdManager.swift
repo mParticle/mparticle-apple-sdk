@@ -574,6 +574,7 @@ internal final class MPScreenViewIdManager {
         scene: UIScene?,
         autoTrackingEnabled: Bool = false
     ) -> MPScreenSnapshot {
+        let resolvedScene: UIScene? = scene ?? root.viewIfLoaded?.window?.windowScene
         guard let leaf = topVisibleLeaf(from: root, skipAlerts: autoTrackingEnabled) else {
             return .ambiguous
         }
@@ -597,7 +598,7 @@ internal final class MPScreenViewIdManager {
                     continue
                 }
                 if partnerLeaf.isViewLoaded, !partnerLeaf.isBeingDismissed {
-                    return MPScreenSnapshot(controller: partnerLeaf, scene: scene, isOverlay: true)
+                    return MPScreenSnapshot(controller: partnerLeaf, scene: resolvedScene, isOverlay: true)
                 }
                 return .unresolved
             }
@@ -606,7 +607,55 @@ internal final class MPScreenViewIdManager {
         guard isActivePartnerController(leaf) else {
             return .unresolved
         }
-        return MPScreenSnapshot(controller: leaf, scene: scene, isOverlay: false)
+        return MPScreenSnapshot(controller: leaf, scene: resolvedScene, isOverlay: false)
+    }
+
+    static func snapshot(
+        for controller: UIViewController,
+        scene: UIScene?,
+        autoTrackingEnabled: Bool = false
+    ) -> MPScreenSnapshot {
+        let resolvedScene: UIScene? = scene ?? controller.viewIfLoaded?.window?.windowScene
+        let isOverlay = isOverlayViewController(controller)
+        if isOverlay {
+            return MPScreenSnapshot(controller: controller, scene: resolvedScene, isOverlay: true)
+        }
+        if let root = controller.viewIfLoaded?.window?.rootViewController {
+            let visibleSnapshot = resolveFromRoot(
+                root,
+                scene: resolvedScene,
+                autoTrackingEnabled: autoTrackingEnabled
+            )
+            if let visibleController = visibleSnapshot.controller,
+               isController(controller, sameOrDescendantOf: visibleController) ||
+               isController(visibleController, sameOrDescendantOf: controller) {
+                return MPScreenSnapshot(
+                    controller: visibleController,
+                    scene: visibleSnapshot.scene,
+                    isOverlay: false
+                )
+            }
+        }
+        return MPScreenSnapshot(controller: controller, scene: resolvedScene, isOverlay: false)
+    }
+
+    private static func isController(
+        _ candidate: UIViewController,
+        sameOrDescendantOf ancestor: UIViewController
+    ) -> Bool {
+        var current: UIViewController? = candidate
+        var depth = 0
+        while let node = current, depth < 64 {
+            if node === ancestor {
+                return true
+            }
+            depth += 1
+            current = node.parent
+        }
+        if candidate.isViewLoaded, ancestor.isViewLoaded, candidate.view.isDescendant(of: ancestor.view) {
+            return true
+        }
+        return false
     }
 
     private static func isActivePartnerController(_ controller: UIViewController) -> Bool {
@@ -678,12 +727,13 @@ internal final class MPScreenViewIdManager {
     private static func topVisibleLeaf(
         from root: UIViewController,
         followPresented: Bool = true,
-        skipAlerts: Bool = false
+        skipAlerts: Bool = false,
+        depth: Int = 0
     ) -> UIViewController? {
         var current: UIViewController = root
-        var depth = 0
-        while depth < 32 {
-            depth += 1
+        var currentDepth = depth
+        while currentDepth < 32 {
+            currentDepth += 1
             if followPresented,
                let presented = current.presentedViewController,
                !presented.isBeingDismissed,
@@ -746,8 +796,71 @@ internal final class MPScreenViewIdManager {
                     continue
                 }
             }
+            if currentDepth < 32,
+               let childContainer = hostingChildContainer(of: current),
+               childContainer !== current {
+                if let resolvedChild = topVisibleLeaf(
+                    from: childContainer,
+                    followPresented: followPresented,
+                    skipAlerts: skipAlerts,
+                    depth: currentDepth
+                ) {
+                    return resolvedChild
+                }
+                break
+            }
             break
         }
         return current
+    }
+
+    private static func hostingChildContainer(of controller: UIViewController) -> UIViewController? {
+        let reflected = String(reflecting: type(of: controller))
+        guard reflected.contains("UIHostingController<") ||
+            reflected.contains("SwiftUI.UIHostingController"),
+            controller.isViewLoaded, let hostView = controller.view else {
+            return nil
+        }
+        let hostSize = hostView.bounds.size
+        guard hostSize.width > 0, hostSize.height > 0 else {
+            return nil
+        }
+        var match: UIViewController?
+        for child in controller.children {
+            guard isStandardContainer(child),
+                  isActivePartnerController(child),
+                  let childView = child.view else {
+                continue
+            }
+            var rect = childView.convert(childView.bounds, to: hostView).intersection(hostView.bounds)
+            var cur: UIView? = childView
+            var visibleInHost = false
+            while let candidate = cur {
+                if candidate.isHidden || candidate.alpha <= 0.01 {
+                    break
+                }
+                if candidate === hostView {
+                    visibleInHost = true
+                    break
+                }
+                if candidate !== childView, candidate.clipsToBounds {
+                    rect = rect.intersection(candidate.convert(candidate.bounds, to: hostView))
+                    if rect.isNull || rect.isEmpty {
+                        break
+                    }
+                }
+                cur = candidate.superview
+            }
+            guard visibleInHost, !rect.isNull,
+                  rect.size.width >= hostSize.width * 0.8,
+                  rect.size.height >= hostSize.height * 0.8 else {
+                continue
+            }
+            if match != nil {
+                return nil
+            }
+            match = child
+        }
+        return match
     }
 }

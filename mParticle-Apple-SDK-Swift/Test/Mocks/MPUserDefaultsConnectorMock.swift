@@ -38,8 +38,10 @@ class MPUserDefaultsConnectorMock: MPUserDefaultsConnectorProtocol {
     }
 
     var enableAutoLogPageViewValues: [Bool] = []
+    var autoScreenEvents: [Int] = []
     @discardableResult
     func handleAutoScreenEvent(_ event: Int, object: AnyObject?) -> Bool {
+        autoScreenEvents.append(event)
         if event == 5 || event == 6 {
             enableAutoLogPageViewValues.append(event == 6)
         }
