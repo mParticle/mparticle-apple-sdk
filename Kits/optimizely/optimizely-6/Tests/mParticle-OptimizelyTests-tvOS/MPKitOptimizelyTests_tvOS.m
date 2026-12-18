@@ -964,4 +964,123 @@ static NSString *const oiuserIdDeviceStampValue = @"deviceApplicationStamp";
     }
 }
 
+- (void)testCompetingInstancesRefreshBeforeLaunchAndOlderTeardownPreserveActiveOwner {
+    // 1. Refresh arriving before queued launch keeps the newer configuration and client.
+    MPKitOptimizely *refreshFirst = [[MPKitOptimizely alloc] init];
+    refreshFirst.configuration = @{oiAPIKey:@"project-new", oiuserIdKey:oiuserIdMPIDValue};
+    OptimizelyClient *newProjectClient = [MPKitOptimizely optimizelyClient];
+    XCTAssertNotNil(newProjectClient);
+
+    MPKitExecStatus *queuedLaunchStatus = [refreshFirst didFinishLaunchingWithConfiguration:@{oiAPIKey:@"project-stale"}];
+    XCTAssertNotNil(queuedLaunchStatus);
+    XCTAssertEqual(queuedLaunchStatus.returnCode, MPKitReturnCodeSuccess);
+    XCTAssertEqual([MPKitOptimizely optimizelyClient], newProjectClient);
+    XCTAssertEqualObjects(refreshFirst.configuration[oiAPIKey], @"project-new");
+
+    [MPKitOptimizely resetOptimizelyClient];
+
+    // 2. Competing newer instance supersedes older instance; older launch/refresh/dealloc cannot overwrite or erase it.
+    OptimizelyClient *survivingClient = nil;
+    MPKitOptimizely *newerKit = nil;
+    @autoreleasepool {
+        MPKitOptimizely *olderKit = [[MPKitOptimizely alloc] init];
+        newerKit = [[MPKitOptimizely alloc] init];
+
+        MPKitExecStatus *olderLaunchStatus = [olderKit didFinishLaunchingWithConfiguration:@{oiAPIKey:@"project-active", oiuserIdKey:oiuserIdEmailValue}];
+        XCTAssertNotNil(olderLaunchStatus);
+        XCTAssertEqual(olderLaunchStatus.returnCode, MPKitReturnCodeSuccess);
+        MPKitExecStatus *newerLaunchStatus = [newerKit didFinishLaunchingWithConfiguration:@{oiAPIKey:@"project-active", oiuserIdKey:oiuserIdMPIDValue}];
+        XCTAssertNotNil(newerLaunchStatus);
+        XCTAssertEqual(newerLaunchStatus.returnCode, MPKitReturnCodeSuccess);
+        survivingClient = [MPKitOptimizely optimizelyClient];
+        XCTAssertNotNil(survivingClient);
+
+        // Stale launch and stale refresh on olderKit must be rejected.
+        MPKitExecStatus *staleStatus = [olderKit didFinishLaunchingWithConfiguration:@{oiAPIKey:@"project-active", oiuserIdKey:oiuserIdCustomerIDValue}];
+        XCTAssertNotNil(staleStatus);
+        XCTAssertEqual(staleStatus.returnCode, MPKitReturnCodeUnavailable);
+        XCTAssertFalse(olderKit.started);
+
+        olderKit.configuration = @{oiAPIKey:@"project-active", oiuserIdKey:oiuserIdCustomerIDValue};
+        XCTAssertFalse(olderKit.started);
+        XCTAssertEqual([MPKitOptimizely optimizelyClient], survivingClient);
+        XCTAssertEqualObjects(newerKit.configuration[oiuserIdKey], oiuserIdMPIDValue);
+    }
+    // olderKit deallocated above; active client and newerKit remain intact.
+    XCTAssertEqual([MPKitOptimizely optimizelyClient], survivingClient);
+    XCTAssertTrue(newerKit.started);
+
+    // 3. Re-creation after container drops wrapperInstance (e.g. consent revoke + re-grant) reuses the existing client for the same SDK key.
+    @autoreleasepool {
+        MPKitOptimizely *recreated = [[MPKitOptimizely alloc] init];
+        MPKitExecStatus *relaunchStatus = [recreated didFinishLaunchingWithConfiguration:@{oiAPIKey:@"project-active"}];
+        XCTAssertNotNil(relaunchStatus);
+        XCTAssertEqual(relaunchStatus.returnCode, MPKitReturnCodeSuccess);
+        XCTAssertEqual([MPKitOptimizely optimizelyClient], survivingClient);
+    }
+    XCTAssertEqual([MPKitOptimizely optimizelyClient], survivingClient);
+}
+
+- (void)testTransientFilterInactiveDoesNotClearSharedClient {
+    MPKitOptimizely *kitInstance = [[MPKitOptimizely alloc] init];
+    MPKitExecStatus *launchStatus = [kitInstance didFinishLaunchingWithConfiguration:@{oiAPIKey:@"project-filter", oiuserIdKey:oiuserIdMPIDValue}];
+    XCTAssertNotNil(launchStatus);
+    XCTAssertEqual(launchStatus.returnCode, MPKitReturnCodeSuccess);
+    OptimizelyClient *initialClient = [MPKitOptimizely optimizelyClient];
+    XCTAssertNotNil(initialClient);
+    XCTAssertTrue(kitInstance.started);
+
+    MPKitAPI *kitAPI = [[MPKitAPI alloc] init];
+    id mockKitAPI = OCMPartialMock(kitAPI);
+    id mockUser = OCMClassMock([FilteredMParticleUser class]);
+    OCMStub([mockUser userId]).andReturn(@9);
+    OCMStub([mockKitAPI getCurrentUserWithKit:OCMOCK_ANY]).andReturn(mockUser);
+    kitInstance.kitApi = mockKitAPI;
+
+    __block BOOL kitActive = YES;
+    id mockMParticle = OCMPartialMock([MParticle sharedInstance]);
+    [[[mockMParticle stub] andDo:^(NSInvocation *invocation) {
+        BOOL active = kitActive;
+        [invocation setReturnValue:&active];
+    }] isKitActive:[MPKitOptimizely kitCode]];
+
+    id mockClient = OCMPartialMock(initialClient);
+    __block NSInteger activateCallCount = 0;
+    [[[mockClient stub] andDo:^(NSInvocation *invocation) {
+        activateCallCount += 1;
+        __unsafe_unretained NSString *variation = @"variation-a";
+        [invocation setReturnValue:&variation];
+    }] activateWithExperimentKey:@"exp-filter" userId:@"9" attributes:OCMOCK_ANY error:nil];
+
+    @try {
+        // Register the wrapper while eligible.
+        XCTAssertEqual([kitInstance providerKitInstance], kitInstance);
+
+        // Transient filter makes isKitActive: return NO: suppress activation without clearing state.
+        kitActive = NO;
+        XCTAssertNil([kitInstance providerKitInstance]);
+        XCTAssertNil([kitInstance activateWithExperimentKey:@"exp-filter" customUserId:nil]);
+        XCTAssertEqual(activateCallCount, 0);
+        XCTAssertEqual([MPKitOptimizely optimizelyClient], initialClient);
+        XCTAssertTrue(kitInstance.started);
+
+        // Restoring eligibility resumes activation and event forwarding on the surviving client.
+        kitActive = YES;
+        XCTAssertEqual([kitInstance providerKitInstance], kitInstance);
+        XCTAssertEqualObjects([kitInstance activateWithExperimentKey:@"exp-filter" customUserId:nil], @"variation-a");
+        XCTAssertEqual(activateCallCount, 1);
+
+        [[[mockClient expect] andReturnValue:OCMOCK_VALUE(YES)] trackWithEventKey:@"resumedEvent" userId:@"9" attributes:OCMOCK_ANY eventTags:OCMOCK_ANY error:[OCMArg anyObjectRef]];
+        MPEvent *resumedEvent = [[MPEvent alloc] initWithName:@"resumedEvent" type:MPEventTypeClick];
+        MPKitExecStatus *resumedStatus = [kitInstance logBaseEvent:resumedEvent];
+        XCTAssertNotNil(resumedStatus);
+        XCTAssertEqual(resumedStatus.returnCode, MPKitReturnCodeSuccess);
+        [mockClient verify];
+    } @finally {
+        [mockClient stopMocking];
+        [mockMParticle stopMocking];
+        [mockKitAPI stopMocking];
+    }
+}
+
 @end

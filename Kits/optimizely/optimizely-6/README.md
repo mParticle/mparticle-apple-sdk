@@ -41,6 +41,7 @@ Compared to `optimizely-5`:
 - **Distribution:** Swift Package Manager only; CocoaPods support is dropped.
 - **Minimum platforms:** iOS 15.0 and tvOS 15.0.
 - **Revenue rounding:** Purchase revenue is converted to integer cents using `NSDecimalNumber` with `NSRoundPlain` rounding instead of track 5's `floatValue * 100` truncation.
+- **`Optimizely.Value` parsing:** Custom event `Optimizely.Value` parses the first flag value with the current locale's `NSNumberFormatterDecimalStyle` and falls back to an `en_US_POSIX` decimal formatter (`usesGroupingSeparator = NO`) only when the current-locale parse returns `nil` (track 5 used only the current-locale formatter, so values it rejected as `nil` were omitted).
 - **Tracking error reporting:** `routeCommerceEvent:` and `routeEvent:` check the `BOOL` return value and `NSError` from `trackWithEventKey:userId:attributes:eventTags:error:`, increment `forwardCount` only when tracking succeeds, and return `MPKitReturnCodeFail` on error (track 5 ignored errors and always returned `MPKitReturnCodeSuccess`).
 - **Client lifecycle:**
   - A configuration refresh (`setConfiguration:`) without a valid `projectId` clears the kit-managed `OptimizelyClient` and marks the kit stopped (manually configured clients set via `+setOptimizelyClient:` are preserved).
