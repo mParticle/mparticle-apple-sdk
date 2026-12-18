@@ -24,9 +24,16 @@ class MPStateMachineMock: NSObject, MPStateMachineProtocolPRIVATE {
     var secret: String = "secret"
 
     var mintOrAdoptScreenViewIdHandler: ((String?) -> String?)?
+    var mintOrAdoptScreenViewIdControllerParam: UIViewController?
+    var mintOrAdoptScreenViewIdSceneParam: UIScene?
 
     func mintOrAdoptScreenViewId(callerId: String?) -> String? {
         mintOrAdoptScreenViewIdHandler?(callerId)
+    }
+    func mintOrAdoptScreenViewId(callerId: String?, controller: UIViewController?, scene: UIScene?) -> String? {
+        mintOrAdoptScreenViewIdControllerParam = controller
+        mintOrAdoptScreenViewIdSceneParam = scene
+        return mintOrAdoptScreenViewIdHandler?(callerId)
     }
     func clearScreenViewIdForNonUploadedScreen() {}
     func resolvePlacementScreenViewId(callerId: String?) -> String? { nil }
@@ -35,4 +42,12 @@ class MPStateMachineMock: NSObject, MPStateMachineProtocolPRIVATE {
     func currentScopedPlacementScreenViewId() -> String? { nil }
     func clearScreenViewIds() {}
     func reconcileScreenViewIdsOnSessionStart() {}
+    var enableAutoLogPageView: Bool = false
+    var isManualScreenLoggingLatchedReturnValue: Bool = false
+    var recordNativeManualScreenLoggingCallCount: Int = 0
+    func isManualScreenLoggingLatched() -> Bool { isManualScreenLoggingLatchedReturnValue }
+    func recordNativeManualScreenLogging() {
+        recordNativeManualScreenLoggingCallCount += 1
+        isManualScreenLoggingLatchedReturnValue = true
+    }
 }

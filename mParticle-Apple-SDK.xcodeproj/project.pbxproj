@@ -207,6 +207,9 @@
 		D3724C192AE02AF60074CD67 /* mParticle_Apple_SDK.h in Headers */ = {isa = PBXBuildFile; fileRef = D3724C182AE02AF60074CD67 /* mParticle_Apple_SDK.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		D3CEDACB2CB027E1001B32DE /* MPConvertJS.h in Headers */ = {isa = PBXBuildFile; fileRef = D3CEDAC92CB027E1001B32DE /* MPConvertJS.h */; };
 		D3CEDACC2CB027E1001B32DF /* MPConvertJS.m in Sources */ = {isa = PBXBuildFile; fileRef = D3CEDACA2CB027E1001B32DF /* MPConvertJS.m */; };
+		B5A005042F8A000000000001 /* MPAutoScreenTracker.h in Headers */ = {isa = PBXBuildFile; fileRef = B5A005012F8A000000000001 /* MPAutoScreenTracker.h */; };
+		B5A005052F8A000000000001 /* MPAutoScreenTracker.m in Sources */ = {isa = PBXBuildFile; fileRef = B5A005022F8A000000000001 /* MPAutoScreenTracker.m */; };
+		B5A005062F8A000000000001 /* MPAutoScreenTrackerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5A005032F8A000000000001 /* MPAutoScreenTrackerTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -458,6 +461,9 @@
 		D3BA75152B614E3D008C3C65 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		D3CEDAC92CB027E1001B32DE /* MPConvertJS.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MPConvertJS.h; sourceTree = "<group>"; };
 		D3CEDACA2CB027E1001B32DF /* MPConvertJS.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = MPConvertJS.m; sourceTree = "<group>"; };
+		B5A005012F8A000000000001 /* MPAutoScreenTracker.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MPAutoScreenTracker.h; sourceTree = "<group>"; };
+		B5A005022F8A000000000001 /* MPAutoScreenTracker.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = MPAutoScreenTracker.m; sourceTree = "<group>"; };
+		B5A005032F8A000000000001 /* MPAutoScreenTrackerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPAutoScreenTrackerTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -891,6 +897,8 @@
 				D34286112D419CA700FEC2C8 /* MPUploadSettings.m */,
 				D3CEDACA2CB027E1001B32DF /* MPConvertJS.m */,
 				D3CEDAC92CB027E1001B32DE /* MPConvertJS.h */,
+				B5A005012F8A000000000001 /* MPAutoScreenTracker.h */,
+				B5A005022F8A000000000001 /* MPAutoScreenTracker.m */,
 				53A79B0929CDFB1F00E7489F /* NSDictionary+MPCaseInsensitive.m */,
 			);
 			path = Utils;
@@ -1102,6 +1110,7 @@
 				72FEBD162E86FE2D00B8341F /* MPIdentityTests.swift */,
 				72D356522E8460020012A0C2 /* MPEventTests.swift */,
 				35A1B2C22F50011100A1B2C3 /* MPTransportErrorDetectorTests.swift */,
+				B5A005032F8A000000000001 /* MPAutoScreenTrackerTests.swift */,
 			);
 			path = SwiftTests;
 			sourceTree = "<group>";
@@ -1201,6 +1210,7 @@
 				53A79D4D29CE23F700E7489F /* MPPromotion+Dictionary.h in Headers */,
 				B5A004052F8A000000000001 /* MPPersistenceUtilities.h in Headers */,
 				D3CEDACB2CB027E1001B32DE /* MPConvertJS.h in Headers */,
+				B5A005042F8A000000000001 /* MPAutoScreenTracker.h in Headers */,
 				D3724C192AE02AF60074CD67 /* mParticle_Apple_SDK.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1446,6 +1456,7 @@
 				534CD28E29CE2CE1008452B3 /* MPBaseTestCase.m in Sources */,
 				35329FEC2E54C483009AC4FD /* MPNetworkOptions+MParticlePrivateTests.swift in Sources */,
 				35A1B2C32F50011100A1B2C3 /* MPTransportErrorDetectorTests.swift in Sources */,
+				B5A005062F8A000000000001 /* MPAutoScreenTrackerTests.swift in Sources */,
 				7231B8352EB95F9F001565E5 /* MParticleBreadcrumbTests.swift in Sources */,
 				534CD28F29CE2CE1008452B3 /* MPIdentityApiRequestTests.m in Sources */,
 				534CD29029CE2CE1008452B3 /* MPKitAppsFlyerTest.m in Sources */,
@@ -1498,6 +1509,7 @@
 				35C3DE702F2919B40077C0FD /* MPCCPAConsent.m in Sources */,
 				53A79D7829CE23F700E7489F /* MPConsentState.m in Sources */,
 				D3CEDACC2CB027E1001B32DF /* MPConvertJS.m in Sources */,
+				B5A005052F8A000000000001 /* MPAutoScreenTracker.m in Sources */,
 				35C3DE732F291DA40077C0FD /* MPGDPRConsent.m in Sources */,
 				53A79D7B29CE23F700E7489F /* MPIConstants.m in Sources */,
 				53A79D7D29CE23F700E7489F /* MPPromotion.m in Sources */,

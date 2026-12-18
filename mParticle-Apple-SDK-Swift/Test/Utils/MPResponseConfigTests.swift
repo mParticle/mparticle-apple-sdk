@@ -159,4 +159,77 @@ class MPResponseConfigTests: XCTestCase {
         XCTAssertNotNil(responseConfig)
         XCTAssertNil(connector.deferredKitConfiguration)
     }
+
+    func testResponseConfigAutoLogPageViewExactStringSemantics() {
+        let localConnector = MPUserDefaultsConnectorMock()
+
+        _ = MPResponseConfig(
+            configuration: [
+                RemoteConfig.kMPRemoteConfigFlagsKey: [
+                    RemoteConfig.kMPRemoteConfigAutoLogPageViewKey: "True"
+                ]
+            ],
+            connector: localConnector
+        )
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, true)
+
+        _ = MPResponseConfig(
+            configuration: [RemoteConfig.kMPRemoteConfigRampKey: 100],
+            connector: localConnector
+        )
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, false)
+
+        _ = MPResponseConfig(
+            configuration: [
+                RemoteConfig.kMPRemoteConfigFlagsKey: [
+                    RemoteConfig.kMPRemoteConfigAutoLogPageViewKey: "true"
+                ]
+            ],
+            connector: localConnector
+        )
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, false)
+
+        _ = MPResponseConfig(
+            configuration: [
+                RemoteConfig.kMPRemoteConfigFlagsKey: [
+                    RemoteConfig.kMPRemoteConfigAutoLogPageViewKey: true
+                ]
+            ],
+            connector: localConnector
+        )
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, false)
+
+        _ = MPResponseConfig(
+            configuration: [
+                RemoteConfig.kMPRemoteConfigFlagsKey: [
+                    RemoteConfig.kMPRemoteConfigAutoLogPageViewKey: NSNull()
+                ]
+            ],
+            connector: localConnector
+        )
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, false)
+
+        _ = MPResponseConfig(
+            configuration: [
+                RemoteConfig.kMPRemoteConfigFlagsKey: [:]
+            ],
+            connector: localConnector
+        )
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, false)
+
+        _ = MPResponseConfig(
+            configuration: [
+                RemoteConfig.kMPRemoteConfigFlagsKey: [
+                    RemoteConfig.kMPRemoteConfigAutoLogPageViewKey: "True"
+                ]
+            ],
+            connector: localConnector
+        )
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, true)
+
+        let emptyConfig = MPResponseConfig(configuration: [:], connector: localConnector)
+        XCTAssertNil(emptyConfig)
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, false)
+        XCTAssertEqual(localConnector.enableAutoLogPageViewValues.count, 8)
+    }
 }

@@ -37,6 +37,15 @@ class MPUserDefaultsConnectorMock: MPUserDefaultsConnectorProtocol {
     func setEnableAudienceAPI(_ enableAudienceAPI: Bool) {
     }
 
+    var enableAutoLogPageViewValues: [Bool] = []
+    @discardableResult
+    func handleAutoScreenEvent(_ event: Int, object: AnyObject?) -> Bool {
+        if event == 5 || event == 6 {
+            enableAutoLogPageViewValues.append(event == 6)
+        }
+        return false
+    }
+
     func setExceptionHandlingMode(_ exceptionHandlingMode: String?) {
     }
 

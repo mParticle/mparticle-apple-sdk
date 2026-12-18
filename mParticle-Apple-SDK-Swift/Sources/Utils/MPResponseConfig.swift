@@ -25,6 +25,8 @@ public protocol MPUserDefaultsConnectorProtocol {
     func userId() -> NSNumber?
     func setAllowASR(_ allowASR: Bool)
     func setEnableAudienceAPI(_ enableAudienceAPI: Bool)
+    @discardableResult
+    func handleAutoScreenEvent(_ event: Int, object: AnyObject?) -> Bool
     func setExceptionHandlingMode(_ exceptionHandlingMode: String?)
     func setSessionTimeout(_ sessionTimeout: TimeInterval)
     func setPushNotificationMode(_ pushNotificationMode: String)
@@ -94,6 +96,7 @@ public class RemoteConfig: NSObject {
     static let kMPRemoteConfigExcludeAnonymousUsersKey = "eau"
     static let kMPRemoteConfigFlagsKey = "flags"
     static let kMPRemoteConfigAudienceAPIKey = "AudienceAPI"
+    static let kMPRemoteConfigAutoLogPageViewKey = "AutoLogPageView"
     static let kMPRemoteConfigDataPlanningResults = "dpr"
     static let kMPRemoteConfigDataPlanning = "dtpn"
     static let kMPRemoteConfigDataPlanningBlock = "blok"
@@ -164,6 +167,7 @@ public class RemoteConfig: NSObject {
         super.init()
 
         if self.configuration == nil || self.configuration?.isEmpty == true {
+            connector.handleAutoScreenEvent(5, object: nil)
             connector.logger.warning("MPResponseConfig init - configuration is nil or empty, config processing skipped")
             return nil
         }
@@ -231,11 +235,12 @@ public class RemoteConfig: NSObject {
             connector.configureDataBlocking(config[RemoteConfig.kMPRemoteConfigDataPlanningResults] as? [AnyHashable: Any])
 
             connector.setAllowASR(config[RemoteConfig.kMPRemoteConfigAllowASR] as? Bool ?? false)
-            if let remoteConfigFlags = config[RemoteConfig.kMPRemoteConfigFlagsKey] as? [AnyHashable: Any] {
-                if let audienceAPIFlag = remoteConfigFlags[RemoteConfig.kMPRemoteConfigAudienceAPIKey] as? String {
-                    connector.setEnableAudienceAPI(audienceAPIFlag == "True")
-                }
+            let remoteConfigFlags = config[RemoteConfig.kMPRemoteConfigFlagsKey] as? [AnyHashable: Any]
+            if let audienceAPIFlag = remoteConfigFlags?[RemoteConfig.kMPRemoteConfigAudienceAPIKey] as? String {
+                connector.setEnableAudienceAPI(audienceAPIFlag == "True")
             }
+            let autoLogPageViewFlag = remoteConfigFlags?[RemoteConfig.kMPRemoteConfigAutoLogPageViewKey] as? String
+            connector.handleAutoScreenEvent(autoLogPageViewFlag == "True" ? 6 : 5, object: nil)
 
             // Exception handling
             if let auxString = config[RemoteConfig.kMPRemoteConfigExceptionHandlingModeKey] as? String {

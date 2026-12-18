@@ -1,4 +1,5 @@
 #import "MPUserDefaultsConnector.h"
+#import "MPAutoScreenTracker.h"
 #import "MPBackendController.h"
 #import "MPILogger.h"
 #import "mParticle.h"
@@ -779,6 +780,29 @@ static NSError *MPIdentityErrorWithResponse(MPIdentityHTTPErrorResponse *errorRe
 
 - (void)setEnableAudienceAPI:(BOOL)enableAudienceAPI {
     MParticle.sharedInstance.stateMachine.enableAudienceAPI = enableAudienceAPI;
+}
+
+- (BOOL)handleAutoScreenEvent:(NSInteger)event object:(nullable id)object {
+    if (event == 5 || event == 6) {
+        MParticle.sharedInstance.stateMachine.enableAutoLogPageView = (event == 6);
+        return NO;
+    }
+    if (event == 4) {
+        return [object isKindOfClass:[UIViewController class]] &&
+               [MPAutoScreenTracker isControllerSkippedForScreenId:(UIViewController *)object];
+    }
+    MPAutoScreenTracker *tracker = [MPAutoScreenTracker shared];
+    if (event == 1 && [object isKindOfClass:[MPStateMachine_PRIVATE class]]) {
+        [tracker attachStateMachine:(MPStateMachine_PRIVATE *)object];
+    }
+    if (event == 0 || event == 1) {
+        [tracker setEnabled:(event == 1) installSwizzles:YES];
+    } else if (event == 2) {
+        [tracker resetSessionState];
+    } else if (event == 3) {
+        [tracker reEvaluateVisibleScreenIfEnabled];
+    }
+    return NO;
 }
 
 - (void)setExceptionHandlingMode:(nullable NSString*)exceptionHandlingMode {

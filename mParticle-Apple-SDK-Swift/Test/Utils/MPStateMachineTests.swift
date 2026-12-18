@@ -198,4 +198,132 @@ final class MPStateMachineTests: XCTestCase {
         XCTAssertNil(MPStateMachinePRIVATE.searchAdsInfo(fromAdAttribution: "attribution"))
         XCTAssertNil(MPStateMachinePRIVATE.searchAdsInfo(fromAdAttribution: 7))
     }
+
+    func testManualLatchPersistsAcrossMpIdChangeAndCachesInMemory() {
+        let connector = MutableMpIdConnectorMock()
+        let userDefaults = CountingUserDefaults(connector: connector)
+        defer { userDefaults.resetDefaults() }
+        let state = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+        XCTAssertEqual(userDefaults.latchReadCount, 1)
+
+        state.recordNativeManualScreenLogging()
+        state.recordNativeManualScreenLogging()
+        state.recordNativeManualScreenLogging()
+        XCTAssertEqual(userDefaults.latchWriteCount, 1)
+        XCTAssertTrue(state.isManualScreenLoggingLatched())
+        XCTAssertEqual(userDefaults.latchReadCount, 1)
+
+        connector.currentMpId = 999
+        XCTAssertTrue(state.isManualScreenLoggingLatched())
+
+        let reloadedState = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+        XCTAssertTrue(reloadedState.isManualScreenLoggingLatched())
+
+        let expectedPrefix = (Bundle.main.bundleIdentifier ?? "") + "|"
+        XCTAssertTrue(state.currentAppVersionToken().hasPrefix(expectedPrefix))
+    }
+
+    func testManualLatchDisablesAutoTrackingMatchingOnScreenViewIdManager() {
+        final class PresentingVC: UIViewController {
+            var stubbedPresented: UIViewController?
+            override var presentedViewController: UIViewController? { stubbedPresented }
+        }
+        final class PresentedSheetVC: UIViewController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+
+        let connector = MutableMpIdConnectorMock()
+        let userDefaults = CountingUserDefaults(connector: connector)
+        defer { userDefaults.resetDefaults() }
+        let state = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+
+        state.enableAutoLogPageView = true
+        state.setAutoScreenSkippedControllerPredicate { _ in true }
+
+        let home = PresentingVC()
+        let sheet = PresentedSheetVC()
+#if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+#else
+        sheet.modalPresentationStyle = .overCurrentContext
+#endif
+        sheet.stubbedPresenting = home
+        home.stubbedPresented = sheet
+
+        let homeSnapshot = MPScreenSnapshot(controller: home, scene: nil, isOverlay: false)
+        let sheetSnapshot = MPScreenSnapshot(controller: sheet, scene: nil, isOverlay: false)
+        let homeId = state.screenViewIdManager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: homeSnapshot
+        )
+        XCTAssertNotNil(homeId)
+        XCTAssertEqual(
+            state.screenViewIdManager.resolvePlacementScreenViewId(optOut: false, snapshot: sheetSnapshot),
+            homeId
+        )
+
+        state.recordNativeManualScreenLogging()
+        state.enableAutoLogPageView = true
+
+        let postLatchId = state.screenViewIdManager.resolvePlacementScreenViewId(
+            optOut: false,
+            snapshot: sheetSnapshot
+        )
+        XCTAssertNotNil(postLatchId)
+        XCTAssertNotEqual(postLatchId, homeId)
+    }
+}
+
+private final class MutableMpIdConnectorMock: MPUserDefaultsConnectorMock {
+    var currentMpId: NSNumber = 1
+
+    override func mpId() -> NSNumber {
+        currentMpId
+    }
+}
+
+private final class CountingUserDefaults: MPUserDefaults {
+    var latchReadCount = 0
+    var latchWriteCount = 0
+
+    override func mpObject(forKey key: String, userId: NSNumber) -> Any? {
+        if key == "mp_auto_screen_manual_latch_version" {
+            latchReadCount += 1
+        }
+        return super.mpObject(forKey: key, userId: userId)
+    }
+
+    override func setMPObject(_ value: Any?, forKey key: String, userId: NSNumber) {
+        if key == "mp_auto_screen_manual_latch_version" {
+            latchWriteCount += 1
+        }
+        super.setMPObject(value, forKey: key, userId: userId)
+    }
 }

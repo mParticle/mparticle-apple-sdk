@@ -24,6 +24,8 @@ public protocol MPStateMachineProtocolPRIVATE: NSObjectProtocol {
     var secret: String { get set }
     @objc(mintOrAdoptScreenViewIdWithCallerId:)
     func mintOrAdoptScreenViewId(callerId: String?) -> String?
+    @objc(mintOrAdoptScreenViewIdWithCallerId:controller:scene:)
+    func mintOrAdoptScreenViewId(callerId: String?, controller: UIViewController?, scene: UIScene?) -> String?
     @objc(clearScreenViewIdForNonUploadedScreen)
     func clearScreenViewIdForNonUploadedScreen()
     @objc(resolvePlacementScreenViewIdWithCallerId:)
@@ -38,6 +40,11 @@ public protocol MPStateMachineProtocolPRIVATE: NSObjectProtocol {
     func clearScreenViewIds()
     @objc(reconcileScreenViewIdsOnSessionStart)
     func reconcileScreenViewIdsOnSessionStart()
+    var enableAutoLogPageView: Bool { get set }
+    @objc(isManualScreenLoggingLatched)
+    func isManualScreenLoggingLatched() -> Bool
+    @objc(recordNativeManualScreenLogging)
+    func recordNativeManualScreenLogging()
 }
 
 // Keeps the MPStateMachine_PRIVATE Objective-C runtime name the deleted wrapper had, so the ~37
@@ -53,8 +60,13 @@ public final class MPStateMachinePRIVATE: NSObject,
 
     private static let minUploadDateKey = "MinUploadDate"
     private static let minAliasDateKey = "MinAliasDate"
+    private static let manualScreenLatchVersionKey = "mp_auto_screen_manual_latch_version"
     private static let productionAPSEnvironment = "<key>aps-environment</key><string>production</string>"
     private static let developmentAPSEnvironment = "<key>aps-environment</key><string>development</string>"
+
+    private let manualLatchLock = NSLock()
+    private var cachedManualLatchToken: String?
+    private var hasLoadedManualLatch = false
 
     private let userDefaults: MPUserDefaults
     private let connector: MPUserDefaultsConnectorProtocol
@@ -73,7 +85,7 @@ public final class MPStateMachinePRIVATE: NSObject,
     // MPStateMachineTests.testApiKeySecretThreadSafety reads them from four concurrent queues while
     // a fifth writes, so the lock has to come with them.
     private let accessLock = NSLock()
-    internal let screenViewIdManager = MPScreenViewIdManager()
+    internal let screenViewIdManager: MPScreenViewIdManager
     private var storedApiKey = ""
     private var storedSecret = ""
     private var storedLogLevel: UInt = 0
@@ -113,6 +125,12 @@ public final class MPStateMachinePRIVATE: NSObject,
     @objc public var automaticSessionTracking = false
     @objc public var allowASR = false
     @objc public var enableAudienceAPI = false
+    @objc public var enableAutoLogPageView = false {
+        didSet {
+            screenViewIdManager.setAutoTrackingEnabled(enableAutoLogPageView && !isManualScreenLoggingLatched())
+            connector.handleAutoScreenEvent(enableAutoLogPageView ? 1 : 0, object: self)
+        }
+    }
     @objc public var enableIdentityCaching = false
     @objc public var launchDate: Date? = Date()
     @objc public var pushNotificationModeValue: String?
@@ -152,6 +170,7 @@ public final class MPStateMachinePRIVATE: NSObject,
         self.messageQueue = messageQueue
         self.deploymentTarget = deploymentTarget
         self.buildSDK = buildSDK
+        screenViewIdManager = MPScreenViewIdManager(skippedConnector: connector)
         super.init()
 
         // Deferred to the main queue exactly as the deleted wrapper's -init was. Reading the launch
@@ -299,6 +318,7 @@ public final class MPStateMachinePRIVATE: NSObject,
             userDefaults[Miscellaneous.kMPOptOutStatus] = NSNumber(value: storedOptOut)
             if newValue {
                 screenViewIdManager.clear()
+                connector.handleAutoScreenEvent(2, object: nil)
             }
         }
     }
@@ -306,6 +326,18 @@ public final class MPStateMachinePRIVATE: NSObject,
     @objc(mintOrAdoptScreenViewIdWithCallerId:)
     public func mintOrAdoptScreenViewId(callerId: String?) -> String? {
         screenViewIdManager.mintOrAdoptScreenViewId(callerId: callerId, optOut: optOut)
+    }
+
+    @objc(mintOrAdoptScreenViewIdWithCallerId:controller:scene:)
+    public func mintOrAdoptScreenViewId(
+        callerId: String?,
+        controller: UIViewController?,
+        scene: UIScene?
+    ) -> String? {
+        let snapshot: MPScreenSnapshot? = controller != nil
+            ? MPScreenSnapshot(controller: controller, scene: scene, isOverlay: false)
+            : nil
+        return screenViewIdManager.mintOrAdoptScreenViewId(callerId: callerId, optOut: optOut, snapshot: snapshot)
     }
 
     @objc(clearScreenViewIdForNonUploadedScreen)
@@ -336,11 +368,67 @@ public final class MPStateMachinePRIVATE: NSObject,
     @objc(clearScreenViewIds)
     public func clearScreenViewIds() {
         screenViewIdManager.clear()
+        connector.handleAutoScreenEvent(2, object: nil)
     }
 
     @objc(reconcileScreenViewIdsOnSessionStart)
     public func reconcileScreenViewIdsOnSessionStart() {
         screenViewIdManager.reconcileOnSessionStart()
+        if enableAutoLogPageView {
+            connector.handleAutoScreenEvent(3, object: nil)
+        }
+    }
+
+    private func loadManualLatchLocked() -> String? {
+        if !hasLoadedManualLatch {
+            cachedManualLatchToken = userDefaults.mpObject(forKey: Self.manualScreenLatchVersionKey, userId: 0) as? String
+            hasLoadedManualLatch = true
+        }
+        return cachedManualLatchToken
+    }
+
+    @objc(isManualScreenLoggingLatched)
+    public func isManualScreenLoggingLatched() -> Bool {
+        guard !Self.isAppExtension() else { return false }
+        manualLatchLock.lock()
+        let token = loadManualLatchLocked()
+        manualLatchLock.unlock()
+        return token == currentAppVersionToken()
+    }
+
+    @objc(recordNativeManualScreenLogging)
+    public func recordNativeManualScreenLogging() {
+        guard !Self.isAppExtension() else { return }
+        let currentToken = currentAppVersionToken()
+        manualLatchLock.lock()
+        let changed = loadManualLatchLocked() != currentToken
+        if changed { cachedManualLatchToken = currentToken }
+        manualLatchLock.unlock()
+        screenViewIdManager.setAutoTrackingEnabled(false)
+        if changed {
+            userDefaults.setMPObject(currentToken, forKey: Self.manualScreenLatchVersionKey, userId: 0)
+        }
+    }
+
+    internal func setAutoScreenSkippedControllerPredicate(_ predicate: ((UIViewController) -> Bool)?) {
+        screenViewIdManager.setSkippedControllerPredicate(predicate)
+    }
+
+    internal func currentAppVersionToken() -> String {
+        let b = Bundle.main
+        return (b.bundleIdentifier ?? "") + "|" +
+            (b.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") + "|" +
+            (b.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")
+    }
+
+    @objc(mp_className:reflected:)
+    public static func mp_className(_ cls: AnyClass, reflected: Bool) -> String {
+        reflected ? String(reflecting: cls) : String(describing: cls)
+    }
+
+    @objc(mp_resolveVisibleController)
+    public static func mp_resolveVisibleController() -> UIViewController? {
+        MPScreenViewIdManager.resolveVisibleScreenSnapshot().controller
     }
 
     /// Setting a status that moves away from `authorized` clears every user's advertiser id. The

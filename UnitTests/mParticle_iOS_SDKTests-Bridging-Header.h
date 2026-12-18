@@ -13,3 +13,4 @@
 #import "MPBaseEvent.h"
 #import "MPKitProtocol.h"
 #import "MPForwardRecord.h"
+#import "MPAutoScreenTracker.h"

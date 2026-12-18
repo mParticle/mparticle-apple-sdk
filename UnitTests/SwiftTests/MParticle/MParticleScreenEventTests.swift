@@ -166,4 +166,70 @@ final class MParticleScreenEventTests: MParticleTestBase {
         assertReceivedMessage("Blocked screen event from kits", event: event)
         
     }
+
+    func test_logScreenEvent_nativeManualCallLatchesManualScreenLogging() {
+        state.optOut = false
+
+        mparticle.logScreenEvent(event)
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(state.recordNativeManualScreenLoggingCallCount, 1)
+        XCTAssertTrue(state.isManualScreenLoggingLatched())
+    }
+
+#if os(iOS)
+    func test_handleWebviewCommand_bridgePageViewDoesNotLatchManualScreenLogging() {
+        state.optOut = false
+
+        let dictionary: [String: Any] = [
+            "EventDataType": 3,
+            "EventName": "WebViewPage",
+            "EventCategory": MPEventType.navigation.rawValue
+        ]
+        mparticle.handleWebviewCommand("logEvent", dictionary: dictionary)
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(backendController.logScreenEventParam?.name, "WebViewPage")
+        XCTAssertEqual(state.recordNativeManualScreenLoggingCallCount, 0)
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+    }
+#endif
+
+    func test_logAutomaticScreen_doesNotLatchManualScreenLogging() {
+        state.optOut = false
+
+        mparticle.mp_logAutomaticScreen("AutoHome", attributes: nil, completion: nil)
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(backendController.logScreenEventParam?.name, "AutoHome")
+        XCTAssertEqual(state.recordNativeManualScreenLoggingCallCount, 0)
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+    }
+
+    func test_logAutomaticScreen_passesResolvedControllerForScreenViewIdBinding() {
+        state.optOut = false
+        let controller = UIViewController()
+
+        mparticle.mp_logAutomaticScreen(
+            "AutoHome",
+            attributes: nil,
+            controller: controller,
+            scene: nil,
+            completion: nil
+        )
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertTrue(state.mintOrAdoptScreenViewIdControllerParam === controller)
+        XCTAssertNil(state.mintOrAdoptScreenViewIdSceneParam)
+    }
+
+    func test_logScreenEvent_optedOutNativeManualCallDoesNotLatchManualScreenLogging() {
+        state.optOut = true
+
+        mparticle.logScreenEvent(event)
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(state.recordNativeManualScreenLoggingCallCount, 0)
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+    }
 }

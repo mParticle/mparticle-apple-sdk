@@ -407,4 +407,314 @@ final class MPScreenViewIdTests: XCTestCase {
         }
         XCTAssertNil(manager.currentScopedPlacementScreenViewId())
     }
+
+    func testPrimaryWindowPrefersFullSizeAppWindowOverKeyBannerWindow() {
+        let fullBounds = UIScreen.main.bounds
+        let mainWindow = UIWindow(frame: fullBounds)
+        mainWindow.rootViewController = UIViewController()
+        mainWindow.makeKeyAndVisible()
+        let bannerWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: fullBounds.width, height: 80))
+        bannerWindow.rootViewController = UIViewController()
+        bannerWindow.makeKeyAndVisible()
+        defer {
+            bannerWindow.isHidden = true
+            bannerWindow.rootViewController = nil
+            mainWindow.isHidden = true
+            mainWindow.rootViewController = nil
+        }
+
+        let resolved = MPScreenViewIdManager.primaryWindow(in: [mainWindow, bannerWindow])
+        XCTAssertTrue(resolved === mainWindow)
+    }
+
+    func testPrimaryWindowPreservesFullScreenNonNormalKeyWindowForManualAndPlacementAttribution() {
+        let fullBounds = UIScreen.main.bounds
+        let backgroundVC = UIViewController()
+        let mainWindow = UIWindow(frame: fullBounds)
+        mainWindow.rootViewController = backgroundVC
+        mainWindow.makeKeyAndVisible()
+        mainWindow.layoutIfNeeded()
+
+        let foregroundVC = UIViewController()
+        let alertWindow = UIWindow(frame: fullBounds)
+        alertWindow.windowLevel = .alert
+        alertWindow.rootViewController = foregroundVC
+        alertWindow.makeKeyAndVisible()
+        alertWindow.layoutIfNeeded()
+
+        let smallAlertBanner = UIWindow(frame: CGRect(x: 0, y: 0, width: fullBounds.width, height: 80))
+        smallAlertBanner.windowLevel = .alert
+        smallAlertBanner.rootViewController = UIViewController()
+        defer {
+            smallAlertBanner.isHidden = true
+            smallAlertBanner.rootViewController = nil
+            alertWindow.isHidden = true
+            alertWindow.rootViewController = nil
+            mainWindow.isHidden = true
+            mainWindow.rootViewController = nil
+        }
+
+        XCTAssertTrue(
+            MPScreenViewIdManager.primaryWindow(
+                in: [mainWindow, alertWindow],
+                allowNonNormalFallback: true
+            ) === alertWindow
+        )
+        XCTAssertNil(
+            MPScreenViewIdManager.primaryWindow(in: [mainWindow, alertWindow])
+        )
+
+        let manager = MPScreenViewIdManager(snapshotProvider: {
+            guard let primary = MPScreenViewIdManager.primaryWindow(
+                in: [mainWindow, alertWindow],
+                allowNonNormalFallback: true
+            ), let root = primary.rootViewController else {
+                return .unresolved
+            }
+            return MPScreenViewIdManager.resolveFromRoot(root, scene: primary.windowScene)
+        })
+
+        let foregroundId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(foregroundId)
+        XCTAssertEqual(manager.resolvePlacementScreenViewId(optOut: false), foregroundId)
+
+        alertWindow.isHidden = true
+        mainWindow.makeKeyAndVisible()
+
+        let backgroundPlacementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(backgroundPlacementId)
+        XCTAssertNotEqual(backgroundPlacementId, foregroundId)
+
+        smallAlertBanner.makeKeyAndVisible()
+        XCTAssertTrue(
+            MPScreenViewIdManager.primaryWindow(
+                in: [mainWindow, smallAlertBanner],
+                allowNonNormalFallback: true
+            ) === mainWindow
+        )
+    }
+
+    func testFullScreenPresentedNavChildDoesNotInheritPresenterScreenViewId() {
+        final class PresentingVC: UIViewController {
+            var stubbedPresented: UIViewController?
+            override var presentedViewController: UIViewController? { stubbedPresented }
+        }
+        final class PresentedNav: UINavigationController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+        final class PresentedLeaf: UIViewController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+
+        for style in [UIModalPresentationStyle.fullScreen, .overFullScreen, .currentContext] {
+            let home = PresentingVC()
+            let child = PresentedLeaf()
+            let nav = PresentedNav(rootViewController: child)
+            nav.modalPresentationStyle = style
+            nav.stubbedPresenting = home
+            child.stubbedPresenting = home
+            home.stubbedPresented = nav
+
+            var activeController: UIViewController = home
+            let manager = MPScreenViewIdManager(
+                autoTrackingEnabled: true,
+                snapshotProvider: { MPScreenSnapshot(controller: activeController, scene: nil, isOverlay: false) },
+                isSkippedController: { _ in true }
+            )
+
+            let homeId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+            XCTAssertNotNil(homeId)
+
+            activeController = child
+            let childPlacementId = manager.resolvePlacementScreenViewId(optOut: false)
+            XCTAssertNotNil(childPlacementId)
+            XCTAssertNotEqual(childPlacementId, homeId)
+
+            let childScreenId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+            XCTAssertEqual(childScreenId, childPlacementId)
+        }
+    }
+
+    func testTrackablePresentedSheetDoesNotInheritPresenterIdWhileSkippedSheetDoes() {
+        final class PresentingVC: UIViewController {
+            var stubbedPresented: UIViewController?
+            override var presentedViewController: UIViewController? { stubbedPresented }
+        }
+        final class PresentedSheetVC: UIViewController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+
+#if !os(tvOS)
+        let sheetStyle: UIModalPresentationStyle = .pageSheet
+#else
+        let sheetStyle: UIModalPresentationStyle = .overCurrentContext
+#endif
+        let home = PresentingVC()
+        let trackableSheet = PresentedSheetVC()
+        trackableSheet.modalPresentationStyle = sheetStyle
+        trackableSheet.stubbedPresenting = home
+        let skippedSheet = PresentedSheetVC()
+        skippedSheet.modalPresentationStyle = sheetStyle
+        skippedSheet.stubbedPresenting = home
+
+        var activeController: UIViewController = home
+        let manager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: { MPScreenSnapshot(controller: activeController, scene: nil, isOverlay: false) },
+            isSkippedController: { $0 === skippedSheet }
+        )
+
+        let homeId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(homeId)
+
+        home.stubbedPresented = trackableSheet
+        activeController = trackableSheet
+        let trackablePlacementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(trackablePlacementId)
+        XCTAssertNotEqual(trackablePlacementId, homeId)
+        XCTAssertEqual(manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false), trackablePlacementId)
+
+        activeController = home
+        home.stubbedPresented = nil
+        let homeIdAgain = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(homeIdAgain)
+
+        home.stubbedPresented = skippedSheet
+        activeController = skippedSheet
+        XCTAssertEqual(manager.resolvePlacementScreenViewId(optOut: false), homeIdAgain)
+
+        manager.setAutoTrackingEnabled(false)
+        let baseMatchingId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(baseMatchingId)
+        XCTAssertNotEqual(baseMatchingId, homeIdAgain)
+    }
+
+    func testCustomContainerPendingPlacementIdAdoptedByFullBoundsChild() {
+        let container = UIViewController()
+        let child = UIViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = container
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        container.view.frame = window.bounds
+        container.addChild(child)
+        child.view.frame = container.view.bounds
+        container.view.addSubview(child.view)
+        child.didMove(toParent: container)
+
+        let manager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: { MPScreenSnapshot(controller: container, scene: window.windowScene, isOverlay: false) }
+        )
+
+        let placementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(placementId)
+
+        let childSnapshot = MPScreenSnapshot(controller: child, scene: window.windowScene, isOverlay: false)
+        let adoptedId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: childSnapshot)
+        XCTAssertEqual(adoptedId, placementId)
+
+        XCTAssertEqual(manager.resolvePlacementScreenViewId(optOut: false), placementId)
+    }
+
+    func testChildBoundAutomaticEventFollowedByOverlayPlacementRetainsScreenViewId() {
+        final class OverlayPresenterContainer: UIViewController {
+            var stubbedPresented: UIViewController?
+            override var presentedViewController: UIViewController? { stubbedPresented }
+        }
+        final class RoktOverlayTestController: UIViewController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+
+        let container = OverlayPresenterContainer()
+        let child = UIViewController()
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = container
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        container.view.frame = window.bounds
+        container.addChild(child)
+        child.view.frame = container.view.bounds
+        container.view.addSubview(child.view)
+        child.didMove(toParent: container)
+
+        let manager = MPScreenViewIdManager(autoTrackingEnabled: true)
+        let childSnapshot = MPScreenSnapshot(controller: child, scene: window.windowScene, isOverlay: false)
+        let autoId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: childSnapshot)
+        XCTAssertNotNil(autoId)
+
+        let overlay = RoktOverlayTestController()
+        overlay.stubbedPresenting = container
+        container.stubbedPresented = overlay
+        let overlaySnapshot = MPScreenViewIdManager.resolveFromRoot(
+            container,
+            scene: window.windowScene,
+            autoTrackingEnabled: true
+        )
+        XCTAssertTrue(overlaySnapshot.isOverlay)
+        XCTAssertTrue(overlaySnapshot.controller === container)
+
+        let placementId = manager.resolvePlacementScreenViewId(optOut: false, snapshot: overlaySnapshot)
+        XCTAssertEqual(placementId, autoId)
+    }
+
+    func testPlacementUnderSkippedSheetBeforeAutomaticEventIsAdoptedByPresenter() {
+        final class PresentingVC: UIViewController {
+            var stubbedPresented: UIViewController?
+            override var presentedViewController: UIViewController? { stubbedPresented }
+        }
+        final class PresentedSheetVC: UIViewController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+
+#if !os(tvOS)
+        let sheetStyle: UIModalPresentationStyle = .pageSheet
+#else
+        let sheetStyle: UIModalPresentationStyle = .overCurrentContext
+#endif
+        let home = PresentingVC()
+        let skippedSheet = PresentedSheetVC()
+        skippedSheet.modalPresentationStyle = sheetStyle
+        skippedSheet.stubbedPresenting = home
+        home.stubbedPresented = skippedSheet
+
+        let trackableSheet = PresentedSheetVC()
+        trackableSheet.modalPresentationStyle = sheetStyle
+        trackableSheet.stubbedPresenting = home
+
+        let manager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            isSkippedController: { $0 === skippedSheet }
+        )
+
+        let sheetSnapshot = MPScreenSnapshot(controller: skippedSheet, scene: nil, isOverlay: false)
+        let placementId = manager.resolvePlacementScreenViewId(optOut: false, snapshot: sheetSnapshot)
+        XCTAssertNotNil(placementId)
+
+        let homeSnapshot = MPScreenSnapshot(controller: home, scene: nil, isOverlay: false)
+        let adoptedId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: homeSnapshot)
+        XCTAssertEqual(adoptedId, placementId)
+        XCTAssertEqual(manager.resolvePlacementScreenViewId(optOut: false, snapshot: sheetSnapshot), placementId)
+
+        // Negative case: placement under a trackable (non-skipped) sheet is not adopted by presenter.
+        manager.clear()
+        home.stubbedPresented = trackableSheet
+        let trackableSnapshot = MPScreenSnapshot(controller: trackableSheet, scene: nil, isOverlay: false)
+        let trackablePlacementId = manager.resolvePlacementScreenViewId(optOut: false, snapshot: trackableSnapshot)
+        XCTAssertNotNil(trackablePlacementId)
+        let presenterId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: homeSnapshot)
+        XCTAssertNotNil(presenterId)
+        XCTAssertNotEqual(presenterId, trackablePlacementId)
+    }
 }

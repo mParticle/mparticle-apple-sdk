@@ -60,7 +60,10 @@ internal final class MPScreenViewIdManager {
 
     private let lock = NSLock()
     private let clock: () -> TimeInterval
-    private let snapshotProvider: () -> MPScreenSnapshot
+    private let snapshotProvider: (() -> MPScreenSnapshot)?
+    private var isAutoTrackingEnabledFlag: Bool
+    private var isSkippedControllerPredicate: ((UIViewController) -> Bool)?
+    private weak var skippedConnector: MPUserDefaultsConnectorProtocol?
     private var currentRecord: BoundRecord?
     private var pendingRecord: PendingRecord?
     private var suppressNextUnboundPlacement = false
@@ -70,16 +73,48 @@ internal final class MPScreenViewIdManager {
 
     init(
         clock: @escaping () -> TimeInterval = { Date().timeIntervalSinceReferenceDate },
-        snapshotProvider: @escaping () -> MPScreenSnapshot = { MPScreenViewIdManager.resolveVisibleScreenSnapshot() }
+        autoTrackingEnabled: Bool = false,
+        snapshotProvider: (() -> MPScreenSnapshot)? = nil,
+        isSkippedController: ((UIViewController) -> Bool)? = nil,
+        skippedConnector: MPUserDefaultsConnectorProtocol? = nil
     ) {
         self.clock = clock
+        isAutoTrackingEnabledFlag = autoTrackingEnabled
         self.snapshotProvider = snapshotProvider
+        isSkippedControllerPredicate = isSkippedController
+        self.skippedConnector = skippedConnector
+    }
+
+    func setAutoTrackingEnabled(_ enabled: Bool) {
+        lock.lock()
+        isAutoTrackingEnabledFlag = enabled
+        lock.unlock()
+    }
+
+    func setSkippedControllerPredicate(_ predicate: ((UIViewController) -> Bool)?) {
+        lock.lock()
+        isSkippedControllerPredicate = predicate
+        lock.unlock()
+    }
+
+    private func resolveSnapshot(_ explicit: MPScreenSnapshot?) -> MPScreenSnapshot {
+        if let explicit {
+            return explicit
+        }
+        if let snapshotProvider {
+            return snapshotProvider()
+        }
+        lock.lock()
+        let autoEnabled = isAutoTrackingEnabledFlag
+        lock.unlock()
+        return Self.resolveVisibleScreenSnapshot(autoTrackingEnabled: autoEnabled)
     }
 
     func currentGeneration() -> UInt64 {
         lock.lock()
-        defer { lock.unlock() }
-        return generation
+        let g = generation
+        lock.unlock()
+        return g
     }
 
     func mintOrAdoptScreenViewId(callerId: String?, optOut: Bool, snapshot: MPScreenSnapshot? = nil) -> String? {
@@ -88,7 +123,7 @@ internal final class MPScreenViewIdManager {
         }
         let startGeneration = currentGeneration()
         let validCallerId = Self.validatedCallerId(callerId)
-        let resolvedSnapshot = snapshot ?? snapshotProvider()
+        let resolvedSnapshot = resolveSnapshot(snapshot)
         if !resolvedSnapshot.isResolved {
             if !resolvedSnapshot.isAmbiguous {
                 lock.lock()
@@ -134,22 +169,22 @@ internal final class MPScreenViewIdManager {
     }
 
     func clearForNonUploadedScreen(snapshot: MPScreenSnapshot? = nil) {
-        let resolvedSnapshot = snapshot ?? snapshotProvider()
+        let resolvedSnapshot = resolveSnapshot(snapshot)
         guard resolvedSnapshot.isResolved, !resolvedSnapshot.isOverlay else {
             return
         }
         lock.lock()
         defer { lock.unlock() }
         if let current = currentRecord,
-           resolvedSnapshot.matches(controller: current.controller, scene: current.scene) {
+           matchesRecordLocked(controller: current.controller, scene: current.scene, snapshot: resolvedSnapshot) {
             currentRecord = nil
         }
         if let pending = pendingRecord,
-           resolvedSnapshot.matches(controller: pending.controller, scene: pending.scene) {
+           matchesRecordLocked(controller: pending.controller, scene: pending.scene, snapshot: resolvedSnapshot) {
             pendingRecord = nil
         }
         if suppressedController != nil,
-           resolvedSnapshot.matches(controller: suppressedController, scene: suppressedScene) {
+           matchesRecordLocked(controller: suppressedController, scene: suppressedScene, snapshot: resolvedSnapshot) {
             suppressedController = nil
             suppressedScene = nil
         }
@@ -165,7 +200,7 @@ internal final class MPScreenViewIdManager {
         }
         let startGeneration = currentGeneration()
         let validCallerId = Self.validatedCallerId(callerId)
-        let resolvedSnapshot = snapshot ?? snapshotProvider()
+        let resolvedSnapshot = resolveSnapshot(snapshot)
         guard resolvedSnapshot.isResolved else {
             return validCallerId
         }
@@ -183,7 +218,7 @@ internal final class MPScreenViewIdManager {
                 return validCallerId
             }
             if let current = currentRecord,
-               resolvedSnapshot.matches(controller: current.controller, scene: current.scene) {
+               matchesRecordLocked(controller: current.controller, scene: current.scene, snapshot: resolvedSnapshot) {
                 return current.id
             }
             if let pending = pendingRecord,
@@ -217,7 +252,7 @@ internal final class MPScreenViewIdManager {
         }
 
         if let current = currentRecord,
-           resolvedSnapshot.matches(controller: current.controller, scene: current.scene) {
+           matchesRecordLocked(controller: current.controller, scene: current.scene, snapshot: resolvedSnapshot) {
             return current.id
         }
 
@@ -252,14 +287,14 @@ internal final class MPScreenViewIdManager {
     }
 
     func currentScreenViewId(snapshot: MPScreenSnapshot? = nil) -> String? {
-        let resolvedSnapshot = snapshot ?? snapshotProvider()
+        let resolvedSnapshot = resolveSnapshot(snapshot)
         guard resolvedSnapshot.isResolved else {
             return nil
         }
         lock.lock()
         defer { lock.unlock() }
         guard let current = currentRecord,
-              resolvedSnapshot.matches(controller: current.controller, scene: current.scene) else {
+              matchesRecordLocked(controller: current.controller, scene: current.scene, snapshot: resolvedSnapshot) else {
             return nil
         }
         return current.id
@@ -333,7 +368,74 @@ internal final class MPScreenViewIdManager {
         guard !isPendingExpired(pending, now: now) else {
             return false
         }
-        return snapshot.matches(controller: pending.controller, scene: pending.scene)
+        return matchesRecordLocked(controller: pending.controller, scene: pending.scene, snapshot: snapshot)
+    }
+
+    private func isControllerSkippedLocked(_ controller: UIViewController) -> Bool {
+        if let predicate = isSkippedControllerPredicate {
+            return predicate(controller)
+        }
+        return skippedConnector?.handleAutoScreenEvent(4, object: controller) ?? false
+    }
+
+    private func isSkippedSheet(_ candidate: UIViewController, presentedOver underlying: UIViewController) -> Bool {
+        var current = candidate
+        var depth = 0
+        while let presenter = current.presentingViewController, depth < 16 {
+            depth += 1
+            if current.isBeingDismissed {
+                return false
+            }
+            var presentedRoot = presenter.presentedViewController
+            if presentedRoot == nil {
+                var ancestor = current
+                var ancDepth = 0
+                while let parent = ancestor.parent, ancDepth < 32 {
+                    ancDepth += 1
+                    ancestor = parent
+                }
+                presentedRoot = ancestor
+            }
+            guard let root = presentedRoot,
+                  !root.isBeingDismissed,
+                  root.modalPresentationStyle != .fullScreen,
+                  root.modalPresentationStyle != .overFullScreen,
+                  root.modalPresentationStyle != .currentContext,
+                  isControllerSkippedLocked(root) else {
+                return false
+            }
+            if let presenterLeaf = Self.topVisibleLeaf(from: presenter, followPresented: false, skipAlerts: true),
+               presenterLeaf === underlying || Self.isVisibleNonStandardDescendant(underlying, of: presenterLeaf) {
+                return true
+            }
+            current = presenter
+        }
+        return false
+    }
+
+    private func matchesRecordLocked(
+        controller recordController: UIViewController?,
+        scene recordScene: UIScene?,
+        snapshot: MPScreenSnapshot
+    ) -> Bool {
+        if snapshot.matches(controller: recordController, scene: recordScene) {
+            return true
+        }
+        guard isAutoTrackingEnabledFlag,
+              let currentController = snapshot.controller,
+              let recordController else {
+            return false
+        }
+        if snapshot.scene != nil || recordScene != nil, snapshot.scene !== recordScene {
+            return false
+        }
+        let requireWindow = !snapshot.isOverlay
+        if Self.isVisibleNonStandardDescendant(recordController, of: currentController, requireWindow: requireWindow) ||
+            Self.isVisibleNonStandardDescendant(currentController, of: recordController, requireWindow: requireWindow) {
+            return true
+        }
+        return isSkippedSheet(currentController, presentedOver: recordController) ||
+            isSkippedSheet(recordController, presentedOver: currentController)
     }
 
     static func validatedCallerId(_ callerId: String?) -> String? {
@@ -344,58 +446,139 @@ internal final class MPScreenViewIdManager {
     }
 
     static func isOverlayViewController(_ viewController: UIViewController) -> Bool {
-        let fullName = NSStringFromClass(type(of: viewController))
-        let className = String(fullName.split(separator: ".").last ?? Substring(fullName))
-        return className.hasPrefix("RoktModal") ||
-            className.hasPrefix("RoktUX") ||
-            className.hasPrefix("RoktOverlay") ||
-            className.contains("SFSafariViewController") ||
-            className.contains("SFAuthenticationViewController") ||
-            className.contains("PayPal") ||
-            className.contains("STPPayment") ||
-            className.contains("PaymentSheet")
+        let cls: AnyClass = type(of: viewController)
+        let reflected = String(reflecting: cls)
+        let dotted = "." + reflected
+        for mod in [".Rokt_Widget.", ".RoktUXHelper.", ".StripePaymentSheet."] where dotted.contains(mod) {
+            return true
+        }
+        for raw in [reflected, String(describing: cls), NSStringFromClass(cls)] {
+            var slice = raw[...]
+            if let lt = slice.firstIndex(of: "<") {
+                slice = slice[..<lt]
+            }
+            if let dot = slice.lastIndex(of: ".") {
+                slice = slice[slice.index(after: dot)...]
+            }
+            for prefix in ["RoktModal", "RoktUX", "RoktOverlay"] where slice.hasPrefix(prefix) {
+                return true
+            }
+            for key in [
+                "SFSafariViewController", "SFAuthenticationViewController",
+                "PayPal", "STPPayment", "PaymentSheet"
+            ] where slice.contains(key) {
+                return true
+            }
+        }
+        return false
     }
 
-    static func resolveVisibleScreenSnapshot() -> MPScreenSnapshot {
+    static func primaryWindow(in windows: [UIWindow], allowNonNormalFallback: Bool = false) -> UIWindow? {
+        var bestFull: UIWindow?
+        var bestFullArea: CGFloat = -1
+        var bestAny: UIWindow?
+        var bestAnyArea: CGFloat = -1
+        var fallbackKey: UIWindow?
+        var fallbackLast: UIWindow?
+        for window in windows where !window.isHidden && window.rootViewController != nil {
+            let size = window.bounds.size
+            let refSize = window.windowScene?.coordinateSpace.bounds.size ?? window.screen.bounds.size
+            let covers = refSize.width <= 0 || refSize.height <= 0 ||
+                (size.width >= refSize.width * 0.6 && size.height >= refSize.height * 0.6)
+            if window.isKeyWindow &&
+                window.windowLevel.rawValue >= UIWindow.Level.normal.rawValue &&
+                covers {
+                return (allowNonNormalFallback || window.windowLevel == .normal) ? window : nil
+            }
+            if window.isKeyWindow && fallbackKey == nil {
+                fallbackKey = window
+            }
+            fallbackLast = window
+            if window.windowLevel != .normal {
+                continue
+            }
+            let area = size.width * size.height
+            if covers && area >= bestFullArea {
+                bestFull = window
+                bestFullArea = area
+            }
+            let bestIsKey = bestAny?.isKeyWindow ?? false
+            if bestAny == nil ||
+                (window.isKeyWindow && !bestIsKey) ||
+                (!bestIsKey && area >= bestAnyArea) {
+                bestAny = window
+                bestAnyArea = area
+            }
+        }
+        if let resolved = bestFull ?? bestAny {
+            return resolved
+        }
+        return allowNonNormalFallback ? (fallbackKey ?? fallbackLast) : nil
+    }
+
+    static func resolveVisibleScreenSnapshot(autoTrackingEnabled: Bool = false) -> MPScreenSnapshot {
         guard Thread.isMainThread, !MPStateMachinePRIVATE.isAppExtension() else {
             return .unresolved
         }
         guard let application = UIApplication.value(forKey: "sharedApplication") as? UIApplication else {
             return .unresolved
         }
-        let windowScenes = application.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if !windowScenes.isEmpty {
-            let activeScenes = windowScenes.filter { $0.activationState == .foregroundActive }
-            let candidateScenes = activeScenes.isEmpty
-                ? windowScenes.filter { $0.activationState == .foregroundInactive }
-                : activeScenes
-            guard candidateScenes.count == 1 else {
-                return candidateScenes.count > 1 ? .ambiguous : .unresolved
+        var hasWindowScene = false
+        var activeScene: UIWindowScene?
+        var activeCount = 0
+        var inactiveScene: UIWindowScene?
+        var inactiveCount = 0
+        for raw in application.connectedScenes {
+            guard let ws = raw as? UIWindowScene else { continue }
+            hasWindowScene = true
+            if ws.activationState == .foregroundActive {
+                activeScene = ws
+                activeCount += 1
+            } else if ws.activationState == .foregroundInactive {
+                inactiveScene = ws
+                inactiveCount += 1
             }
-            let scene = candidateScenes[0]
-            let keyWindow =
-                scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden && $0.rootViewController != nil }) ??
-                scene.windows.last(where: { !$0.isHidden && $0.rootViewController != nil })
-            guard let root = keyWindow?.rootViewController else {
-                return .unresolved
-            }
-            return resolveFromRoot(root, scene: scene)
         }
-
-        // Legacy AppDelegate window lifecycle without UIScene.
-        let legacyWindows = (application.value(forKey: "windows") as? [UIWindow]) ?? []
-        let keyWindow =
-            legacyWindows.first(where: { $0.isKeyWindow && !$0.isHidden && $0.rootViewController != nil }) ??
-            legacyWindows.last(where: { !$0.isHidden && $0.rootViewController != nil })
-        guard let root = keyWindow?.rootViewController else {
+        let scene: UIWindowScene?
+        let windows: [UIWindow]
+        if hasWindowScene {
+            let count = activeCount > 0 ? activeCount : inactiveCount
+            guard count == 1, let chosen = activeCount > 0 ? activeScene : inactiveScene else {
+                return count > 1 ? .ambiguous : .unresolved
+            }
+            scene = chosen
+            windows = chosen.windows
+        } else {
+            scene = nil
+            windows = (application.value(forKey: "windows") as? [UIWindow]) ?? []
+        }
+        var targetWindow: UIWindow?
+        if autoTrackingEnabled {
+            targetWindow = Self.primaryWindow(in: windows, allowNonNormalFallback: true)
+        } else {
+            for window in windows where !window.isHidden && window.rootViewController != nil {
+                targetWindow = window
+                if window.isKeyWindow {
+                    break
+                }
+            }
+        }
+        guard let root = targetWindow?.rootViewController else {
             return .unresolved
         }
-        return resolveFromRoot(root, scene: nil)
+        return resolveFromRoot(root, scene: scene, autoTrackingEnabled: autoTrackingEnabled)
     }
 
-    static func resolveFromRoot(_ root: UIViewController, scene: UIScene?) -> MPScreenSnapshot {
-        guard let leaf = topVisibleLeaf(from: root) else {
+    static func resolveFromRoot(
+        _ root: UIViewController,
+        scene: UIScene?,
+        autoTrackingEnabled: Bool = false
+    ) -> MPScreenSnapshot {
+        guard let leaf = topVisibleLeaf(from: root, skipAlerts: autoTrackingEnabled) else {
             return .ambiguous
+        }
+        if autoTrackingEnabled, leaf is UIAlertController {
+            return .unresolved
         }
         if isOverlayViewController(leaf) {
             var presenter = leaf.presentingViewController
@@ -432,9 +615,70 @@ internal final class MPScreenViewIdManager {
             !controller.isBeingDismissed
     }
 
+    private static func isControllerVisible(_ controller: UIViewController, requireWindow: Bool = true) -> Bool {
+        guard controller.isViewLoaded,
+              !controller.isBeingDismissed,
+              let view = controller.view else {
+            return false
+        }
+        if !requireWindow {
+            return !view.isHidden && view.alpha > 0.01
+        }
+        guard let window = view.window, !window.isHidden else {
+            return false
+        }
+        var current: UIView? = view
+        while let candidate = current {
+            if candidate.isHidden || candidate.alpha <= 0.01 {
+                return false
+            }
+            if candidate === window {
+                return true
+            }
+            current = candidate.superview
+        }
+        return false
+    }
+
+    private static func isStandardContainer(_ controller: UIViewController) -> Bool {
+#if !os(tvOS)
+        if controller is UIPageViewController {
+            return true
+        }
+#endif
+        return controller is UINavigationController ||
+            controller is UITabBarController ||
+            controller is UISplitViewController
+    }
+
+    private static func isVisibleNonStandardDescendant(
+        _ child: UIViewController,
+        of ancestor: UIViewController,
+        requireWindow: Bool = true
+    ) -> Bool {
+        guard !isStandardContainer(ancestor),
+              isControllerVisible(child, requireWindow: requireWindow) else {
+            return false
+        }
+        var current = child.parent
+        var depth = 0
+        while let candidate = current, depth < 32 {
+            depth += 1
+            if candidate === ancestor {
+                return true
+            }
+            if isStandardContainer(candidate) {
+                return false
+            }
+            current = candidate.parent
+        }
+        return false
+    }
+
     private static func topVisibleLeaf(
         from root: UIViewController,
-        followPresented: Bool = true
+        followPresented: Bool = true,
+        skipAlerts: Bool = false
     ) -> UIViewController? {
         var current: UIViewController = root
         var depth = 0
@@ -442,15 +686,24 @@ internal final class MPScreenViewIdManager {
             depth += 1
             if followPresented,
                let presented = current.presentedViewController,
-               !presented.isBeingDismissed {
+               !presented.isBeingDismissed,
+               !skipAlerts || !(presented is UIAlertController) {
                 current = presented
                 continue
             }
-            if let nav = current as? UINavigationController,
-               let visible = followPresented ? (nav.visibleViewController ?? nav.topViewController) : nav.topViewController {
-                if visible === current { break }
-                current = visible
-                continue
+            if let nav = current as? UINavigationController {
+                let visible: UIViewController?
+                if followPresented,
+                   let candidate = nav.visibleViewController,
+                   !skipAlerts || !(candidate is UIAlertController) {
+                    visible = candidate
+                } else {
+                    visible = nav.topViewController
+                }
+                if let visible, visible !== current {
+                    current = visible
+                    continue
+                }
             }
             if let tab = current as? UITabBarController,
                let selected = tab.selectedViewController {
@@ -459,11 +712,25 @@ internal final class MPScreenViewIdManager {
                 continue
             }
             if let split = current as? UISplitViewController {
-                if split.viewControllers.count > 1 && !split.isCollapsed {
+                let children = split.viewControllers
+                if children.count > 1 && !split.isCollapsed {
                     return nil
                 }
-                if let last = split.viewControllers.last {
-                    if last === current { break }
+                var visibleChild: UIViewController?
+                var idx = children.count - 1
+                while idx >= 0 {
+                    let candidate = children[idx]
+                    if candidate !== current && isControllerVisible(candidate) {
+                        visibleChild = candidate
+                        break
+                    }
+                    idx -= 1
+                }
+                if let visibleChild {
+                    current = visibleChild
+                    continue
+                }
+                if let last = children.last, last !== current {
                     current = last
                     continue
                 }

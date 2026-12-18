@@ -14,6 +14,7 @@
 #import "SettingsProvider.h"
 #import "Executor.h"
 #import "MPConvertJS.h"
+#import "MPAutoScreenTracker.h"
 #import "MPUserDefaultsConnector.h"
 #import "MPPersistenceUtilities.h"
 #import "MPRokt+MParticlePrivate.h"
@@ -1080,8 +1081,67 @@ MPLog* logger;
     return [self.stateMachine resolvePlacementScreenViewIdWithCallerId:callerId];
 }
 
+typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
+    MPScreenLoggingOriginNativeManual = 0,
+    MPScreenLoggingOriginAutomatic = 1,
+    MPScreenLoggingOriginBridge = 2,
+    MPScreenLoggingOriginWrapper = 3,
+    MPScreenLoggingOriginSwiftUIClaim = 4
+};
+
 - (void)logScreenEvent:(MPEvent *)event {
+    [self mp_logScreenEvent:event origin:MPScreenLoggingOriginNativeManual controller:nil scene:nil completion:nil];
+}
+
+- (void)mp_logAutomaticScreen:(NSString *)screenName
+                   attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                   completion:(nullable void (^)(BOOL))completion {
+    [self mp_logAutomaticScreen:screenName attributes:attributes controller:nil scene:nil completion:completion];
+}
+
+- (void)mp_logAutomaticScreen:(NSString *)screenName
+                   attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                   controller:(nullable UIViewController *)controller
+                        scene:(nullable UIWindowScene *)scene
+                   completion:(nullable void (^)(BOOL))completion {
+    if (screenName.length == 0) {
+        if (completion) {
+            completion(NO);
+        }
+        return;
+    }
+    MPEvent *event = [[MPEvent alloc] initWithName:screenName type:MPEventTypeNavigation];
+    NSMutableDictionary<NSString *, id> *merged = attributes ? [attributes mutableCopy] : [NSMutableDictionary dictionary];
+    merged[@"is_auto_page_view"] = @"true";
+    event.customAttributes = [merged copy];
+    event.shouldUploadEvent = YES;
+    [self mp_logScreenEvent:event
+                     origin:MPScreenLoggingOriginAutomatic
+                 controller:controller
+                      scene:scene
+                 completion:completion];
+}
+
+- (void)mp_claimSwiftUIScreen:(NSString *)screenName attributes:(nullable NSDictionary<NSString *, id> *)attributes {
+    if (screenName.length == 0) {
+        return;
+    }
+    [[MPAutoScreenTracker shared] claimSwiftUIScreenWithName:screenName controller:nil scene:nil];
+    MPEvent *event = [[MPEvent alloc] initWithName:screenName type:MPEventTypeNavigation];
+    event.customAttributes = attributes;
+    event.shouldUploadEvent = YES;
+    [self mp_logScreenEvent:event origin:MPScreenLoggingOriginSwiftUIClaim controller:nil scene:nil completion:nil];
+}
+
+- (void)mp_logScreenEvent:(MPEvent *)event
+                   origin:(MPScreenLoggingOrigin)origin
+               controller:(nullable UIViewController *)controller
+                    scene:(nullable UIWindowScene *)scene
+               completion:(nullable void (^)(BOOL))completion {
     [self.rokt logRoktApiDiagnostic:@"LOG_SCREEN"];
+    if (event != nil && origin == MPScreenLoggingOriginNativeManual && !self.stateMachine.optOut) {
+        [self.stateMachine recordNativeManualScreenLogging];
+    }
     if (event != nil) {
         event.messageType = MPMessageTypeScreenView;
         [event endTiming];
@@ -1097,7 +1157,13 @@ MPLog* logger;
     if (eventSnapshot.shouldUploadEvent && !self.stateMachine.optOut) {
         id rawCallerId = eventSnapshot.customAttributes[@"screen_view_id"];
         NSString *callerId = [rawCallerId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerId copy] : nil;
-        capturedScreenViewId = [self.stateMachine mintOrAdoptScreenViewIdWithCallerId:callerId];
+        if (controller != nil) {
+            capturedScreenViewId = [self.stateMachine mintOrAdoptScreenViewIdWithCallerId:callerId
+                                                                               controller:controller
+                                                                                    scene:scene];
+        } else {
+            capturedScreenViewId = [self.stateMachine mintOrAdoptScreenViewIdWithCallerId:callerId];
+        }
     } else if (eventSnapshot != nil && !eventSnapshot.shouldUploadEvent) {
         [self.stateMachine clearScreenViewIdForNonUploadedScreen];
     }
@@ -1109,6 +1175,9 @@ MPLog* logger;
                                 [self.backendController.eventSet removeObject:event];
                             }
                             [self logScreenCallback:loggedEvent execStatus:execStatus];
+                            if (completion) {
+                                completion(execStatus == MPExecStatusSuccess);
+                            }
                         }];
     }];
 }
@@ -1897,7 +1966,7 @@ MPLog* logger;
                             }
                         }
                     }
-                    [self logScreenEvent:event];
+                    [self mp_logScreenEvent:event origin:MPScreenLoggingOriginBridge controller:nil scene:nil completion:nil];
                 }
             }
                 break;
