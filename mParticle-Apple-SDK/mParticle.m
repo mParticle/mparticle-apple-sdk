@@ -483,8 +483,18 @@ MPLog* logger;
     
     if (deferredKitConfiguration != nil && [deferredKitConfiguration isKindOfClass:[NSArray class]]) {
         MPILogDebug(@"Processing deferred kit configuration with %lu kit(s)", (unsigned long)deferredKitConfiguration.count);
+        NSArray *preparedConfigurations = nil;
+        if (![NSThread isMainThread] &&
+            [self.kitContainer respondsToSelector:@selector(prepareKitConfigurations:)]) {
+            preparedConfigurations = [self.kitContainer prepareKitConfigurations:deferredKitConfiguration];
+        }
         [executor executeOnMain: ^{
-            [self.kitContainer configureKits:deferredKitConfiguration];
+            if ([self.kitContainer respondsToSelector:@selector(configureKits:preparedConfigurations:)]) {
+                [self.kitContainer configureKits:deferredKitConfiguration
+                          preparedConfigurations:preparedConfigurations];
+            } else {
+                [self.kitContainer configureKits:deferredKitConfiguration];
+            }
             self.deferredKitConfiguration_PRIVATE = nil;
         }];
     } else {

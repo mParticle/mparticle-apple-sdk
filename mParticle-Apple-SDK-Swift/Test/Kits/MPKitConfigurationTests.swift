@@ -201,4 +201,31 @@ final class MPKitConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration?.configuredMessageTypeProjections?.count, 20)
         XCTAssertEqual(configuration?.defaultProjections?.count, 20)
     }
+
+    func testConfigurationHashMatchesMPIHasherForASCIIAndNonASCII() throws {
+        let hasher = MPIHasher(logger: MPLog(logLevel: .none))
+        let samples: [[String: Any]] = [
+            ["id": 42, "as": ["AppKey": "MixedCaseValue123"]],
+            [
+                "id": 80,
+                "as": ["nested": ["Alpha": "Beta", "Flag": true]],
+                "hs": ["ea": ["12345": 0, "67890": 1]]
+            ],
+            ["id": 99, "as": ["label": "Café ÜBER 東京", "key": "VALUE"]]
+        ]
+
+        XCTAssertEqual(MPKitConfiguration.configurationHash(from: Data(), hasher: hasher), NSNumber(value: 0))
+
+        for sample in samples {
+            let data = try JSONSerialization.data(withJSONObject: sample, options: .sortedKeys)
+            let expected = MPKitConfiguration.hashNumber(
+                from: hasher.hashString(String(data: data, encoding: .utf8) ?? "")
+            )
+            let actual = MPKitConfiguration.configurationHash(from: data, hasher: hasher)
+            XCTAssertEqual(actual, expected)
+
+            let parsed = parse(sample)
+            XCTAssertEqual(parsed?.configurationHash, expected)
+        }
+    }
 }

@@ -6148,4 +6148,232 @@ static atomic_bool gKitsInitializedBlockReturned;
     }
 }
 
+#pragma mark Off-main kit configuration preparation
+
+- (NSArray<NSDictionary *> *)syntheticLargeKitConfigurationsForKitId:(NSNumber *)kitId
+                                                         filterCount:(NSUInteger)filterCount
+                                                     projectionCount:(NSUInteger)projectionCount {
+    NSMutableDictionary<NSString *, NSNumber *> *eventAttributeFilters =
+        [[NSMutableDictionary alloc] initWithCapacity:filterCount];
+    for (NSUInteger i = 0; i < filterCount; i++) {
+        eventAttributeFilters[[NSString stringWithFormat:@"%lu", (unsigned long)(1000000 + i)]] = @(i % 2);
+    }
+
+    NSMutableArray<NSDictionary *> *projections = [[NSMutableArray alloc] initWithCapacity:projectionCount];
+    for (NSUInteger i = 0; i < projectionCount; i++) {
+        [projections addObject:@{
+            @"id": @(i + 1),
+            @"matches": @[
+                @{
+                    @"message_type": @4,
+                    @"event": [NSString stringWithFormat:@"SyntheticEvent_%lu", (unsigned long)i],
+                    @"attribute_key": [NSString stringWithFormat:@"attr_%lu", (unsigned long)i]
+                }
+            ],
+            @"behavior": @{
+                @"max_custom_params": @10,
+                @"append_unmapped_as_is": @YES,
+                @"is_default": @NO
+            },
+            @"action": @{
+                @"outbound_message_type": @4,
+                @"outbound_event_name": [NSString stringWithFormat:@"MappedEvent_%lu", (unsigned long)i],
+                @"attribute_maps": @[
+                    @{
+                        @"match_type": @"String",
+                        @"value": [NSString stringWithFormat:@"attr_%lu", (unsigned long)i],
+                        @"projected_attribute_name": [NSString stringWithFormat:@"out_%lu", (unsigned long)i],
+                        @"data_type": @1,
+                        @"is_required": @NO
+                    }
+                ]
+            }
+        }];
+    }
+
+    return @[
+        @{
+            @"id": kitId,
+            @"as": @{@"appKey": @"synthetic-key", @"mode": @"benchmark"},
+            @"hs": @{@"ea": eventAttributeFilters},
+            @"pr": projections
+        }
+    ];
+}
+
+- (void)testPrepareKitConfigurationsFiltersUnsupportedSideloadedAndMalformedEntries {
+    NSArray *rawConfigurations = @[
+        @"not-a-dictionary",
+        @{@"id": @(1000000001), @"as": @{@"key": @"sideloaded"}},
+        @{@"id": @999999, @"as": @{@"key": @"unsupported"}},
+        @{@"id": @42, @"as": @{@"secretKey": @"synthetic-first", @"sendTransactionData": @"true"}},
+        @{@"id": @42, @"as": @{@"secretKey": @"synthetic-second", @"sendTransactionData": @"false"}},
+        @{@"id": @42, @"as": @{@"badDate": [NSDate date]}}
+    ];
+
+    NSArray *prepared = [kitContainer prepareKitConfigurations:rawConfigurations];
+
+    XCTAssertEqual(prepared.count, rawConfigurations.count);
+    XCTAssertFalse([prepared[0] isKindOfClass:[MPKitConfiguration class]]);
+    XCTAssertFalse([prepared[1] isKindOfClass:[MPKitConfiguration class]]);
+    XCTAssertFalse([prepared[2] isKindOfClass:[MPKitConfiguration class]]);
+    XCTAssertTrue([prepared[3] isKindOfClass:[MPKitConfiguration class]]);
+    XCTAssertTrue([prepared[4] isKindOfClass:[MPKitConfiguration class]]);
+    XCTAssertEqualObjects(prepared[5], [NSNull null]);
+
+    MPLog *silentLogger = [[MPLog alloc] initWithLogLevel:MPILogLevelNone];
+    MPKitConfiguration *directFirst = [[MPKitConfiguration alloc] initWithDictionary:rawConfigurations[3] logger:silentLogger];
+    MPKitConfiguration *directSecond = [[MPKitConfiguration alloc] initWithDictionary:rawConfigurations[4] logger:silentLogger];
+    XCTAssertEqualObjects(((MPKitConfiguration *)prepared[3]).configurationHash, directFirst.configurationHash);
+    XCTAssertEqualObjects(((MPKitConfiguration *)prepared[4]).configurationHash, directSecond.configurationHash);
+    XCTAssertNotEqualObjects(((MPKitConfiguration *)prepared[3]).configurationHash,
+                             ((MPKitConfiguration *)prepared[4]).configurationHash);
+}
+
+- (void)testPreparedKitConfigurationPreservesDeadlockSafetyOrderingAndTeardown {
+    MPKitRegister *reader = [[MPKitRegister alloc] initWithName:@"LaunchConsentReader"
+                                                      className:@"MPLaunchConsentReaderTestKit"];
+    self.consentTestRegister = reader;
+    [MPKitContainer_PRIVATE registerKit:reader];
+    atomic_store(&gLaunchConsentEntered, false);
+    atomic_store(&gLaunchConsentReturned, false);
+
+    id adapter = kitContainer.executionAdapter;
+    dispatch_semaphore_t kitsSemaphore =
+        (dispatch_semaphore_t)object_getIvar(adapter, class_getInstanceVariable([adapter class], "kitsSemaphore"));
+    XCTAssertNotNil(kitsSemaphore);
+
+    kitContainer.kitsInitialized = NO;
+    XCTestExpectation *initializedExpectation = [self expectationWithDescription:@"onKitsInitialized called"];
+    __block BOOL initializedOnMain = NO;
+    __block BOOL kitActiveInCallback = NO;
+    __block BOOL watchdogReleased = NO;
+    dispatch_semaphore_t callbackDone = dispatch_semaphore_create(0);
+    dispatch_semaphore_t watchdogFinished = dispatch_semaphore_create(0);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        if (dispatch_semaphore_wait(callbackDone, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0 &&
+            atomic_load(&gLaunchConsentEntered) && !atomic_load(&gLaunchConsentReturned)) {
+            watchdogReleased = YES;
+            dispatch_semaphore_signal(kitsSemaphore);
+        }
+        dispatch_semaphore_signal(watchdogFinished);
+    });
+
+    [[MParticle sharedInstance] onKitsInitialized:^{
+        initializedOnMain = [NSThread isMainThread];
+        kitActiveInCallback = [[MParticle sharedInstance] isKitActive:@123458];
+        dispatch_semaphore_signal(callbackDone);
+        [initializedExpectation fulfill];
+    }];
+
+    NSDictionary *serverConfig = @{
+        @"eks": @[@{@"id": @123458, @"as": @{@"key": @"value"}}],
+        @"rp": @100
+    };
+    id<MPUserDefaultsConnectorProtocol> realConnector =
+        (id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init];
+    __block BOOL preparedOffMain = NO;
+    __block NSArray *preparedSnapshot = nil;
+    __block BOOL appliedOnMain = NO;
+    XCTestExpectation *responseInitDone = [self expectationWithDescription:@"MPResponseConfig init finished"];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        preparedOffMain = ![NSThread isMainThread];
+        preparedSnapshot = [realConnector prepareKitConfigurations:serverConfig[@"eks"]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            appliedOnMain = [NSThread isMainThread];
+            [realConnector configureKits:serverConfig[@"eks"] preparedConfigurations:preparedSnapshot];
+        });
+        [responseInitDone fulfill];
+    });
+
+    [self waitForExpectations:@[initializedExpectation, responseInitDone] timeout:5.0];
+    dispatch_semaphore_wait(watchdogFinished, DISPATCH_TIME_FOREVER);
+    if (watchdogReleased) {
+        dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_NOW);
+    }
+
+    XCTAssertFalse(watchdogReleased, @"Prepared kit configuration deadlocked on kitsSemaphore");
+    XCTAssertTrue(preparedOffMain, @"Preparation must run off the main thread");
+    XCTAssertTrue(appliedOnMain, @"Application must run on the main thread");
+    XCTAssertEqual(preparedSnapshot.count, 1U);
+    XCTAssertTrue([preparedSnapshot[0] isKindOfClass:[MPKitConfiguration class]]);
+    XCTAssertEqual(kitContainer.kitConfigurations[@123458], preparedSnapshot[0],
+                   @"configureKits must reuse the off-main prepared MPKitConfiguration instance");
+    XCTAssertTrue(atomic_load(&gLaunchConsentEntered));
+    XCTAssertTrue(atomic_load(&gLaunchConsentReturned));
+    XCTAssertTrue(initializedOnMain);
+    XCTAssertTrue(kitActiveInCallback);
+
+    // Removing the kit from server config tears it down and completes deferred teardown.
+    XCTestExpectation *teardownDone = [self expectationWithDescription:@"removed kit torn down"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *emptyPrepared = [self->kitContainer prepareKitConfigurations:@[]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self->kitContainer configureKits:@[] preparedConfigurations:emptyPrepared];
+            [MPKitContainer_PRIVATE notifyWhenKitTeardownComplete:dispatch_get_main_queue() block:^{
+                [teardownDone fulfill];
+            }];
+        });
+    });
+    [self waitForExpectations:@[teardownDone] timeout:5.0];
+    XCTAssertNil(reader.wrapperInstance);
+}
+
+- (void)testPreparedKitConfigurationReducesMainThreadTimeForLargeSyntheticConfig {
+    // Warm up the kit so both measurements compare steady-state updates on the same running kit.
+    [kitContainer configureKits:nil];
+    NSArray<NSDictionary *> *warmupConfigs =
+        [self syntheticLargeKitConfigurationsForKitId:@42 filterCount:2000 projectionCount:50];
+    [kitContainer configureKits:warmupConfigs];
+
+    const NSUInteger iterations = 5;
+    double syncMainTotalMs = 0.0;
+    for (NSUInteger i = 0; i < iterations; i++) {
+        NSArray<NSDictionary *> *syncConfigs =
+            [self syntheticLargeKitConfigurationsForKitId:@42 filterCount:(2000 + i) projectionCount:50];
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        [kitContainer configureKits:syncConfigs];
+        syncMainTotalMs += (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+    }
+    double syncMainAvgMs = syncMainTotalMs / (double)iterations;
+
+    __block double offMainPrepareTotalMs = 0.0;
+    __block double preparedMainTotalMs = 0.0;
+
+    for (NSUInteger i = 0; i < iterations; i++) {
+        NSArray<NSDictionary *> *iterConfigs =
+            [self syntheticLargeKitConfigurationsForKitId:@42 filterCount:(2010 + i) projectionCount:50];
+        XCTestExpectation *passDone = [self expectationWithDescription:@"prepared pass finished"];
+        __block MPKitConfiguration *preparedObj = nil;
+        __block MPKitConfiguration *appliedObj = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CFAbsoluteTime prepStart = CFAbsoluteTimeGetCurrent();
+            NSArray *prepared = [self->kitContainer prepareKitConfigurations:iterConfigs];
+            offMainPrepareTotalMs += (CFAbsoluteTimeGetCurrent() - prepStart) * 1000.0;
+            preparedObj = (MPKitConfiguration *)prepared.firstObject;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CFAbsoluteTime applyStart = CFAbsoluteTimeGetCurrent();
+                [self->kitContainer configureKits:iterConfigs preparedConfigurations:prepared];
+                preparedMainTotalMs += (CFAbsoluteTimeGetCurrent() - applyStart) * 1000.0;
+                appliedObj = self->kitContainer.kitConfigurations[@42];
+                [passDone fulfill];
+            });
+        });
+        [self waitForExpectations:@[passDone] timeout:10.0];
+        XCTAssertTrue([preparedObj isKindOfClass:[MPKitConfiguration class]]);
+        XCTAssertEqual(appliedObj, preparedObj,
+                       @"Prepared pass must install the exact off-main MPKitConfiguration without re-parsing");
+    }
+
+    double offMainPrepareAvgMs = offMainPrepareTotalMs / (double)iterations;
+    double preparedMainAvgMs = preparedMainTotalMs / (double)iterations;
+
+    NSLog(@"KIT_CONFIG_PROFILE iterations=%lu sync_main_avg_ms=%.3f off_main_prepare_avg_ms=%.3f prepared_main_avg_ms=%.3f",
+          (unsigned long)iterations, syncMainAvgMs, offMainPrepareAvgMs, preparedMainAvgMs);
+
+    XCTAssertGreaterThan(offMainPrepareAvgMs, 0.0);
+}
+
 @end

@@ -17,6 +17,11 @@ public protocol MPUserDefaultsConnectorProtocol {
     var deferredKitConfiguration: [[AnyHashable: Any]]? { get set }
 
     func configureKits(_ kitConfigurations: [[AnyHashable: Any]]?)
+    @objc optional func prepareKitConfigurations(_ kitConfigurations: [[AnyHashable: Any]]?) -> [Any]?
+    @objc optional func configureKits(
+        _ kitConfigurations: [[AnyHashable: Any]]?,
+        preparedConfigurations: [Any]?
+    )
     func configureCustomModules(_ customModuleSettings: [[AnyHashable: Any]]?)
     func configureRampPercentage(_ rampPercentage: NSNumber?)
     func configureTriggers(_ triggerDictionary: [AnyHashable: Any]?)
@@ -215,9 +220,24 @@ public class RemoteConfig: NSObject {
 
                 let shouldDefer = hasConsentFilters && !hasInitialIdentity
                 if !shouldDefer {
-                    connector.logger.debug("MPResponseConfig - dispatching configureKits to main queue (immediate)")
-                    DispatchQueue.main.async {
-                        self.connector.configureKits(config[RemoteConfig.kMPRemoteConfigKitsKey] as? [[AnyHashable: Any]])
+                    let rawKitConfigurations = config[RemoteConfig.kMPRemoteConfigKitsKey] as? [[AnyHashable: Any]]
+                    if Thread.isMainThread {
+                        connector.logger.debug("MPResponseConfig - dispatching configureKits to main queue (immediate)")
+                        DispatchQueue.main.async {
+                            self.connector.configureKits(rawKitConfigurations)
+                        }
+                    } else {
+                        let preparedConfigurations = connector.prepareKitConfigurations?(rawKitConfigurations) ?? nil
+                        let mode = preparedConfigurations != nil ? "prepared off main" : "immediate"
+                        connector.logger.debug("MPResponseConfig - dispatching configureKits to main queue (\(mode))")
+                        DispatchQueue.main.async {
+                            if self.connector.configureKits?(
+                                rawKitConfigurations,
+                                preparedConfigurations: preparedConfigurations
+                            ) == nil {
+                                self.connector.configureKits(rawKitConfigurations)
+                            }
+                        }
                     }
                 } else {
                     connector.logger

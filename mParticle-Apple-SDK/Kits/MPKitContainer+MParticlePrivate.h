@@ -31,7 +31,10 @@
 /// Whether a call queued before kits initialized has not yet been handed on by the replay.
 - (BOOL)hasUnreplayedForwards;
 - (nullable NSArray<NSNumber *> *)configuredKitsRegistry;
+- (nullable NSArray *)prepareKitConfigurations:(nullable NSArray<NSDictionary *> *)kitsConfiguration;
 - (void)configureKits:(nullable NSArray<NSDictionary *> *)kitsConfiguration;
+- (void)configureKits:(nullable NSArray<NSDictionary *> *)kitsConfiguration
+preparedConfigurations:(nullable NSArray *)preparedConfigurations;
 - (nullable NSArray<NSNumber *> *)supportedKits;
 - (void)initializeKits;
 - (void)forwardCommerceEventCall:(nonnull MPCommerceEvent *)commerceEvent;

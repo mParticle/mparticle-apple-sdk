@@ -160,6 +160,48 @@ class MPResponseConfigTests: XCTestCase {
         XCTAssertNil(connector.deferredKitConfiguration)
     }
 
+    func testOffMainResponseConfigPreparesKitsOffMainAndAppliesOnMain() {
+        let preparedExpectation = expectation(description: "prepareKitConfigurations called off main")
+        let configuredExpectation = expectation(description: "configureKits called on main")
+        var prepareWasOffMain = false
+        var configureWasOnMain = false
+        var receivedRawCount = 0
+        var receivedPreparedCount = 0
+
+        connector.userIdValue = 1
+        connector.prepareKitConfigurationsHandler = { kits in
+            prepareWasOffMain = !Thread.isMainThread
+            preparedExpectation.fulfill()
+            return (kits ?? []).map { entry in
+                if let parsed = MPKitConfiguration(dictionary: entry, logger: MPLog(logLevel: .none)) {
+                    return parsed
+                }
+                return NSNull()
+            }
+        }
+        connector.configureKitsHandler = { rawKits, prepared in
+            configureWasOnMain = Thread.isMainThread
+            receivedRawCount = rawKits?.count ?? 0
+            receivedPreparedCount = (prepared ?? []).compactMap { $0 as? MPKitConfiguration }.count
+            configuredExpectation.fulfill()
+        }
+
+        let config = configuration(withKits: [["id": 42, "as": ["apiKey": "synthetic"]]])
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = MPResponseConfig(
+                configuration: config,
+                dataReceivedFromServer: true,
+                connector: self.connector
+            )
+        }
+
+        wait(for: [preparedExpectation, configuredExpectation], timeout: 5.0)
+        XCTAssertTrue(prepareWasOffMain)
+        XCTAssertTrue(configureWasOnMain)
+        XCTAssertEqual(receivedRawCount, 1)
+        XCTAssertEqual(receivedPreparedCount, 1)
+    }
+
     func testResponseConfigAutoLogPageViewExactStringSemantics() {
         let localConnector = MPUserDefaultsConnectorMock()
 

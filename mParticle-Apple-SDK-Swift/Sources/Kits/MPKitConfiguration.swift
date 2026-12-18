@@ -65,7 +65,7 @@ public final class MPKitConfiguration: NSObject {
 
         let configurationData = (try? JSONSerialization.data(withJSONObject: dictionary, options: .sortedKeys)) ?? Data()
         let hasher = MPIHasher(logger: logger)
-        configurationHash = Self.hashNumber(from: hasher.hashString(String(data: configurationData, encoding: .utf8) ?? ""))
+        configurationHash = Self.configurationHash(from: configurationData, hasher: hasher)
 
         let attributeValueFilter = MPKitConfigurationParser.attributeValueFilter(from: dictionary as? [AnyHashable: Any])
         let isAttributeValueFilterActive = attributeValueFilter.isActive
@@ -135,6 +135,29 @@ public final class MPKitConfiguration: NSObject {
     /// reads an empty string as 0, where `Int32(_:)` would return nil.
     static func hashNumber(from hashString: String) -> NSNumber {
         NSNumber(value: (hashString as NSString).intValue)
+    }
+
+    /// Computes the same `Int32` hash as `MPIHasher.hashString` over sorted UTF-8 JSON bytes.
+    /// Uses a zero-allocation ASCII fast path when all bytes are `< 0x80`, falling back to
+    /// `MPIHasher.hashString` for non-ASCII UTF-8 so Unicode lowercasing remains identical.
+    static func configurationHash(from data: Data, hasher: MPIHasher) -> NSNumber {
+        if data.isEmpty {
+            return NSNumber(value: 0)
+        }
+        var hash: Int32 = 0
+        var isPureASCII = true
+        for byte in data {
+            if byte >= 0x80 {
+                isPureASCII = false
+                break
+            }
+            let lowered: UInt8 = (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 0x20) : byte
+            hash = ((hash << 5) &- hash) &+ Int32(lowered)
+        }
+        if isPureASCII {
+            return NSNumber(value: hash)
+        }
+        return hashNumber(from: hasher.hashString(String(data: data, encoding: .utf8) ?? ""))
     }
 
     override public func isEqual(_ object: Any?) -> Bool {

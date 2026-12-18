@@ -33,6 +33,7 @@
 @end
 
 static NSString *const kitFileExtension = @"eks";
+static NSString *const MPKitPreparedRowUnprepared = @"MPKitPreparedRowUnprepared";
 
 /// Reads a numeric field out of a server-supplied configuration. NSNumber and NSString both answer
 /// integerValue and remote configuration uses either interchangeably; nothing else does, so any
@@ -69,7 +70,10 @@ static NSInteger MPConfigurationIntegerValue(id value) {
 - (NSArray<id<MPExtensionKitProtocol>> *)activeKitsRegistryWithoutWaiting;
 - (BOOL)hasUnreplayedForwards;
 - (NSArray<NSNumber *> *)configuredKitsRegistry;
+- (NSArray *)prepareKitConfigurations:(NSArray<NSDictionary *> *)kitsConfiguration;
 - (void)configureKits:(NSArray<NSDictionary *> *)kitsConfiguration;
+- (void)configureKits:(NSArray<NSDictionary *> *)kitsConfiguration
+preparedConfigurations:(NSArray *)preparedConfigurations;
 - (NSArray<NSNumber *> *)supportedKits;
 - (void)initializeKits;
 - (void)forwardCommerceEventCall:(MPCommerceEvent *)commerceEvent;
@@ -185,8 +189,17 @@ static NSInteger MPConfigurationIntegerValue(id value) {
     return [self.mp_executionAdapter configuredKitsRegistry];
 }
 
+- (NSArray *)prepareKitConfigurations:(NSArray<NSDictionary *> *)kitsConfiguration {
+    return [self.mp_executionAdapter prepareKitConfigurations:kitsConfiguration];
+}
+
 - (void)configureKits:(NSArray<NSDictionary *> *)kitsConfiguration {
     [self.mp_executionAdapter configureKits:kitsConfiguration];
+}
+
+- (void)configureKits:(NSArray<NSDictionary *> *)kitsConfiguration
+preparedConfigurations:(NSArray *)preparedConfigurations {
+    [self.mp_executionAdapter configureKits:kitsConfiguration preparedConfigurations:preparedConfigurations];
 }
 
 - (NSArray<NSNumber *> *)supportedKits {
@@ -1779,7 +1792,66 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
                                       isDisabledKit:[_disabledKits containsObject:kitRegister.code]];
 }
 
+- (NSArray *)prepareKitConfigurations:(NSArray<NSDictionary *> *)kitConfigurations {
+    if ([MParticle sharedInstance].stateMachine.optOut) {
+        return nil;
+    }
+
+    if (MPIsNull(kitConfigurations) || kitConfigurations.count == 0) {
+        return @[];
+    }
+
+    NSSet *registeredKits = [MPKitContainer_PRIVATE registeredKits];
+    if (registeredKits.count == 0) {
+        return nil;
+    }
+
+    NSMutableSet<NSNumber *> *supportedKitSet = [[NSMutableSet alloc] initWithCapacity:registeredKits.count];
+    for (id<MPExtensionKitProtocol> kitRegister in registeredKits) {
+        if (kitRegister.code != nil) {
+            [supportedKitSet addObject:kitRegister.code];
+        }
+    }
+    if (supportedKitSet.count == 0) {
+        return nil;
+    }
+
+    NSMutableArray *prepared = [[NSMutableArray alloc] initWithCapacity:kitConfigurations.count];
+    for (id element in kitConfigurations) {
+        if (![element isKindOfClass:[NSDictionary class]]) {
+            [prepared addObject:MPKitPreparedRowUnprepared];
+            continue;
+        }
+        NSDictionary *kitConfigurationDictionary = (NSDictionary *)element;
+        NSNumber *integrationId = kitConfigurationDictionary[@"id"];
+        if (![integrationId isKindOfClass:[NSNumber class]] ||
+            MPKitIsSideloadedKitCode(integrationId) ||
+            ![supportedKitSet containsObject:integrationId]) {
+            [prepared addObject:MPKitPreparedRowUnprepared];
+            continue;
+        }
+
+        MPKitConfiguration *parsed = nil;
+        @try {
+            parsed = [[MPKitConfiguration alloc] initWithDictionary:kitConfigurationDictionary
+                                                             logger:[self sdkLogger]];
+        } @catch (NSException *exception) {
+            MPILogError(@"prepareKitConfigurations - could not parse the configuration for kit %@: %@",
+                        integrationId,
+                        exception.reason);
+        }
+        [prepared addObject:parsed ?: [NSNull null]];
+    }
+
+    return [prepared copy];
+}
+
 - (void)configureKits:(NSArray<NSDictionary *> *)kitConfigurations {
+    [self configureKits:kitConfigurations preparedConfigurations:nil];
+}
+
+- (void)configureKits:(NSArray<NSDictionary *> *)kitConfigurations
+preparedConfigurations:(NSArray *)preparedConfigurations {
     MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
     
     // An applied server response with no kit section clears server-managed kits, just like an empty list.
@@ -1808,16 +1880,24 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
     // configuration, so the element type is not guaranteed by the caller. originalConfig is
     // declared as an array of dictionaries and every consumer subscripts its elements by key, so
     // anything else is dropped once here rather than guarded at each read.
-    NSArray<NSDictionary *> *usableConfigurations =
-        [kitConfigurations filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id element, NSDictionary *bindings) {
-            return [element isKindOfClass:[NSDictionary class]];
-        }]];
+    BOOL hasAlignedPrepared = (preparedConfigurations != nil && preparedConfigurations.count == kitConfigurations.count);
+    NSMutableArray<NSDictionary *> *usableConfigurations = [[NSMutableArray alloc] initWithCapacity:kitConfigurations.count];
+    NSMutableArray *usablePrepared = hasAlignedPrepared ? [[NSMutableArray alloc] initWithCapacity:kitConfigurations.count] : nil;
+    for (NSUInteger i = 0; i < kitConfigurations.count; i++) {
+        id element = kitConfigurations[i];
+        if ([element isKindOfClass:[NSDictionary class]]) {
+            [usableConfigurations addObject:element];
+            if (usablePrepared != nil) {
+                [usablePrepared addObject:preparedConfigurations[i]];
+            }
+        }
+    }
     if (usableConfigurations.count != kitConfigurations.count) {
         MPILogError(@"configureKits - skipping %lu kit configuration(s) that are not objects",
                     (unsigned long)(kitConfigurations.count - usableConfigurations.count));
     }
 
-    self.originalConfig = usableConfigurations;
+    self.originalConfig = [usableConfigurations copy];
     
     NSPredicate *predicate;
     MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
@@ -1842,7 +1922,8 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
     }
     
     // Configure kits according to server instructions
-    for (NSDictionary *kitConfigurationDictionary in usableConfigurations) {
+    for (NSUInteger rowIndex = 0; rowIndex < usableConfigurations.count; rowIndex++) {
+        NSDictionary *kitConfigurationDictionary = usableConfigurations[rowIndex];
         MPKitConfiguration *kitConfiguration = nil;
         
         NSNumber *integrationId = kitConfigurationDictionary[@"id"];
@@ -1872,11 +1953,18 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
             predicate = [NSPredicate predicateWithFormat:@"code == %@", integrationId];
             kitRegister = [[[MPKitContainer_PRIVATE registeredKits] filteredSetUsingPredicate:predicate] anyObject];
             kitInstance = kitRegister.wrapperInstance;
-            @try {
-                kitConfiguration = [[MPKitConfiguration alloc] initWithDictionary:kitConfigurationDictionary logger:[self sdkLogger]];
-            } @catch (NSException *exception) {
-                MPILogError(@"configureKits - could not parse the configuration for kit %@: %@", integrationId, exception.reason);
-                continue;
+            id preparedEntry = usablePrepared != nil ? usablePrepared[rowIndex] : nil;
+            if ([preparedEntry isKindOfClass:[MPKitConfiguration class]]) {
+                kitConfiguration = (MPKitConfiguration *)preparedEntry;
+            } else if (preparedEntry == [NSNull null]) {
+                kitConfiguration = nil;
+            } else {
+                @try {
+                    kitConfiguration = [[MPKitConfiguration alloc] initWithDictionary:kitConfigurationDictionary logger:[self sdkLogger]];
+                } @catch (NSException *exception) {
+                    MPILogError(@"configureKits - could not parse the configuration for kit %@: %@", integrationId, exception.reason);
+                    continue;
+                }
             }
 
             // The parser rejects an entry by returning nil rather than raising, so this needs the

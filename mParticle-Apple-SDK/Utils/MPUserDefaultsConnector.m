@@ -660,9 +660,26 @@ static NSError *MPIdentityErrorWithResponse(MPIdentityHTTPErrorResponse *errorRe
     return (MPIsNumber(flag) || MPIsString(flag)) ? [flag boolValue] : NO;
 }
 
+- (NSArray *)prepareKitConfigurations:(NSArray<NSDictionary *> *)kitConfigurations {
+    @try {
+        return [MParticle.sharedInstance.kitContainer_PRIVATE prepareKitConfigurations:kitConfigurations];
+    } @catch (NSException *exception) {
+        MPILogError(@"Failed to prepare remote configuration section 'kits': %@", exception.reason);
+        return nil;
+    }
+}
+
 - (void)configureKits:(NSArray<NSDictionary *> *)kitConfigurations {
     [self applyConfigurationSection:@"kits" usingBlock:^{
         [MParticle.sharedInstance.kitContainer_PRIVATE configureKits:kitConfigurations];
+    }];
+}
+
+- (void)configureKits:(NSArray<NSDictionary *> *)kitConfigurations
+preparedConfigurations:(NSArray *)preparedConfigurations {
+    [self applyConfigurationSection:@"kits" usingBlock:^{
+        [MParticle.sharedInstance.kitContainer_PRIVATE configureKits:kitConfigurations
+                                              preparedConfigurations:preparedConfigurations];
     }];
 }
 

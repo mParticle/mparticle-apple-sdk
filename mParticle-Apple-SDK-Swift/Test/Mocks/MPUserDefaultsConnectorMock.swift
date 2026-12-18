@@ -6,7 +6,25 @@ class MPUserDefaultsConnectorMock: MPUserDefaultsConnectorProtocol {
 
     var deferredKitConfiguration: [[AnyHashable: Any]]?
 
+    var prepareKitConfigurationsHandler: (([[AnyHashable: Any]]?) -> [Any]?)?
+    var configureKitsHandler: (([[AnyHashable: Any]]?, [Any]?) -> Void)?
+
     func configureKits(_ kitConfigurations: [[AnyHashable: Any]]?) {
+        configureKitsHandler?(kitConfigurations, nil)
+    }
+
+    func prepareKitConfigurations(_ kitConfigurations: [[AnyHashable: Any]]?) -> [Any]? {
+        if let handler = prepareKitConfigurationsHandler {
+            return handler(kitConfigurations)
+        }
+        return nil
+    }
+
+    func configureKits(
+        _ kitConfigurations: [[AnyHashable: Any]]?,
+        preparedConfigurations: [Any]?
+    ) {
+        configureKitsHandler?(kitConfigurations, preparedConfigurations)
     }
 
     var configureCustomModulesCustomModuleSettingsParams: [[AnyHashable: Any]]?
