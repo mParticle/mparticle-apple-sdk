@@ -682,7 +682,7 @@ class ReleasePublishSummaryTests(unittest.TestCase):
         rows = [summary.KitSummaryRow("kit-a", "org", "repo-a", "skipped", "", "")]
         passed_md = summary.render_summary(
             rows,
-            release_tag="v9.9.1",
+            release_tag="v0.0.1",
             dry_run=True,
             stage_results=[("Preflight kit mirrors", "success"), ("Mirror & Release kits", "skipped")],
             preflight_only=True,
@@ -692,7 +692,7 @@ class ReleasePublishSummaryTests(unittest.TestCase):
 
         failed_md = summary.render_summary(
             rows,
-            release_tag="v9.9.1",
+            release_tag="v0.0.1",
             dry_run=True,
             stage_results=[("Preflight kit mirrors", "failure"), ("Mirror & Release kits", "skipped")],
             preflight_only=True,
