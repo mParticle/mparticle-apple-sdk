@@ -211,7 +211,14 @@ public final class MPRoktKitImplementation: NSObject {
     private static var workspaceEpoch: UInt64 = 0
     private static var attributeEpoch: UInt64 = 0
     private static var layoutSessionInvalidationHandler: (() -> Void)?
+    private static var layoutWorkspaceStopHandler: ((ClosedRange<UInt64>) -> Void)?
     private static var didRegisterGlobalEvents = false
+    private var ownedWorkspaceEpochRange: ClosedRange<UInt64>?
+    // The session id the app last handed to the kit. A refreshed token for the same id is not a new
+    // session, so it must not invalidate layouts that are already on screen.
+    private let requestedSessionIDLock = NSLock()
+    private var requestedSessionID: String?
+    private var hasRequestedSessionID = false
 
     @objc public var configuration: [AnyHashable: Any]? {
         didSet {
@@ -262,6 +269,27 @@ public final class MPRoktKitImplementation: NSObject {
     private var placementNoTargetingByUserID: [NSNumber: Bool] = [:]
     // The `$NoTargeting` state the kit last asked core to write, per MPID, from any sync.
     private var requestedNoTargetingTagByUserID: [NSNumber: Bool] = [:]
+    private struct AbsorbedLayoutIdentify {
+        let token: UInt64
+        let previousUserID: Int64?
+        let previousGeneration: UInt64
+        let email: String?
+        let hashedEmail: String?
+        let expectedIdentities: [NSNumber: String]
+        var identifiedUserID: Int64?
+        var targetGeneration: UInt64?
+        var completed: Bool
+        var pendingCount: UInt
+    }
+
+    // Tracks the active user for SwiftUI layout invalidation tokens so external user switches,
+    // logouts, and known-account switches invalidate mounted layouts while an anonymous layout's
+    // own mismatched-email identify does not tear down that layout.
+    private var hasObservedLayoutUserID = false
+    private var lastObservedLayoutUserID: Int64?
+    private var layoutUserGeneration: UInt64 = 0
+    private var nextLayoutIdentifyToken: UInt64 = 0
+    private var absorbedLayoutIdentify: AbsorbedLayoutIdentify?
 
     /// Entry point used by the Objective-C shell in production.
     @objc public override convenience init() {
@@ -366,7 +394,7 @@ public final class MPRoktKitImplementation: NSObject {
               user.userId == filteredUser.userId else {
             return
         }
-        Self.advanceAttributeEpoch()
+        advanceAttributeEpochIfActive()
         var sources = Self.extractedPrivacyAttributes(Self.valuesAsStrings(user.userAttributes))
         preparationQueueLock.lock()
         let lastPlacementOptedOut = placementNoTargetingByUserID[user.userId] == true
@@ -387,7 +415,7 @@ public final class MPRoktKitImplementation: NSObject {
     /// mapping consent has no effect on the kit, so nothing is written.
     @objc public func syncNoTargetingAfterConsentChange() {
         guard !consentMappings.isEmpty else { return }
-        Self.advanceAttributeEpoch()
+        advanceAttributeEpochIfActive()
         syncNoTargetingAfterIdentityChange(currentFilteredUser(fallback: nil))
     }
 
@@ -395,7 +423,12 @@ public final class MPRoktKitImplementation: NSObject {
     @objc public func stop() {
         Self.log("Stopping Rokt Kit for workspace switch and clearing the Rokt session")
         let invalidationHandler: (() -> Void)?
+        let stopHandler: ((ClosedRange<UInt64>) -> Void)?
+        let stoppedEpochs: ClosedRange<UInt64>?
         Self.activeInstanceLock.lock()
+        stoppedEpochs = ownedWorkspaceEpochRange
+        ownedWorkspaceEpochRange = nil
+        stopHandler = stoppedEpochs == nil ? nil : Self.layoutWorkspaceStopHandler
         if Self.activeInstance === self {
             Self.activeInstance = nil
             Self.workspaceEpoch &+= 1
@@ -406,6 +439,9 @@ public final class MPRoktKitImplementation: NSObject {
         }
         Self.activeInstanceLock.unlock()
         invalidationHandler?()
+        if let stoppedEpochs {
+            stopHandler?(stoppedEpochs)
+        }
         preparationQueueLock.lock()
         preparationGeneration &+= 1
         preparationSequence &+= 1
@@ -413,6 +449,10 @@ public final class MPRoktKitImplementation: NSObject {
         privacySequenceByUserID = [:]
         placementNoTargetingByUserID = [:]
         requestedNoTargetingTagByUserID = [:]
+        hasObservedLayoutUserID = false
+        lastObservedLayoutUserID = nil
+        layoutUserGeneration = 0
+        absorbedLayoutIdentify = nil
         preparationQueue = []
         preparationInProgress = false
         roktClient.close()
@@ -600,7 +640,9 @@ public final class MPRoktKitImplementation: NSObject {
         let roktSession = RoktSession(sessionId: sessionID,
                                       sessionToken: sessionToken,
                                       expiresAt: expiresAt)
-        advanceWorkspaceEpochIfActive()
+        if recordRequestedSessionID(sessionID) {
+            advanceWorkspaceEpochIfActive()
+        }
         enqueuePreparation { [weak self] generation in
             self?.completePreparation(generation: generation) {
                 self?.roktClient.setSession(roktSession)
@@ -627,7 +669,9 @@ public final class MPRoktKitImplementation: NSObject {
 
     @objc(setSessionId:)
     public func setSessionID(_ sessionID: String) -> MPKitExecStatus {
-        advanceWorkspaceEpochIfActive()
+        if recordRequestedSessionID(sessionID) {
+            advanceWorkspaceEpochIfActive()
+        }
         enqueuePreparation { [weak self] generation in
             self?.completePreparation(generation: generation) {
                 self?.roktClient.setSessionID(sessionID)
@@ -642,6 +686,7 @@ public final class MPRoktKitImplementation: NSObject {
 
     @objc public func clearSession() -> MPKitExecStatus {
         Self.log("Rokt Kit clearing the Rokt session")
+        _ = recordRequestedSessionID(nil)
         advanceWorkspaceEpochIfActive()
         enqueuePreparation { [weak self] generation in
             self?.completePreparation(generation: generation) {
@@ -753,6 +798,7 @@ public final class MPRoktKitImplementation: NSObject {
             attributes,
             filteredUser: filteredUser,
             screenViewId: resolvedScreenViewId,
+            absorbLayoutIdentify: true,
             completion: completion
         )
     }
@@ -783,6 +829,7 @@ public final class MPRoktKitImplementation: NSObject {
         _ attributes: [String: String],
         filteredUser: FilteredMParticleUser,
         screenViewId: String? = nil,
+        absorbLayoutIdentify: Bool = false,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
         enqueuePreparation { [weak self] generation in
@@ -790,7 +837,8 @@ public final class MPRoktKitImplementation: NSObject {
             self.performAttributePreparation(
                 attributes,
                 filteredUser: filteredUser,
-                screenViewId: screenViewId
+                screenViewId: screenViewId,
+                absorbLayoutIdentify: absorbLayoutIdentify
             ) { prepared, identified in
                 self.completePreparation(generation: generation) {
                     completion(prepared, identified)
@@ -805,6 +853,7 @@ public final class MPRoktKitImplementation: NSObject {
         _ attributes: [String: String],
         filteredUser: FilteredMParticleUser,
         screenViewId: String?,
+        absorbLayoutIdentify: Bool,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
         // Never map screen_view_id onto another profile attribute; handle exact key separately.
@@ -881,6 +930,7 @@ public final class MPRoktKitImplementation: NSObject {
         confirmUser(
             attributes: attributes,
             user: identityClient.currentUser,
+            absorbLayoutIdentify: absorbLayoutIdentify,
             onIdentifyCompleted: onIdentifyCompleted,
             willIdentify: willIdentify
         ) { _, identified in
@@ -1174,6 +1224,7 @@ public final class MPRoktKitImplementation: NSObject {
     func confirmUser(
         attributes: [String: String],
         user: MParticleUser?,
+        absorbLayoutIdentify: Bool = false,
         onIdentifyCompleted: ((MParticleUser?) -> Void)? = nil,
         willIdentify: (() -> Void)? = nil,
         completion: @escaping (MParticleUser?, Bool) -> Void
@@ -1208,21 +1259,53 @@ public final class MPRoktKitImplementation: NSObject {
         }
 
         let request = user.map(MPIdentityApiRequest.init(user:)) ?? MPIdentityApiRequest()
+        var requestIdentities: [NSNumber: String] = [:]
         if let email {
             request.setIdentity(email, identityType: MPIdentity.email)
+            if !email.isEmpty {
+                requestIdentities[emailKey] = email
+            }
         }
         if let hashedEmail,
            let hashedIdentity,
            let identity = MPIdentity(rawValue: hashedIdentity.uintValue) {
             request.setIdentity(hashedEmail, identityType: identity)
+            if !hashedEmail.isEmpty {
+                requestIdentities[hashedIdentity] = hashedEmail
+            }
         }
+        let absorbedIdentifyToken = absorbLayoutIdentify
+            ? beginLayoutIdentifyTransition(
+                from: user,
+                email: email,
+                hashedEmail: hashedIdentity != nil ? hashedEmail : nil,
+                expectedIdentities: requestIdentities
+            )
+            : nil
         willIdentify?()
         identityClient.identify(request) { [weak self] result, error in
             if let error {
+                if let absorbedIdentifyToken {
+                    self?.finishLayoutIdentifyTransition(
+                        token: absorbedIdentifyToken,
+                        previousUser: nil,
+                        identifiedUserID: nil,
+                        succeeded: false
+                    )
+                }
                 Self.log("Failed to sync email from selectPlacements to user: \(error)")
                 return
             }
-            onIdentifyCompleted?(result?.user ?? self?.identityClient.currentUser)
+            let identifiedUser = result?.user ?? self?.identityClient.currentUser
+            if let absorbedIdentifyToken {
+                self?.finishLayoutIdentifyTransition(
+                    token: absorbedIdentifyToken,
+                    previousUser: result?.previousUser,
+                    identifiedUserID: identifiedUser?.userId.int64Value,
+                    succeeded: true
+                )
+            }
+            onIdentifyCompleted?(identifiedUser)
         }
         completion(user, true)
     }
@@ -1768,9 +1851,272 @@ public final class MPRoktKitImplementation: NSObject {
         }
     }
 
+    /// Invalidation token for a mounted ``MPRoktLayout`` covering the inputs preparation depends
+    /// on that `RoktLayout` cannot observe: workspace, current user (excluding an anonymous
+    /// layout's own mismatched-email identify transition), and effective privacy flags after
+    /// consent mapping.
+    public struct LayoutInvalidationToken: Hashable {
+        public let workspaceEpoch: UInt64
+        public let userGeneration: UInt64
+        public let effectivePrivacyFlags: [String: String]
+    }
+
+    private static func attributesMatchAbsorbedIdentify(
+        _ callerAttributes: [String: String],
+        absorbed: AbsorbedLayoutIdentify
+    ) -> Bool {
+        if let email = absorbed.email, callerAttributes["email"] == email {
+            return true
+        }
+        if let hashedEmail = absorbed.hashedEmail,
+           callerAttributes[Constants.emailSHA256] == hashedEmail {
+            return true
+        }
+        return false
+    }
+
+    private static func identitiesCouldMatchPendingIdentify(
+        _ identities: [NSNumber: String],
+        pending: AbsorbedLayoutIdentify
+    ) -> Bool {
+        for (identityKey, expectedValue) in pending.expectedIdentities {
+            if let actual = identities[identityKey], !actual.isEmpty, actual != expectedValue {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func previousUserMatchesAbsorbedIdentify(
+        _ user: MParticleUser?,
+        identifiedUserID: Int64,
+        expectedIdentities: [NSNumber: String]
+    ) -> Bool {
+        if !hasKnownIdentity(user) {
+            return true
+        }
+        guard user?.userId.int64Value == identifiedUserID,
+              !expectedIdentities.isEmpty,
+              let identities = user?.identities else {
+            return false
+        }
+        for (key, expectedValue) in expectedIdentities where identities[key] != expectedValue {
+            return false
+        }
+        return true
+    }
+
+    private func beginLayoutIdentifyTransition(
+        from previousUser: MParticleUser?,
+        email: String?,
+        hashedEmail: String?,
+        expectedIdentities: [NSNumber: String]
+    ) -> UInt64? {
+        guard !Self.hasKnownIdentity(previousUser) else { return nil }
+        let normalizedEmail = (email?.isEmpty == false) ? email : nil
+        let normalizedHashedEmail = (hashedEmail?.isEmpty == false) ? hashedEmail : nil
+        guard normalizedEmail != nil || normalizedHashedEmail != nil else { return nil }
+
+        let previousUserID = (previousUser?.userId ?? currentFilteredUser(fallback: nil)?.userId)?.int64Value
+        preparationQueueLock.lock()
+        defer { preparationQueueLock.unlock() }
+        if var existing = absorbedLayoutIdentify {
+            let matchesObservedUser = lastObservedLayoutUserID == previousUserID
+                || (existing.identifiedUserID != nil
+                    && lastObservedLayoutUserID == existing.identifiedUserID
+                    && existing.targetGeneration == layoutUserGeneration)
+            if existing.previousUserID == previousUserID,
+               existing.email == normalizedEmail,
+               existing.hashedEmail == normalizedHashedEmail,
+               existing.expectedIdentities == expectedIdentities,
+               matchesObservedUser {
+                existing.pendingCount &+= 1
+                absorbedLayoutIdentify = existing
+                return existing.token
+            }
+        }
+        if !hasObservedLayoutUserID {
+            hasObservedLayoutUserID = true
+            lastObservedLayoutUserID = previousUserID
+        } else if lastObservedLayoutUserID != previousUserID {
+            lastObservedLayoutUserID = previousUserID
+            layoutUserGeneration &+= 1
+            absorbedLayoutIdentify = nil
+        }
+        nextLayoutIdentifyToken &+= 1
+        let token = nextLayoutIdentifyToken
+        absorbedLayoutIdentify = AbsorbedLayoutIdentify(
+            token: token,
+            previousUserID: previousUserID,
+            previousGeneration: layoutUserGeneration,
+            email: normalizedEmail,
+            hashedEmail: normalizedHashedEmail,
+            expectedIdentities: expectedIdentities,
+            identifiedUserID: nil,
+            targetGeneration: nil,
+            completed: false,
+            pendingCount: 1
+        )
+        return token
+    }
+
+    private func finishLayoutIdentifyTransition(
+        token: UInt64,
+        previousUser: MParticleUser?,
+        identifiedUserID: Int64?,
+        succeeded: Bool
+    ) {
+        preparationQueueLock.lock()
+        defer { preparationQueueLock.unlock() }
+        guard var active = absorbedLayoutIdentify, active.token == token else { return }
+        if active.pendingCount > 0 {
+            active.pendingCount -= 1
+        }
+        guard succeeded else {
+            if active.completed || active.pendingCount > 0 {
+                absorbedLayoutIdentify = active
+            } else {
+                absorbedLayoutIdentify = nil
+            }
+            return
+        }
+        guard let identifiedUserID,
+              identifiedUserID != active.previousUserID else {
+            if active.completed || active.pendingCount > 0 {
+                absorbedLayoutIdentify = active
+            } else {
+                absorbedLayoutIdentify = nil
+            }
+            return
+        }
+        guard Self.previousUserMatchesAbsorbedIdentify(
+            previousUser,
+            identifiedUserID: identifiedUserID,
+            expectedIdentities: active.expectedIdentities
+        ) else {
+            absorbedLayoutIdentify = nil
+            return
+        }
+        if active.identifiedUserID == nil {
+            if lastObservedLayoutUserID == active.previousUserID {
+                lastObservedLayoutUserID = identifiedUserID
+                layoutUserGeneration &+= 1
+                active.identifiedUserID = identifiedUserID
+                active.targetGeneration = layoutUserGeneration
+                active.completed = true
+                absorbedLayoutIdentify = active
+            } else if lastObservedLayoutUserID == identifiedUserID,
+                      layoutUserGeneration == active.previousGeneration &+ 1 {
+                active.identifiedUserID = identifiedUserID
+                active.targetGeneration = layoutUserGeneration
+                active.completed = true
+                absorbedLayoutIdentify = active
+            } else {
+                absorbedLayoutIdentify = nil
+            }
+        } else if active.identifiedUserID == identifiedUserID,
+                  lastObservedLayoutUserID == identifiedUserID,
+                  active.targetGeneration == layoutUserGeneration {
+            active.completed = true
+            absorbedLayoutIdentify = active
+        } else {
+            absorbedLayoutIdentify = nil
+        }
+    }
+
+    private func resolvedLayoutUserGeneration(
+        for userID: Int64?,
+        currentUserIdentities: [NSNumber: String],
+        callerAttributes: [String: String]
+    ) -> UInt64 {
+        preparationQueueLock.lock()
+        defer { preparationQueueLock.unlock() }
+        if !hasObservedLayoutUserID {
+            hasObservedLayoutUserID = true
+            lastObservedLayoutUserID = userID
+            return layoutUserGeneration
+        }
+        if lastObservedLayoutUserID != userID {
+            let previousID = lastObservedLayoutUserID
+            lastObservedLayoutUserID = userID
+            layoutUserGeneration &+= 1
+            if var pending = absorbedLayoutIdentify,
+               !pending.completed,
+               pending.identifiedUserID == nil,
+               pending.previousUserID == previousID,
+               let newUserID = userID,
+               Self.identitiesCouldMatchPendingIdentify(
+                   currentUserIdentities,
+                   pending: pending
+               ) {
+                pending.identifiedUserID = newUserID
+                pending.targetGeneration = layoutUserGeneration
+                absorbedLayoutIdentify = pending
+            } else {
+                absorbedLayoutIdentify = nil
+            }
+        }
+        if let absorbed = absorbedLayoutIdentify,
+           let identifiedUserID = absorbed.identifiedUserID,
+           let targetGeneration = absorbed.targetGeneration,
+           userID == identifiedUserID,
+           layoutUserGeneration == targetGeneration,
+           Self.attributesMatchAbsorbedIdentify(callerAttributes, absorbed: absorbed) {
+            return absorbed.previousGeneration
+        }
+        return layoutUserGeneration
+    }
+
+    /// Computes the current invalidation token for a mounted ``MPRoktLayout``.
+    public static func layoutInvalidationToken(for attributes: [String: String]) -> LayoutInvalidationToken {
+        let instance: MPRoktKitImplementation?
+        let workspace: UInt64
+        activeInstanceLock.lock()
+        instance = activeInstance
+        workspace = workspaceEpoch
+        activeInstanceLock.unlock()
+
+        let filteredUser = instance?.currentFilteredUser(fallback: nil)
+        let currentUser = instance?.identityClient.currentUser
+        let userID = (currentUser?.userId ?? filteredUser?.userId)?.int64Value
+        let currentIdentities = currentUser?.identities ?? [:]
+        let userGeneration = instance?.resolvedLayoutUserGeneration(
+            for: userID,
+            currentUserIdentities: currentIdentities,
+            callerAttributes: attributes
+        ) ?? 0
+
+        let profilePrivacy = instance?.profilePrivacyAttributes(filteredUser: filteredUser) ?? [:]
+        let callerPrivacy = mappedPrivacyAttributes(attributes)
+        let consentPrivacy = instance?.consentPrivacyAttributes(filteredUser) ?? [:]
+
+        var effective = profilePrivacy
+        for (key, value) in callerPrivacy where effective[key]?.lowercased() != "true" {
+            effective[key] = value
+        }
+        effective.merge(consentPrivacy) { _, consent in consent }
+        let normalizedPrivacy = effective.mapValues { $0.lowercased() }
+
+        return LayoutInvalidationToken(
+            workspaceEpoch: workspace,
+            userGeneration: userGeneration,
+            effectivePrivacyFlags: normalizedPrivacy
+        )
+    }
+
+    /// Applies active dashboard key mapping to `attributes` (excluding `screen_view_id`) and
+    /// returns the canonical caller privacy attributes.
+    public static func mappedPrivacyAttributes(_ attributes: [String: String]) -> [String: String] {
+        var attributesWithoutScreenViewId = attributes
+        attributesWithoutScreenViewId.removeValue(forKey: Constants.screenViewId)
+        let mapped = currentActiveInstance()?.mappedAttributes(attributesWithoutScreenViewId)
+            ?? attributesWithoutScreenViewId
+        return extractedPrivacyAttributes(mapped)
+    }
+
     /// Snapshot of workspace/session epochs, current user identity, filtered profile attributes,
     /// profile-level privacy attributes, and effective filtered consent privacy attributes used
-    /// to validate SwiftUI prepared-layout cache entries and delayed refreshes.
+    /// to validate deferred SwiftUI attribute preparations.
     public struct LayoutStateSnapshot: Hashable {
         public let workspaceEpoch: UInt64
         public let attributeEpoch: UInt64
@@ -1817,11 +2163,76 @@ public final class MPRoktKitImplementation: NSObject {
         )
     }
 
+    /// The user a mounted layout's caller attributes were captured for.
+    public struct LayoutUserBinding: Equatable {
+        public let userID: Int64
+        public let hadKnownIdentity: Bool
+    }
+
+    private static let deviceIdentityTypes: Set<UInt> = [
+        MPIdentity.iosAdvertiserId.rawValue,
+        MPIdentity.iosVendorId.rawValue,
+        MPIdentity.pushToken.rawValue,
+        MPIdentity.deviceApplicationStamp.rawValue
+    ]
+
+    private static func hasKnownIdentity(_ user: MParticleUser?) -> Bool {
+        guard let identities = user?.identities else { return false }
+        return identities.contains { key, value in
+            !value.isEmpty && !deviceIdentityTypes.contains(key.uintValue)
+        }
+    }
+
+    /// Captures the current user for caller attributes passed to a layout, or `nil` with no user.
+    public static func layoutUserBinding() -> LayoutUserBinding? {
+        guard let userID = activeLayoutState().userID else { return nil }
+        let hadKnownIdentity = hasKnownIdentity(currentActiveInstance()?.identityClient.currentUser)
+        return LayoutUserBinding(userID: userID, hadKnownIdentity: hadKnownIdentity)
+    }
+
+    /// Whether caller attributes captured for `binding` may be prepared for the current user.
+    ///
+    /// When the MPID has changed, attributes carrying an email or configured hashed email are
+    /// allowed only if the current user already holds that identity (this layout's own identify, or
+    /// a login as the same person). Attributes without one are allowed only if they were captured
+    /// for a user with no known identity, so a login after an anonymous mount still prepares while a
+    /// switch between known accounts never replays the previous account's attributes.
+    public static func layoutAttributes(
+        _ attributes: [String: String],
+        mayPrepareFor binding: LayoutUserBinding,
+        currentUserID: Int64?
+    ) -> Bool {
+        guard currentUserID != binding.userID else { return true }
+        guard currentUserID != nil else { return false }
+        let instance = currentActiveInstance()
+        let identities = instance?.identityClient.currentUser?.identities ?? [:]
+        var carriesIdentity = false
+        if let email = attributes["email"], !email.isEmpty {
+            carriesIdentity = true
+            if identities[NSNumber(value: MPIdentity.email.rawValue)] == email { return true }
+        }
+        if let hashedEmail = attributes[Constants.emailSHA256], !hashedEmail.isEmpty,
+           let hashedIdentity = instance?.hashedEmailIdentityType() {
+            carriesIdentity = true
+            if identities[hashedIdentity] == hashedEmail { return true }
+        }
+        return !carriesIdentity && !binding.hadKnownIdentity
+    }
+
     /// Registers a callback invoked when the active workspace, session, or attribute epoch
-    /// advances so cached SwiftUI prepared layouts can be purged immediately.
+    /// advances.
     public static func setLayoutSessionInvalidationHandler(_ handler: (() -> Void)?) {
         activeInstanceLock.lock()
         layoutSessionInvalidationHandler = handler
+        activeInstanceLock.unlock()
+    }
+
+    /// Registers a callback invoked when a workspace stops so in-flight deferred SwiftUI
+    /// preparations belonging to that workspace's epochs can complete with `nil` instead of
+    /// remaining unanswered.
+    public static func setLayoutWorkspaceStopHandler(_ handler: ((ClosedRange<UInt64>) -> Void)?) {
+        activeInstanceLock.lock()
+        layoutWorkspaceStopHandler = handler
         activeInstanceLock.unlock()
     }
 
@@ -1831,12 +2242,28 @@ public final class MPRoktKitImplementation: NSObject {
         if Self.activeInstance === self {
             Self.workspaceEpoch &+= 1
             Self.attributeEpoch &+= 1
+            if let range = ownedWorkspaceEpochRange {
+                ownedWorkspaceEpochRange = range.lowerBound...Self.workspaceEpoch
+            } else {
+                ownedWorkspaceEpochRange = Self.workspaceEpoch...Self.workspaceEpoch
+            }
             invalidationHandler = Self.layoutSessionInvalidationHandler
         } else {
             invalidationHandler = nil
         }
         Self.activeInstanceLock.unlock()
         invalidationHandler?()
+    }
+
+    /// Records `sessionID` as the app's latest session and returns whether it differs from the
+    /// previous one. Before the app hands over any session, the widget's current id is the baseline.
+    private func recordRequestedSessionID(_ sessionID: String?) -> Bool {
+        requestedSessionIDLock.lock()
+        defer { requestedSessionIDLock.unlock() }
+        let previous = hasRequestedSessionID ? requestedSessionID : roktClient.getSessionID()
+        requestedSessionID = sessionID
+        hasRequestedSessionID = true
+        return previous != sessionID
     }
 
     private func advanceAttributeEpochIfActive() {
@@ -1852,21 +2279,13 @@ public final class MPRoktKitImplementation: NSObject {
         invalidationHandler?()
     }
 
-    private static func advanceAttributeEpoch() {
-        let invalidationHandler: (() -> Void)?
-        activeInstanceLock.lock()
-        attributeEpoch &+= 1
-        invalidationHandler = layoutSessionInvalidationHandler
-        activeInstanceLock.unlock()
-        invalidationHandler?()
-    }
-
     private static func setActiveInstance(_ instance: MPRoktKitImplementation) {
         let invalidationHandler: (() -> Void)?
         activeInstanceLock.lock()
         activeInstance = instance
         workspaceEpoch &+= 1
         attributeEpoch &+= 1
+        instance.ownedWorkspaceEpochRange = workspaceEpoch...workspaceEpoch
         invalidationHandler = layoutSessionInvalidationHandler
         activeInstanceLock.unlock()
         invalidationHandler?()

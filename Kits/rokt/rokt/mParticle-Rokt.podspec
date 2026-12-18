@@ -17,5 +17,5 @@ Pod::Spec.new do |s|
     s.ios.dependency 'RoktContracts', '~> 2.1'
     # Rokt SDK+ pins RoktPaymentExtension, which ships in lockstep with Rokt-Widget; change its
     # requirement in Kits/rokt-sdk-plus/rokt-sdk-plus-ios/RoktSDKPlus.podspec together with this one.
-    s.ios.dependency 'Rokt-Widget', '~> 5.7', '>= 5.7.0'
+    s.ios.dependency 'Rokt-Widget', '~> 5.7', '>= 5.8.0'
 end

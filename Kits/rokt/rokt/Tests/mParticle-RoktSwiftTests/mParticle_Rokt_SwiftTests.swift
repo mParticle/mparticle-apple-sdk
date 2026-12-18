@@ -64,17 +64,20 @@ private final class LayoutRoktClient: MPRoktSDKClient {
 
 private final class LayoutIdentityUser: MParticleUser {
     let testUserID: NSNumber
+    let email: String?
     var stored: [String: Any]
 
-    init(userID: NSNumber = 123, stored: [String: Any] = [:]) {
+    init(userID: NSNumber = 123, email: String? = "ada@example.com", stored: [String: Any] = [:]) {
         testUserID = userID
+        self.email = email
         self.stored = stored
         super.init()
     }
 
     override var userId: NSNumber { testUserID }
     override var identities: [NSNumber: String] {
-        [NSNumber(value: MPIdentity.email.rawValue): "ada@example.com"]
+        guard let email else { return [:] }
+        return [NSNumber(value: MPIdentity.email.rawValue): email]
     }
     override var userAttributes: [String: Any] {
         get { stored }
@@ -85,6 +88,7 @@ private final class LayoutIdentityUser: MParticleUser {
 private final class LayoutIdentityClient: MPRoktIdentityClient {
     var currentUser: MParticleUser?
     private(set) var identifyCount = 0
+    var onIdentify: ((MPIdentityApiRequest, @escaping (MPIdentityApiResult?, Error?) -> Void) -> Void)?
 
     init(currentUser: MParticleUser? = nil) {
         self.currentUser = currentUser
@@ -94,8 +98,11 @@ private final class LayoutIdentityClient: MPRoktIdentityClient {
         _ request: MPIdentityApiRequest,
         completion: @escaping (MPIdentityApiResult?, Error?) -> Void
     ) {
-        // Leave the reply pending so a second layout would identify again.
         identifyCount += 1
+        if let onIdentify {
+            onIdentify(request, completion)
+        }
+        // Otherwise leave the reply pending so a second layout would identify again.
     }
 }
 
@@ -138,16 +145,26 @@ private final class PlacementExecutionSpy {
         constructedAttributes.append(attributes)
         lock.unlock()
     }
+
+    func waitForExecution(count: Int) async -> Int {
+        await waitForExecutionCount(count)
+        return currentExecutionCount()
+    }
+
+    private func currentExecutionCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return executionCount
+    }
 }
 
 @available(iOS 15, *)
 @MainActor
 private final class LayoutRenderProbe {
-    var layouts: [Int: MPRoktLayout] = [:]
     var triggerWrites: [Bool] = []
-    var placementEventCount = 0
     var renderedReadyGeneration: Int?
     var bodyEvaluations = 0
+    var nilLayoutEvaluations = 0
     private var appearContinuation: CheckedContinuation<Int, Never>?
 
     func recordAppear(generation: Int) {
@@ -172,6 +189,9 @@ private final class LayoutRenderProbe {
 
     func recordBodyEvaluation(_ layout: MPRoktLayout) -> MPRoktLayout {
         bodyEvaluations += 1
+        if layout.roktLayout == nil {
+            nilLayoutEvaluations += 1
+        }
         return layout
     }
 }
@@ -181,38 +201,168 @@ private final class LayoutRenderProbe {
 private struct LayoutRegressionHost: View {
     @State var sdkTriggered: Bool
     let probe: LayoutRenderProbe
-    let logEventMethod: Method
 
     var body: some View {
-        let currentGeneration = sdkTriggered && probe.triggerWrites.contains(true) ? 1 : 0
-        if makeLayout(generation: currentGeneration).roktLayout != nil {
-            // Mount a marker instead of fetching a placement from the network.
-            Color.clear.id(currentGeneration).onAppear { probe.recordAppear(generation: currentGeneration) }
-        } else {
-            EmptyView()
-        }
-    }
-
-    private func makeLayout(generation: Int) -> MPRoktLayout {
-        // Only a binding refresh creates a new layout. Incidental host evaluations reuse it.
-        if let layout = probe.layouts[generation] { return layout }
         let trigger = $sdkTriggered
         let binding = Binding(get: { trigger.wrappedValue }, set: { [weak probe] value in
             guard let probe else { return }
             probe.triggerWrites.append(value)
-            // Record any extra toggles but do not let a regression loop indefinitely in the host.
             if probe.triggerWrites.count <= 2 { trigger.wrappedValue = value }
         })
-        let (layout, eventCount) = capturePlacementEvents(on: logEventMethod) {
+        let layout = probe.recordBodyEvaluation(
             MPRoktLayout(
                 sdkTriggered: binding,
                 identifier: "test_layout",
                 attributes: ["email": "fresh@example.invalid"]
             )
+        )
+        let evaluation = probe.bodyEvaluations
+        if let roktLayout = layout.roktLayout {
+            roktLayout
+                .frame(width: 1, height: 1)
+                .onAppear { probe.recordAppear(generation: evaluation) }
+        } else {
+            EmptyView()
         }
-        probe.placementEventCount += eventCount
-        probe.layouts[generation] = layout
-        return layout
+    }
+}
+
+@available(iOS 15, *)
+@MainActor
+private final class TriggerController: ObservableObject {
+    @Published var isTriggered: Bool
+
+    init(isTriggered: Bool) {
+        self.isTriggered = isTriggered
+    }
+}
+
+@available(iOS 15, *)
+@MainActor
+private final class MutableAttributesController: ObservableObject {
+    @Published var attributes: [String: String]
+
+    init(attributes: [String: String]) {
+        self.attributes = attributes
+    }
+}
+
+@available(iOS 15, *)
+@MainActor
+private struct MutableAttributesLayoutHost: View {
+    @State var sdkTriggered: Bool
+    @ObservedObject var controller: MutableAttributesController
+    let probe: LayoutRenderProbe
+    let spy: PlacementExecutionSpy
+
+    var body: some View {
+        let trigger = $sdkTriggered
+        let binding = Binding(get: { trigger.wrappedValue }, set: { [weak probe] value in
+            guard let probe else { return }
+            probe.triggerWrites.append(value)
+            if probe.triggerWrites.count <= 10 { trigger.wrappedValue = value }
+        })
+        let layout = probe.recordBodyEvaluation(
+            MPRoktLayout(
+                sdkTriggered: binding,
+                identifier: "test_layout",
+                attributes: controller.attributes,
+                onEvent: { spy.recordEvent($0) }
+            )
+        )
+        let evaluation = probe.bodyEvaluations
+        if let roktLayout = layout.roktLayout {
+            roktLayout
+                .frame(width: 1, height: 1)
+                .onAppear { probe.recordAppear(generation: evaluation) }
+        } else {
+            EmptyView()
+        }
+    }
+}
+
+@available(iOS 15, *)
+@MainActor
+private struct TriggeredLayoutHost: View {
+    @ObservedObject var trigger: TriggerController
+    let attributes: [String: String]
+    let probe: LayoutRenderProbe
+    let spy: PlacementExecutionSpy
+
+    var body: some View {
+        let binding = Binding(get: { trigger.isTriggered }, set: { [weak probe, weak trigger] value in
+            guard let probe else { return }
+            probe.triggerWrites.append(value)
+            if probe.triggerWrites.count <= 10 { trigger?.isTriggered = value }
+        })
+        let layout = probe.recordBodyEvaluation(
+            MPRoktLayout(
+                sdkTriggered: binding,
+                identifier: "test_layout",
+                attributes: attributes,
+                onEvent: { spy.recordEvent($0) }
+            )
+        )
+        let evaluation = probe.bodyEvaluations
+        if let roktLayout = layout.roktLayout {
+            roktLayout
+                .frame(width: 1, height: 1)
+                .onAppear { probe.recordAppear(generation: evaluation) }
+        } else {
+            EmptyView()
+        }
+    }
+}
+
+@available(iOS 15, *)
+@MainActor
+private struct PerRenderAttributesLayoutHost: View {
+    @State var sdkTriggered: Bool
+    @ObservedObject var signal: ReRenderSignal
+    let probe: LayoutRenderProbe
+    let spy: PlacementExecutionSpy
+    let onRequestID: (String) -> Void
+
+    var body: some View {
+        let trigger = $sdkTriggered
+        let binding = Binding(get: { trigger.wrappedValue }, set: { [weak probe] value in
+            guard let probe else { return }
+            probe.triggerWrites.append(value)
+            if probe.triggerWrites.count <= 30 { trigger.wrappedValue = value }
+        })
+        let requestID = nextRequestID()
+        let layout = probe.recordBodyEvaluation(
+            MPRoktLayout(
+                sdkTriggered: binding,
+                identifier: "test_layout",
+                attributes: [
+                    "email": "fresh@example.invalid",
+                    "requestid": requestID
+                ],
+                onEvent: { event in
+                    spy.recordEvent(event)
+                    Task { @MainActor in
+                        signal.tick += 1
+                    }
+                }
+            )
+        )
+        let evaluation = probe.bodyEvaluations
+        if let roktLayout = layout.roktLayout {
+            roktLayout
+                .frame(width: 1, height: 1)
+                .accessibilityValue("\(signal.tick)")
+                .onAppear { probe.recordAppear(generation: evaluation) }
+        } else {
+            EmptyView()
+                .accessibilityValue("\(signal.tick)")
+        }
+    }
+
+    private func nextRequestID() -> String {
+        let requestID = UUID().uuidString
+        onRequestID(requestID)
+        return requestID
     }
 }
 
@@ -344,21 +494,6 @@ private struct TwoChildLayoutHost: View {
             EmptyView()
         }
     }
-}
-
-private func capturePlacementEvents<T>(on method: Method, _ action: () -> T) -> (T, Int) {
-    var count = 0
-    let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
-        if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" { count += 1 }
-    }
-    let stub = imp_implementationWithBlock(captureEvent)
-    let original = method_setImplementation(method, stub)
-    defer {
-        method_setImplementation(method, original)
-        imp_removeBlock(stub)
-    }
-    let result = action()
-    return (result, count)
 }
 
 private func makeGDPRConsentState(_ purposes: [String: Bool]) -> MPConsentState {
@@ -695,9 +830,22 @@ struct mParticle_Rokt_SwiftTests {
         implementation.filterUserAttributes = { attributes, _ in attributes }
 
         let probe = LayoutRenderProbe()
+        var placementEventCount = 0
         let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
         let host = UIHostingController(rootView: LayoutRegressionHost(
-            sdkTriggered: initiallyTriggered, probe: probe, logEventMethod: logEvent
+            sdkTriggered: initiallyTriggered, probe: probe
         ))
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
         window.rootViewController = host
@@ -705,20 +853,17 @@ struct mParticle_Rokt_SwiftTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
 
-        let firstLayout = try #require(probe.layouts[0])
-        #expect(firstLayout.roktLayout != nil)
-
+        #expect(probe.bodyEvaluations == 1)
         let appearedGeneration = await probe.waitForAppear()
-        #expect(appearedGeneration == 0)
-        // Drain any refresh queued by the completion before checking for extra work.
+        #expect(appearedGeneration == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
 
         #expect(probe.triggerWrites.isEmpty)
-        #expect(probe.layouts.count == 1)
-        #expect(identity.identifyCount == 1)
-        #expect(probe.placementEventCount == 1)
+        #expect(probe.bodyEvaluations == 1)
+        #expect(identity.identifyCount == (initiallyTriggered ? 1 : 0))
+        #expect(placementEventCount == (initiallyTriggered ? 1 : 0))
     }
 
     @MainActor @available(iOS 15, *)
@@ -737,31 +882,66 @@ struct mParticle_Rokt_SwiftTests {
             withExtendedLifetime((owner, kitAPI)) {}
         }
 
-        var completePreparation: (() -> Void)?
-        implementation.afterPendingAttributeWrites = { completePreparation = $0 }
-        var enabled = !enabledAtCompletion
-        var triggerWrites: [Bool] = []
-        let layout = MPRoktLayout(
-            sdkTriggered: Binding(get: { enabled }, set: {
-                triggerWrites.append($0)
-                enabled = $0
-            }),
-            identifier: "test_layout",
-            attributes: identifies ? ["email": "fresh@example.invalid"] : [:]
-        )
-        #expect(layout.roktLayout == nil)
-        enabled = enabledAtCompletion
-        let finish = try #require(completePreparation)
-        completePreparation = nil
+        var pendingBarriers: [() -> Void] = []
+        implementation.afterPendingAttributeWrites = { pendingBarriers.append($0) }
+
+        var placementEventCount = 0
         let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
-        let (_, placementEventCount) = capturePlacementEvents(on: logEvent, finish)
-        #expect(layout.roktLayout != nil)
-        #expect(placementEventCount == 1)
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        let trigger = TriggerController(isTriggered: !enabledAtCompletion)
+        let host = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: trigger,
+            attributes: identifies ? ["email": "fresh@example.invalid"] : [:],
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
+
+        trigger.isTriggered = enabledAtCompletion
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        let finish = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finish()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        // Placement execution can land a few main-queue turns after preparation completes.
+        if enabledAtCompletion {
+            await spy.waitForExecutionCount(1)
+        }
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(placementEventCount == (enabledAtCompletion ? 1 : 0))
+        #expect(spy.executionCount == (enabledAtCompletion ? 1 : 0))
         #expect(identity.identifyCount == (identifies ? 1 : 0))
-        #expect(triggerWrites == (enabledAtCompletion ? [false, true] : []))
     }
 
     @MainActor @available(iOS 15, *)
@@ -787,9 +967,15 @@ struct mParticle_Rokt_SwiftTests {
 
         let probe = LayoutRenderProbe()
         let spy = PlacementExecutionSpy()
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
-            spy.recordConstruction(attributes: attributes)
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
         }
         var pendingBarriers: [() -> Void] = []
         implementation.filterUserAttributes = { _, _ in nil }
@@ -822,47 +1008,342 @@ struct mParticle_Rokt_SwiftTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
 
+        let appearedGeneration = await probe.waitForAppear()
+        #expect(appearedGeneration == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
-        #expect(probe.renderedReadyGeneration == nil)
         #expect(spy.executionCount == 0)
         #expect(spy.constructedAttributes.isEmpty)
         #expect(probe.triggerWrites.isEmpty)
-        #expect(pendingBarriers.count == 1)
-
-        let finish = try #require(pendingBarriers.first)
-        pendingBarriers.removeFirst()
-        finish()
 
         if initiallyTriggered {
-            let appearedGeneration = await probe.waitForAppear()
-            #expect(appearedGeneration >= 2)
+            #expect(pendingBarriers.count == 1)
+            let finish = try #require(pendingBarriers.first)
+            pendingBarriers.removeFirst()
+            finish()
+
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.async { continuation.resume() }
             }
-            #expect(pendingBarriers.isEmpty)
-            #expect(probe.bodyEvaluations >= 2 && probe.bodyEvaluations <= 3)
-            #expect(probe.triggerWrites == [false, true])
-            #expect(identity.identifyCount == 1)
-            #expect(placementEventCount == 1)
+            // Placement execution can land a few main-queue turns after preparation completes.
             await spy.waitForExecutionCount(1)
-            #expect(spy.executionCount == 1)
-            #expect(spy.constructedAttributes.last?["firstname"] == "Ada")
-            #expect(spy.constructedAttributes.last?["email"] == "fresh@example.invalid")
-            #expect(spy.constructedAttributes.last?["mpid"] == "123")
-        } else {
-            await withCheckedContinuation { continuation in
-                DispatchQueue.main.async { continuation.resume() }
-            }
             #expect(pendingBarriers.isEmpty)
             #expect(probe.bodyEvaluations == 1)
             #expect(probe.triggerWrites.isEmpty)
             #expect(identity.identifyCount == 1)
             #expect(placementEventCount == 1)
+            #expect(spy.executionCount == 1)
+            #expect(spy.constructedAttributes.last?["firstname"] == "Ada")
+            #expect(spy.constructedAttributes.last?["email"] == "fresh@example.invalid")
+            #expect(spy.constructedAttributes.last?["mpid"] == "123")
+        } else {
+            #expect(pendingBarriers.isEmpty)
+            #expect(probe.bodyEvaluations == 1)
+            #expect(probe.triggerWrites.isEmpty)
+            #expect(identity.identifyCount == 0)
+            #expect(placementEventCount == 0)
             #expect(spy.executionCount == 0)
-            #expect(probe.renderedReadyGeneration == nil)
         }
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func latePreparationWithPerRenderAttributesDoesNotLoopAndRendersOnce() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: ["firstname": "Ada"]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        let signal = ReRenderSignal()
+        var renderedRequestIDs: [String] = []
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = nil
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let host = UIHostingController(rootView: PerRenderAttributesLayoutHost(
+            sdkTriggered: true,
+            signal: signal,
+            probe: probe,
+            spy: spy,
+            onRequestID: { renderedRequestIDs.append($0) }
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+
+        let appearedGeneration = await probe.waitForAppear()
+        #expect(appearedGeneration == 1)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(pendingBarriers.count == 1)
+
+        // Force a parent re-render with a fresh per-render UUID while preparation is still pending.
+        let evaluationsBeforePendingReRender = probe.bodyEvaluations
+        signal.tick += 1
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(probe.bodyEvaluations > evaluationsBeforePendingReRender)
+        #expect(renderedRequestIDs.count >= 2)
+        #expect(pendingBarriers.count == 1)
+        #expect(spy.executionCount == 0)
+        #expect(spy.constructedAttributes.isEmpty)
+
+        let finish = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finish()
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        await spy.waitForExecutionCount(1)
+
+        // Force another parent re-render after execution completes.
+        signal.tick += 1
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        #expect(probe.bodyEvaluations >= 3)
+        #expect(Set(renderedRequestIDs).count == renderedRequestIDs.count)
+        #expect(probe.renderedReadyGeneration != nil)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(pendingBarriers.isEmpty)
+        #expect(identity.identifyCount == 1)
+        #expect(placementEventCount == 1)
+        #expect(spy.executionCount == 1)
+        #expect(spy.constructedAttributes.count == 1)
+        #expect(spy.constructedAttributes.first?["firstname"] == "Ada")
+        #expect(spy.constructedAttributes.first?["email"] == "fresh@example.invalid")
+        #expect(spy.constructedAttributes.first?["requestid"] == renderedRequestIDs.first)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func deferredPreparationDoesNotReuseAttributesAcrossConsentOptOutWhileUntriggered() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(
+            stored: ["firstname": "Ada"],
+            userConsentState: makeGDPRConsentState(["targeted_advertising": true])
+        )
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: [
+            "accountId": "test_account_id",
+            "consentMappingSDK": "[{\"map\":\"targeted_advertising\",\"value\":\"noTargeting\"}]"
+        ])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let trigger = TriggerController(isTriggered: false)
+        let host = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: trigger,
+            attributes: ["email": "fresh@example.invalid"],
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(pendingBarriers.isEmpty)
+        #expect(identity.identifyCount == 0)
+        #expect(placementEventCount == 0)
+
+        // Opt out of consent while mounted and untriggered, then enable sdkTriggered.
+        user.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+        trigger.isTriggered = true
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        let finishOptOut = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishOptOut()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        // Placement execution can land a few main-queue turns after preparation completes.
+        await spy.waitForExecutionCount(1)
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(identity.identifyCount == 1)
+        #expect(placementEventCount == 1)
+        #expect(spy.executionCount == 1)
+        #expect(spy.constructedAttributes.last?["noTargeting"] == "true")
+        #expect(spy.constructedAttributes.last?["$NoTargeting"] == "true")
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func deferredPreparationAllowsSetSessionBeforeFirstTrigger() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = nil
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        let trigger = TriggerController(isTriggered: false)
+        let host = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: trigger,
+            attributes: ["email": "fresh@example.invalid"],
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(pendingBarriers.isEmpty)
+
+        // Setting a session while untriggered advances workspaceEpoch; first trigger must still work.
+        _ = implementation.setSessionID("session-1")
+        trigger.isTriggered = true
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        let finish = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finish()
+        let observedExecutions = await spy.waitForExecution(count: 1)
+
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(observedExecutions == 1)
+        #expect(spy.constructedAttributes.last?["firstname"] == "Ada")
     }
 
     @MainActor @available(iOS 15, *)
@@ -888,14 +1369,24 @@ struct mParticle_Rokt_SwiftTests {
         let firstSpy = PlacementExecutionSpy()
         let secondSpy = PlacementExecutionSpy()
         var constructedAttributes: [[String: String]] = []
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
-            constructedAttributes.append(attributes)
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        constructedAttributes.append(attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
         }
         var pendingBarriers: [() -> Void] = []
+        var barrierContinuation: CheckedContinuation<Void, Never>?
         implementation.filterUserAttributes = { _, _ in nil }
         implementation.afterPendingAttributeWrites = { completion in
             pendingBarriers.append(completion)
+            let continuation = barrierContinuation
+            barrierContinuation = nil
+            continuation?.resume()
         }
 
         var placementEventCount = 0
@@ -926,10 +1417,14 @@ struct mParticle_Rokt_SwiftTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
 
+        let firstAppeared = await firstProbe.waitForAppear()
+        let secondAppeared = await secondProbe.waitForAppear()
+        #expect(firstAppeared == 1)
+        #expect(secondAppeared == 1)
+
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
-        // Identical siblings coalesce into a single in-flight preparation.
         #expect(pendingBarriers.count == 1)
         #expect(firstSpy.executionCount == 0)
         #expect(secondSpy.executionCount == 0)
@@ -938,10 +1433,19 @@ struct mParticle_Rokt_SwiftTests {
         pendingBarriers.removeFirst()
         finishFirst()
 
-        let firstAppeared = await firstProbe.waitForAppear()
-        let secondAppeared = await secondProbe.waitForAppear()
-        #expect(firstAppeared >= 2)
-        #expect(secondAppeared >= 2)
+        if pendingBarriers.isEmpty {
+            await withCheckedContinuation { continuation in
+                if !pendingBarriers.isEmpty {
+                    continuation.resume()
+                } else {
+                    barrierContinuation = continuation
+                }
+            }
+        }
+
+        let finishSecond = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishSecond()
 
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
@@ -957,11 +1461,11 @@ struct mParticle_Rokt_SwiftTests {
         #expect(firstSpy.executionCount == 1)
         await secondSpy.waitForExecutionCount(1)
         #expect(secondSpy.executionCount == 1)
-        #expect(identity.identifyCount == 1)
-        #expect(placementEventCount == 1)
-        #expect(firstProbe.triggerWrites == [false, true])
-        #expect(secondProbe.triggerWrites == [false, true])
-        #expect(!constructedAttributes.isEmpty)
+        #expect(identity.identifyCount == 2)
+        #expect(placementEventCount == 2)
+        #expect(firstProbe.triggerWrites.isEmpty)
+        #expect(secondProbe.triggerWrites.isEmpty)
+        #expect(constructedAttributes.count == 2)
         #expect(constructedAttributes.last?["firstname"] == "Ada")
         #expect(constructedAttributes.last?["email"] == "fresh@example.invalid")
         #expect(constructedAttributes.last?["mpid"] == "123")
@@ -1039,7 +1543,7 @@ struct mParticle_Rokt_SwiftTests {
         finishFirst()
 
         let firstAppeared = await firstProbe.waitForAppear()
-        #expect(firstAppeared >= 2)
+        #expect(firstAppeared == 1)
 
         if pendingBarriers.isEmpty {
             await withCheckedContinuation { continuation in
@@ -1056,12 +1560,14 @@ struct mParticle_Rokt_SwiftTests {
         finishSecond()
 
         let secondAppeared = await secondProbe.waitForAppear()
-        #expect(secondAppeared >= 2)
+        #expect(secondAppeared == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
 
         #expect(pendingBarriers.isEmpty)
+        #expect(firstProbe.triggerWrites.isEmpty)
+        #expect(secondProbe.triggerWrites.isEmpty)
         await firstSpy.waitForExecutionCount(1)
         #expect(firstSpy.executionCount == 1)
         await secondSpy.waitForExecutionCount(1)
@@ -1092,9 +1598,15 @@ struct mParticle_Rokt_SwiftTests {
 
         let probe = LayoutRenderProbe()
         let spy = PlacementExecutionSpy()
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
-            spy.recordConstruction(attributes: attributes)
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
         }
         var pendingBarriers: [() -> Void] = []
         var barrierContinuation: CheckedContinuation<Void, Never>?
@@ -1131,6 +1643,8 @@ struct mParticle_Rokt_SwiftTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
 
+        let appearedGeneration = await probe.waitForAppear()
+        #expect(appearedGeneration == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
@@ -1154,29 +1668,1867 @@ struct mParticle_Rokt_SwiftTests {
                 }
             }
         }
-        // Stale attributes were discarded, and the refresh queued a fresh preparation.
+        // Stale attributes were discarded, and deferred preparation queued a fresh pass.
         #expect(spy.executionCount == 0)
         #expect(spy.constructedAttributes.isEmpty)
-        #expect(probe.renderedReadyGeneration == nil)
         #expect(pendingBarriers.count == 1)
 
         let finishFresh = pendingBarriers.removeFirst()
         finishFresh()
 
-        let appearedGeneration = await probe.waitForAppear()
-        #expect(appearedGeneration >= 3)
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+        let observedExecutions = await spy.waitForExecution(count: 1)
 
         #expect(pendingBarriers.isEmpty)
-        await spy.waitForExecutionCount(1)
-        #expect(spy.executionCount == 1)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(observedExecutions == 1)
         #expect(spy.constructedAttributes.last?["firstname"] == "Grace")
         #expect(spy.constructedAttributes.last?["email"] == "fresh@example.invalid")
         #expect(spy.constructedAttributes.last?["mpid"] == "123")
         #expect(identity.identifyCount == 2)
         #expect(placementEventCount == 1)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func latePreparationRefreshesWhenParentAddsNoTargetingWhilePending() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: [
+            "accountId": "test_account_id",
+            "placementAttributesMapping": "[{\"map\":\"custom_opt_out\",\"value\":\"noTargeting\"}]"
+        ])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        var barrierContinuation: CheckedContinuation<Void, Never>?
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+            let continuation = barrierContinuation
+            barrierContinuation = nil
+            continuation?.resume()
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let controller = MutableAttributesController(attributes: [
+            "email": "fresh@example.invalid",
+            "requestid": "req-initial"
+        ])
+        let host = UIHostingController(rootView: MutableAttributesLayoutHost(
+            sdkTriggered: true,
+            controller: controller,
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(pendingBarriers.count == 1)
+        #expect(spy.executionCount == 0)
+
+        // Parent supplies a dashboard-mapped opt-out while preparation is still pending.
+        controller.attributes = [
+            "email": "fresh@example.invalid",
+            "requestid": "req-updated",
+            "custom_opt_out": "true"
+        ]
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        let finishStale = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishStale()
+
+        if pendingBarriers.isEmpty {
+            await withCheckedContinuation { continuation in
+                if !pendingBarriers.isEmpty {
+                    continuation.resume()
+                } else {
+                    barrierContinuation = continuation
+                }
+            }
+        }
+
+        // The stale preparation without the opt-out is discarded and a fresh opted-out pass is queued.
+        #expect(spy.executionCount == 0)
+        #expect(placementEventCount == 0)
+        #expect(pendingBarriers.count == 1)
+
+        let finishOptOut = pendingBarriers.removeFirst()
+        finishOptOut()
+        let observedExecutions = await spy.waitForExecution(count: 1)
+
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(observedExecutions == 1)
+        #expect(placementEventCount == 1)
+        #expect(spy.constructedAttributes.last?["noTargeting"] == "true")
+        #expect(spy.constructedAttributes.last?["$NoTargeting"] == "true")
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func repeatTriggerWithoutStateChangeReusesPreparedAttributesWithoutNewIdentifyOrEvent() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let trigger = TriggerController(isTriggered: true)
+        let host = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: trigger,
+            attributes: ["email": "fresh@example.invalid"],
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let finishFirst = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishFirst()
+        let firstExecutions = await spy.waitForExecution(count: 1)
+
+        #expect(firstExecutions == 1)
+        #expect(identity.identifyCount == 1)
+        #expect(placementEventCount == 1)
+
+        // Disable and re-enable sdkTriggered with nothing changed: reuses cached attributes with no
+        // new identify or selectPlacements event.
+        trigger.isTriggered = false
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(probe.nilLayoutEvaluations == 0)
+
+        trigger.isTriggered = true
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        let secondExecutions = await spy.waitForExecution(count: 2)
+
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.nilLayoutEvaluations == 0)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(secondExecutions == 2)
+        #expect(identity.identifyCount == 1)
+        #expect(placementEventCount == 1)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func repeatTriggerAfterConsentDenialRepreparesWithOptOutAttributes() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(
+            stored: ["firstname": "Ada"],
+            userConsentState: makeGDPRConsentState(["targeted_advertising": true])
+        )
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: [
+            "accountId": "test_account_id",
+            "consentMappingSDK": "[{\"map\":\"targeted_advertising\",\"value\":\"noTargeting\"}]"
+        ])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let trigger = TriggerController(isTriggered: true)
+        let host = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: trigger,
+            attributes: ["email": "fresh@example.invalid"],
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let finishFirst = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishFirst()
+        let firstExecutions = await spy.waitForExecution(count: 1)
+
+        #expect(firstExecutions == 1)
+        #expect(placementEventCount == 1)
+        #expect(spy.constructedAttributes.last?["noTargeting"] == nil)
+
+        // Disable trigger, deny mapped consent, then re-enable without unmounting.
+        trigger.isTriggered = false
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(probe.nilLayoutEvaluations == 0)
+
+        user.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+        implementation.syncNoTargetingAfterConsentChange()
+
+        trigger.isTriggered = true
+        while pendingBarriers.isEmpty {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        let finishSecond = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishSecond()
+        let secondExecutions = await spy.waitForExecution(count: 2)
+
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.nilLayoutEvaluations == 0)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(secondExecutions == 2)
+        #expect(placementEventCount == 2)
+        #expect(spy.constructedAttributes.count == 2)
+        #expect(spy.constructedAttributes.last?["noTargeting"] == "true")
+        #expect(spy.constructedAttributes.last?["$NoTargeting"] == "true")
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func constantBindingReShowExecutesFreshAttributesAndLogsTwoEvents() async throws {
+        struct ConstantTriggerHost: View {
+            @ObservedObject var trigger: TriggerController
+            let probe: LayoutRenderProbe
+            let spy: PlacementExecutionSpy
+
+            var body: some View {
+                let layout = probe.recordBodyEvaluation(
+                    MPRoktLayout(
+                        sdkTriggered: .constant(trigger.isTriggered),
+                        identifier: "constant_trigger_layout",
+                        attributes: ["email": "fresh@example.invalid"],
+                        onEvent: { spy.recordEvent($0) }
+                    )
+                )
+                let evaluation = probe.bodyEvaluations
+                if let roktLayout = layout.roktLayout {
+                    roktLayout
+                        .frame(width: 1, height: 1)
+                        .onAppear { probe.recordAppear(generation: evaluation) }
+                } else {
+                    EmptyView()
+                }
+            }
+        }
+
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(
+            stored: ["firstname": "Ada"],
+            userConsentState: makeGDPRConsentState(["targeted_advertising": true])
+        )
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: [
+            "accountId": "test_account_id",
+            "consentMappingSDK": "[{\"map\":\"targeted_advertising\",\"value\":\"noTargeting\"}]"
+        ])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let trigger = TriggerController(isTriggered: true)
+        let host = UIHostingController(rootView: ConstantTriggerHost(
+            trigger: trigger,
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let finishFirst = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishFirst()
+        let firstExecutions = await spy.waitForExecution(count: 1)
+        #expect(firstExecutions == 1)
+        #expect(placementEventCount == 1)
+        #expect(spy.constructedAttributes.last?["noTargeting"] == nil)
+
+        trigger.isTriggered = false
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(probe.nilLayoutEvaluations == 0)
+
+        user.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+        implementation.syncNoTargetingAfterConsentChange()
+
+        trigger.isTriggered = true
+        while pendingBarriers.isEmpty {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        let finishSecond = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishSecond()
+        let secondExecutions = await spy.waitForExecution(count: 2)
+
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.nilLayoutEvaluations == 0)
+        #expect(secondExecutions == 2)
+        #expect(placementEventCount == 2)
+        #expect(spy.constructedAttributes.count == 2)
+        #expect(spy.constructedAttributes.last?["noTargeting"] == "true")
+        #expect(spy.constructedAttributes.last?["$NoTargeting"] == "true")
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func siblingConsentDenialClosesAndRepreparesVisibleAndHiddenSiblings() async throws {
+        struct DualSiblingHost: View {
+            @ObservedObject var triggerA: TriggerController
+            @ObservedObject var triggerB: TriggerController
+            let probeA: LayoutRenderProbe
+            let probeB: LayoutRenderProbe
+            let spyA: PlacementExecutionSpy
+            let spyB: PlacementExecutionSpy
+
+            var body: some View {
+                VStack {
+                    let layoutA = probeA.recordBodyEvaluation(
+                        MPRoktLayout(
+                            sdkTriggered: .constant(triggerA.isTriggered),
+                            identifier: "shared_sibling_layout",
+                            locationName: "SharedSlot",
+                            attributes: ["email": "a@example.invalid", "orderId": "order-a"],
+                            onEvent: { spyA.recordEvent($0) }
+                        )
+                    )
+                    let evalA = probeA.bodyEvaluations
+                    if let roktLayoutA = layoutA.roktLayout {
+                        roktLayoutA
+                            .frame(width: 1, height: 1)
+                            .onAppear { probeA.recordAppear(generation: evalA) }
+                    }
+
+                    let layoutB = probeB.recordBodyEvaluation(
+                        MPRoktLayout(
+                            sdkTriggered: .constant(triggerB.isTriggered),
+                            identifier: "shared_sibling_layout",
+                            locationName: "SharedSlot",
+                            attributes: ["email": "b@example.invalid", "orderId": "order-b"],
+                            onEvent: { spyB.recordEvent($0) }
+                        )
+                    )
+                    let evalB = probeB.bodyEvaluations
+                    if let roktLayoutB = layoutB.roktLayout {
+                        roktLayoutB
+                            .frame(width: 1, height: 1)
+                            .onAppear { probeB.recordAppear(generation: evalB) }
+                    }
+                }
+            }
+        }
+
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(
+            stored: ["firstname": "Ada"],
+            userConsentState: makeGDPRConsentState(["targeted_advertising": true])
+        )
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: [
+            "accountId": "test_account_id",
+            "consentMappingSDK": "[{\"map\":\"targeted_advertising\",\"value\":\"noTargeting\"}]"
+        ])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let probeA = LayoutRenderProbe()
+        let probeB = LayoutRenderProbe()
+        let spyA = PlacementExecutionSpy()
+        let spyB = PlacementExecutionSpy()
+        var constructedByOrder: [String: [[String: String]]] = [:]
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes, let orderId = attributes["orderId"] {
+                        constructedByOrder[orderId, default: []].append(attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        let triggerA = TriggerController(isTriggered: true)
+        let triggerB = TriggerController(isTriggered: true)
+        let host = UIHostingController(rootView: DualSiblingHost(
+            triggerA: triggerA,
+            triggerB: triggerB,
+            probeA: probeA,
+            probeB: probeB,
+            spyA: spyA,
+            spyB: spyB
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+
+        _ = await probeA.waitForAppear()
+        _ = await probeB.waitForAppear()
+        while spyA.executionCount < 1 || spyB.executionCount < 1 {
+            while !pendingBarriers.isEmpty {
+                pendingBarriers.removeFirst()()
+            }
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        #expect(spyA.executionCount == 1)
+        #expect(spyB.executionCount == 1)
+
+        // Hide sibling B while sibling A stays mounted and triggered, then deny consent.
+        triggerB.isTriggered = false
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        user.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+        implementation.syncNoTargetingAfterConsentChange()
+
+        // Re-showing sibling B re-evaluates the host with the denied consent token: both the
+        // visible sibling A and the re-shown sibling B invalidate and prepare opted-out attributes.
+        triggerB.isTriggered = true
+        while spyA.executionCount < 2 || spyB.executionCount < 2 {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            while !pendingBarriers.isEmpty {
+                pendingBarriers.removeFirst()()
+            }
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        #expect(spyA.executionCount == 2)
+        #expect(spyB.executionCount == 2)
+        #expect(probeA.nilLayoutEvaluations == 0)
+        #expect(probeB.nilLayoutEvaluations == 0)
+        #expect(probeA.triggerWrites.isEmpty)
+        #expect(probeB.triggerWrites.isEmpty)
+        #expect(constructedByOrder["order-a"]?.last?["noTargeting"] == "true")
+        #expect(constructedByOrder["order-a"]?.last?["$NoTargeting"] == "true")
+        #expect(constructedByOrder["order-b"]?.last?["noTargeting"] == "true")
+        #expect(constructedByOrder["order-b"]?.last?["$NoTargeting"] == "true")
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func invalidationTokenStaysStableAcrossKitOwnIdentifyAndChangesOnUserSwitchOrConsent() async throws {
+        let anonUser = LayoutIdentityUser(userID: 100, email: nil)
+        let userB = LayoutIdentityUser(userID: 200, email: "new@example.invalid")
+        let userC = LayoutIdentityUser(userID: 300, email: "other@example.invalid")
+        let identity = LayoutIdentityClient(currentUser: anonUser)
+        identity.onIdentify = { [weak identity] _, completion in
+            identity?.currentUser = userB
+            completion(nil, nil)
+        }
+        let owner = MPKitRokt()
+        let profileUser = LayoutProfileUser(
+            stored: ["firstname": "Ada"],
+            userConsentState: makeGDPRConsentState(["targeted_advertising": true])
+        )
+        let kitAPI = LayoutProfileKitAPI(user: profileUser)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: [
+            "accountId": "test_account_id",
+            "consentMappingSDK": "[{\"map\":\"targeted_advertising\",\"value\":\"noTargeting\"}]"
+        ])
+        #expect(status.returnCode == .success)
+        defer {
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let tokenBeforeIdentify = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-1"]
+        )
+        let siblingTokenBeforeIdentify = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["requestid": "req-1"]
+        )
+
+        // The kit's own anonymous-to-identified identify moves currentUser 100 -> 200 without
+        // changing the identifying layout's token, while invalidating other mounted layouts.
+        await withCheckedContinuation { continuation in
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                ["email": "new@example.invalid", "requestid": "req-1"]
+            ) { _, _ in
+                continuation.resume()
+            }
+        }
+        let tokenAfterKitIdentify = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-2"]
+        )
+        let siblingTokenAfterKitIdentify = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["requestid": "req-2"]
+        )
+        #expect(tokenAfterKitIdentify == tokenBeforeIdentify)
+        #expect(siblingTokenAfterKitIdentify != siblingTokenBeforeIdentify)
+
+        // Denying mapped consent changes the token.
+        profileUser.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+        let tokenAfterConsentDenial = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-3"]
+        )
+        #expect(tokenAfterConsentDenial != tokenAfterKitIdentify)
+
+        // External user switch and logout each change the token.
+        identity.currentUser = userC
+        let tokenAfterUserSwitch = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-4"]
+        )
+        #expect(tokenAfterUserSwitch != tokenAfterConsentDenial)
+
+        identity.currentUser = nil
+        let tokenAfterLogout = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-5"]
+        )
+        #expect(tokenAfterLogout != tokenAfterUserSwitch)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func invalidationTokenChangesOnlyWhenTheSessionIDChanges() throws {
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 100, email: nil))
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer {
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+        func token() -> MPRoktKitImplementation.LayoutInvalidationToken {
+            MPRoktKitImplementation.layoutInvalidationToken(for: [:])
+        }
+
+        _ = implementation.setSession(sessionID: "session-1", sessionToken: "token-1", expiresAt: 4_102_444_800_000)
+        let firstSession = token()
+
+        // A refreshed token for the same session keeps layouts on screen.
+        _ = implementation.setSession(sessionID: "session-1", sessionToken: "token-2", expiresAt: 4_102_444_800_000)
+        #expect(token() == firstSession)
+        _ = implementation.setSessionID("session-1")
+        #expect(token() == firstSession)
+
+        _ = implementation.setSession(sessionID: "session-2", sessionToken: "token-3", expiresAt: 4_102_444_800_000)
+        let secondSession = token()
+        #expect(secondSession != firstSession)
+
+        _ = implementation.setSessionID("session-3")
+        let thirdSession = token()
+        #expect(thirdSession != secondSession)
+
+        _ = implementation.clearSession()
+        let cleared = token()
+        #expect(cleared != thirdSession)
+
+        // After a clear, handing back the earlier id starts a new session.
+        _ = implementation.setSessionID("session-3")
+        #expect(token() != cleared)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func invalidationTokenStaysStableWhenRenderRunsBeforeKitIdentifyCompletion() async throws {
+        let anonUser = LayoutIdentityUser(userID: 100, email: nil)
+        let userB = LayoutIdentityUser(userID: 200, email: "new@example.invalid")
+        let userC = LayoutIdentityUser(userID: 300, email: "other@example.invalid")
+        let identity = LayoutIdentityClient(currentUser: anonUser)
+        var pendingCompletion: ((MPIdentityApiResult?, Error?) -> Void)?
+        identity.onIdentify = { [weak identity] _, completion in
+            // Mirrors core setting currentUser on the message queue before dispatching completion.
+            identity?.currentUser = userB
+            pendingCompletion = completion
+        }
+        let owner = MPKitRokt()
+        let profileUser = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: profileUser)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer {
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let tokenBefore = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-1"]
+        )
+        let siblingBefore = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["requestid": "req-1"]
+        )
+
+        await withCheckedContinuation { continuation in
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                ["email": "new@example.invalid", "requestid": "req-1"]
+            ) { _, _ in
+                continuation.resume()
+            }
+        }
+
+        // Render happens after currentUser changed to 200 and before identify completion runs.
+        let tokenMidIdentify = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-2"]
+        )
+        let siblingMidIdentify = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["requestid": "req-2"]
+        )
+        #expect(tokenMidIdentify == tokenBefore)
+        #expect(siblingMidIdentify != siblingBefore)
+
+        // Completion runs after the render: token stays stable, and a later switch still bumps.
+        let identifyResult = MPIdentityApiResult()
+        identifyResult.user = userB
+        identifyResult.previousUser = anonUser
+        pendingCompletion?(identifyResult, nil)
+        let tokenAfterCompletion = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-3"]
+        )
+        #expect(tokenAfterCompletion == tokenBefore)
+
+        identity.currentUser = userC
+        let tokenAfterSwitch = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "req-4"]
+        )
+        #expect(tokenAfterSwitch != tokenAfterCompletion)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func invalidationTokenStaysStableAcrossConcurrentAnonymousLayoutIdentifiesForSameEmail() async throws {
+        let anonUser = LayoutIdentityUser(userID: 100, email: nil)
+        let userB = LayoutIdentityUser(userID: 200, email: "new@example.invalid")
+        let userC = LayoutIdentityUser(userID: 300, email: "other@example.invalid")
+        let identity = LayoutIdentityClient(currentUser: anonUser)
+        var pendingCompletions: [(MPIdentityApiResult?, Error?) -> Void] = []
+        identity.onIdentify = { _, completion in
+            pendingCompletions.append(completion)
+        }
+        let owner = MPKitRokt()
+        let profileUser = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: profileUser)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer {
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let tokenBefore1 = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-1"]
+        )
+        let tokenBefore2 = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-2"]
+        )
+        let siblingBefore = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["requestid": "sibling"]
+        )
+
+        // Two layouts prepare concurrently while currentUser is still anonymous MPID 100.
+        await withCheckedContinuation { continuation in
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                ["email": "new@example.invalid", "requestid": "layout-1"]
+            ) { _, _ in
+                continuation.resume()
+            }
+        }
+        await withCheckedContinuation { continuation in
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                ["email": "new@example.invalid", "requestid": "layout-2"]
+            ) { _, _ in
+                continuation.resume()
+            }
+        }
+        #expect(pendingCompletions.count == 2)
+
+        // Identify #1 moves currentUser from anon 100 to user 200 with email new@example.invalid.
+        identity.currentUser = userB
+        let result1 = MPIdentityApiResult()
+        result1.user = userB
+        result1.previousUser = anonUser
+        pendingCompletions[0](result1, nil)
+
+        // Identify #2 lands with previousUser = user 200 (now holding only the expected email).
+        let result2 = MPIdentityApiResult()
+        result2.user = userB
+        result2.previousUser = userB
+        pendingCompletions[1](result2, nil)
+
+        let tokenAfter1 = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-1"]
+        )
+        let tokenAfter2 = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-2"]
+        )
+        let siblingAfter = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["requestid": "sibling"]
+        )
+        #expect(tokenAfter1 == tokenBefore1)
+        #expect(tokenAfter2 == tokenBefore2)
+        #expect(siblingAfter != siblingBefore)
+
+        // A later external user switch still invalidates both layouts.
+        identity.currentUser = userC
+        let tokenAfterSwitch1 = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-1"]
+        )
+        let tokenAfterSwitch2 = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-2"]
+        )
+        #expect(tokenAfterSwitch1 != tokenAfter1)
+        #expect(tokenAfterSwitch2 != tokenAfter2)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func invalidationTokenBumpsWhenConcurrentIdentifyReportsDifferentPreviousAccount() async throws {
+        let anonUser = LayoutIdentityUser(userID: 100, email: nil)
+        let differentKnownUser = LayoutIdentityUser(userID: 150, email: "other@example.invalid")
+        let userB = LayoutIdentityUser(userID: 200, email: "new@example.invalid")
+        let identity = LayoutIdentityClient(currentUser: anonUser)
+        var pendingCompletions: [(MPIdentityApiResult?, Error?) -> Void] = []
+        identity.onIdentify = { _, completion in
+            pendingCompletions.append(completion)
+        }
+        let owner = MPKitRokt()
+        let profileUser = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: profileUser)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer {
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let tokenBefore = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-1"]
+        )
+
+        await withCheckedContinuation { continuation in
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                ["email": "new@example.invalid", "requestid": "layout-1"]
+            ) { _, _ in
+                continuation.resume()
+            }
+        }
+        await withCheckedContinuation { continuation in
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                ["email": "new@example.invalid", "requestid": "layout-2"]
+            ) { _, _ in
+                continuation.resume()
+            }
+        }
+        #expect(pendingCompletions.count == 2)
+
+        identity.currentUser = userB
+        let result1 = MPIdentityApiResult()
+        result1.user = userB
+        result1.previousUser = anonUser
+        pendingCompletions[0](result1, nil)
+
+        // If the second completion reports a different known account as previousUser, do not keep absorbing.
+        let result2 = MPIdentityApiResult()
+        result2.user = userB
+        result2.previousUser = differentKnownUser
+        pendingCompletions[1](result2, nil)
+
+        let tokenAfter = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid", "requestid": "layout-1"]
+        )
+        #expect(tokenAfter != tokenBefore)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func invalidationTokenBumpsOnKnownAccountIdentifyAndImperativeIdentify() async throws {
+        let userA = LayoutIdentityUser(userID: 100, email: "old@example.invalid")
+        let userB = LayoutIdentityUser(userID: 200, email: "new@example.invalid")
+        let anonUser = LayoutIdentityUser(userID: 300, email: nil)
+        let userD = LayoutIdentityUser(userID: 400, email: "imp@example.invalid")
+        let identity = LayoutIdentityClient(currentUser: userA)
+        let owner = MPKitRokt()
+        let profileUser = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: profileUser)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer {
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        // Known-account -> known-account identify from a layout invalidates mounted layouts.
+        identity.onIdentify = { [weak identity] _, completion in
+            identity?.currentUser = userB
+            completion(nil, nil)
+        }
+        let knownLayoutBefore = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid"]
+        )
+        let knownSiblingBefore = MPRoktKitImplementation.layoutInvalidationToken(for: [:])
+        await withCheckedContinuation { continuation in
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                ["email": "new@example.invalid"]
+            ) { _, _ in
+                continuation.resume()
+            }
+        }
+        let knownLayoutAfter = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "new@example.invalid"]
+        )
+        let knownSiblingAfter = MPRoktKitImplementation.layoutInvalidationToken(for: [:])
+        #expect(knownLayoutAfter != knownLayoutBefore)
+        #expect(knownSiblingAfter != knownSiblingBefore)
+
+        // Imperative selectPlacements identify from an anonymous user also invalidates layouts.
+        identity.currentUser = anonUser
+        let impLayoutBefore = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "imp@example.invalid"]
+        )
+        await withCheckedContinuation { continuation in
+            identity.onIdentify = { [weak identity] _, completion in
+                identity?.currentUser = userD
+                completion(nil, nil)
+                continuation.resume()
+            }
+            _ = implementation.selectPlacements(
+                identifier: "Cart",
+                attributes: ["email": "imp@example.invalid"],
+                embeddedViews: nil,
+                config: nil,
+                onEvent: nil,
+                filteredUser: profileUser,
+                options: nil,
+                screenViewId: nil
+            )
+        }
+        let impLayoutAfter = MPRoktKitImplementation.layoutInvalidationToken(
+            for: ["email": "imp@example.invalid"]
+        )
+        #expect(impLayoutAfter != impLayoutBefore)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func sessionChangeWhileHiddenRepreparesFreshAttributesOnNextTrigger() async throws {
+        let identity = LayoutIdentityClient()
+        let owner1 = MPKitRokt()
+        let user1 = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI1 = LayoutProfileKitAPI(user: user1)
+        let implementation1 = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation1.setContext(owner: owner1, kitAPI: kitAPI1)
+        let status1 = implementation1.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status1.returnCode == .success)
+
+        let owner2 = MPKitRokt()
+        let user2 = LayoutProfileUser(stored: ["firstname": "Grace"])
+        let kitAPI2 = LayoutProfileKitAPI(user: user2)
+        let implementation2 = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation2.setContext(owner: owner2, kitAPI: kitAPI2)
+
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation1.afterPendingAttributeWrites = nil
+            implementation1.filterUserAttributes = nil
+            implementation2.afterPendingAttributeWrites = nil
+            implementation2.filterUserAttributes = nil
+            implementation1.stop()
+            implementation2.stop()
+            withExtendedLifetime((owner1, kitAPI1, owner2, kitAPI2)) {}
+        }
+
+        let probe = LayoutRenderProbe()
+        let spy = PlacementExecutionSpy()
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation1.filterUserAttributes = { _, _ in nil }
+        implementation1.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+        implementation2.filterUserAttributes = { _, _ in nil }
+        implementation2.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        let trigger = TriggerController(isTriggered: true)
+        let host = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: trigger,
+            attributes: ["email": "fresh@example.invalid"],
+            probe: probe,
+            spy: spy
+        ))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.rootViewController = host
+        window.isHidden = false
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+
+        _ = await probe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let finishFirst = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishFirst()
+        let firstExecutions = await spy.waitForExecution(count: 1)
+        #expect(firstExecutions == 1)
+        #expect(placementEventCount == 1)
+        #expect(spy.constructedAttributes.last?["firstname"] == "Ada")
+
+        // Hide the placement, switch workspace/session while hidden, then re-trigger.
+        trigger.isTriggered = false
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(probe.nilLayoutEvaluations == 0)
+
+        implementation1.stop()
+        let status2 = implementation2.didFinishLaunching(configuration: ["accountId": "test_account_id_2"])
+        #expect(status2.returnCode == .success)
+
+        trigger.isTriggered = true
+        while pendingBarriers.isEmpty {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        let finishSecond = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishSecond()
+        let secondExecutions = await spy.waitForExecution(count: 2)
+
+        #expect(pendingBarriers.isEmpty)
+        #expect(probe.nilLayoutEvaluations == 0)
+        #expect(probe.triggerWrites.isEmpty)
+        #expect(secondExecutions == 2)
+        #expect(placementEventCount == 2)
+        #expect(spy.constructedAttributes.count == 2)
+        #expect(spy.constructedAttributes.last?["firstname"] == "Grace")
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func stoppingWorkspaceACancelsPendingPreparationInAWithoutCancellingWorkspaceB() async throws {
+        let identity = LayoutIdentityClient()
+        let ownerA = MPKitRokt()
+        let userA = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPIA = LayoutProfileKitAPI(user: userA)
+        let implementationA = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementationA.setContext(owner: ownerA, kitAPI: kitAPIA)
+        let statusA = implementationA.didFinishLaunching(configuration: ["accountId": "workspace_a"])
+        #expect(statusA.returnCode == .success)
+
+        let ownerB = MPKitRokt()
+        let userB = LayoutProfileUser(stored: ["firstname": "Grace"])
+        let kitAPIB = LayoutProfileKitAPI(user: userB)
+        let implementationB = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementationB.setContext(owner: ownerB, kitAPI: kitAPIB)
+
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementationA.afterPendingAttributeWrites = nil
+            implementationA.filterUserAttributes = nil
+            implementationB.afterPendingAttributeWrites = nil
+            implementationB.filterUserAttributes = nil
+            implementationA.stop()
+            implementationB.stop()
+            withExtendedLifetime((ownerA, kitAPIA, ownerB, kitAPIB)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        var pendingBarriersA: [() -> Void] = []
+        implementationA.filterUserAttributes = { _, _ in nil }
+        implementationA.afterPendingAttributeWrites = { completion in
+            pendingBarriersA.append(completion)
+        }
+
+        var pendingBarriersB: [() -> Void] = []
+        implementationB.filterUserAttributes = { _, _ in nil }
+        implementationB.afterPendingAttributeWrites = { completion in
+            pendingBarriersB.append(completion)
+        }
+
+        let layoutA = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "workspace_a_layout",
+            attributes: [:]
+        )
+        _ = layoutA
+        let preparerA = try #require(capturedPreparer)
+
+        var resultA: [String: String]? = ["sentinel": "pending"]
+        var completedACount = 0
+        preparerA { attributes in
+            resultA = attributes
+            completedACount += 1
+        }
+        #expect(pendingBarriersA.count == 1)
+        #expect(completedACount == 0)
+
+        // Advance workspace A's epoch range while its preparation is still held, then switch to workspace B.
+        _ = implementationA.setSessionID("session-a")
+
+        let statusB = implementationB.didFinishLaunching(configuration: ["accountId": "workspace_b"])
+        #expect(statusB.returnCode == .success)
+
+        capturedPreparer = nil
+        let layoutB = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "workspace_b_layout",
+            attributes: [:]
+        )
+        _ = layoutB
+        let preparerB = try #require(capturedPreparer)
+
+        var resultB: [String: String]?
+        var completedBCount = 0
+        preparerB { attributes in
+            resultB = attributes
+            completedBCount += 1
+        }
+        #expect(pendingBarriersB.count == 1)
+        #expect(completedBCount == 0)
+
+        // Stopping workspace A completes A's pending preparation with nil and leaves B pending.
+        implementationA.stop()
+        #expect(completedACount == 1)
+        #expect(resultA == nil)
+        #expect(completedBCount == 0)
+
+        // Releasing B's barrier completes B with workspace B's attributes; releasing A's stale barrier is a no-op.
+        let finishB = try #require(pendingBarriersB.first)
+        pendingBarriersB.removeFirst()
+        finishB()
+        #expect(completedBCount == 1)
+        #expect(resultB?["firstname"] == "Grace")
+
+        let finishA = try #require(pendingBarriersA.first)
+        pendingBarriersA.removeFirst()
+        finishA()
+        #expect(completedACount == 1)
+        #expect(resultA == nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func retainedLayoutDoesNotReplayCapturedAttributesAfterAccountSwitch() async throws {
+        let userA = LayoutIdentityUser(userID: 123, stored: ["firstname": "Ada"])
+        let userB = LayoutIdentityUser(userID: 456, stored: ["firstname": "Grace"])
+        let identity = LayoutIdentityClient(currentUser: userA)
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: ["firstname": "Ada"]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        let retainedWithAttrs = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "account_switch_layout",
+            attributes: ["email": "usera@example.invalid"]
+        )
+        _ = retainedWithAttrs
+        let attrPreparer = try #require(capturedPreparer)
+
+        // Switch from user A (123) to user B (456) and re-trigger the retained layout.
+        identity.currentUser = userB
+        let attrResult: [String: String]? = await withCheckedContinuation { continuation in
+            attrPreparer { attributes in
+                continuation.resume(returning: attributes)
+            }
+        }
+        #expect(attrResult == nil)
+        #expect(identity.identifyCount == 0)
+
+        // Empty-attribute retained layouts remain user-independent and still prepare after switching.
+        capturedPreparer = nil
+        identity.currentUser = userA
+        let retainedEmpty = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "account_switch_empty_layout",
+            attributes: [:]
+        )
+        _ = retainedEmpty
+        let emptyPreparer = try #require(capturedPreparer)
+
+        identity.currentUser = userB
+        let emptyResult: [String: String]? = await withCheckedContinuation { continuation in
+            emptyPreparer { attributes in
+                continuation.resume(returning: attributes)
+            }
+        }
+        #expect(emptyResult != nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func retainedLayoutStillPreparesAfterItsOwnIdentifyChangesTheMPID() async throws {
+        let anonymous = LayoutIdentityUser(userID: 123, email: nil, stored: ["firstname": "Ada"])
+        let identity = LayoutIdentityClient(currentUser: anonymous)
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: ["firstname": "Ada"]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        func prepare(_ preparer: (@escaping ([String: String]?) -> Void) -> Void) async -> [String: String]? {
+            await withCheckedContinuation { continuation in
+                preparer { continuation.resume(returning: $0) }
+            }
+        }
+
+        let retained = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "own_identify_layout",
+            attributes: ["email": "ada@example.com"]
+        )
+        _ = retained
+        let preparer = try #require(capturedPreparer)
+
+        // First show identifies in the background; that identify resolves to a new MPID that holds
+        // the email this layout passed, and the next show must still prepare.
+        #expect(await prepare(preparer) != nil)
+        #expect(identity.identifyCount == 1)
+        identity.currentUser = LayoutIdentityUser(userID: 456, email: "ada@example.com", stored: ["firstname": "Ada"])
+        #expect(await prepare(preparer) != nil)
+
+        // A different known account must still not receive this layout's attributes.
+        identity.currentUser = LayoutIdentityUser(userID: 789, email: "grace@example.com")
+        #expect(await prepare(preparer) == nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func retainedLayoutWithoutEmailFollowsLoginOnlyFromAnAnonymousMount() async throws {
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 123, email: nil))
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        func prepare(_ preparer: (@escaping ([String: String]?) -> Void) -> Void) async -> [String: String]? {
+            await withCheckedContinuation { continuation in
+                preparer { continuation.resume(returning: $0) }
+            }
+        }
+
+        let anonymousMount = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "anonymous_mount_layout",
+            attributes: ["cartvalue": "10"]
+        )
+        _ = anonymousMount
+        let anonymousPreparer = try #require(capturedPreparer)
+        identity.currentUser = LayoutIdentityUser(userID: 456, email: "ada@example.com")
+        #expect(await prepare(anonymousPreparer) != nil)
+        #expect(await prepare(anonymousPreparer) != nil)
+
+        // Once account A has received them, a later switch to account B must not.
+        identity.currentUser = LayoutIdentityUser(userID: 789, email: "grace@example.com")
+        #expect(await prepare(anonymousPreparer) == nil)
+        identity.currentUser = LayoutIdentityUser(userID: 456, email: "ada@example.com")
+        #expect(await prepare(anonymousPreparer) != nil)
+
+        capturedPreparer = nil
+        let knownMount = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "known_mount_layout",
+            attributes: ["cartvalue": "10"]
+        )
+        _ = knownMount
+        let knownPreparer = try #require(capturedPreparer)
+        identity.currentUser = LayoutIdentityUser(userID: 789, email: "grace@example.com")
+        #expect(await prepare(knownPreparer) == nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func retainedLayoutCreatedBeforeTheKitIsActiveBindsToItsFirstPreparedUser() async throws {
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 456, email: "ada@example.com"))
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        func prepare(_ preparer: (@escaping ([String: String]?) -> Void) -> Void) async -> [String: String]? {
+            await withCheckedContinuation { continuation in
+                preparer { continuation.resume(returning: $0) }
+            }
+        }
+
+        // Mounted before the kit is active, so no user is known yet.
+        let earlyMount = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "early_mount_layout",
+            attributes: ["cartvalue": "10"]
+        )
+        _ = earlyMount
+        let preparer = try #require(capturedPreparer)
+
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        #expect(await prepare(preparer) != nil)
+
+        identity.currentUser = LayoutIdentityUser(userID: 789, email: "grace@example.com")
+        #expect(await prepare(preparer) == nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func retainedLayoutBecomesKnownWhenItsUserSignsInWithoutChangingTheMPID() async throws {
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 123, email: nil))
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        func prepare(_ preparer: (@escaping ([String: String]?) -> Void) -> Void) async -> [String: String]? {
+            await withCheckedContinuation { continuation in
+                preparer { continuation.resume(returning: $0) }
+            }
+        }
+
+        let layout = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "same_mpid_login_layout",
+            attributes: ["cartvalue": "10"]
+        )
+        _ = layout
+        let preparer = try #require(capturedPreparer)
+        #expect(await prepare(preparer) != nil)
+
+        // The same MPID gains a known identity, so this is now a known account.
+        identity.currentUser = LayoutIdentityUser(userID: 123, email: "ada@example.com")
+        #expect(await prepare(preparer) != nil)
+
+        identity.currentUser = LayoutIdentityUser(userID: 789, email: "grace@example.com")
+        #expect(await prepare(preparer) == nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func queuedRefreshCancelledBehindARunningRequestIsNotLogged() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var loggedAttributes: [[String: String]] = []
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if let event = event as? MPEvent, event.name == "selectPlacements" {
+                loggedAttributes.append((event.customAttributes as? [String: String]) ?? [:])
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        var capturedOnEvent: ((RoktEvent) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            capturedOnEvent = onEvent
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        let retained = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "queued_refresh_layout",
+            attributes: ["requestid": "req"]
+        )
+        _ = retained
+        let preparer = try #require(capturedPreparer)
+        let onEvent = try #require(capturedOnEvent)
+        func prepare() async {
+            let _: [String: String]? = await withCheckedContinuation { continuation in
+                preparer { continuation.resume(returning: $0) }
+            }
+        }
+
+        // Request A is prepared and starts running.
+        await prepare()
+        onEvent(RoktEvent.ShowLoadingIndicator())
+        #expect(loggedAttributes.count == 1)
+
+        // Request B is prepared after a re-trigger but is queued behind A and then cancelled;
+        // A's late completion and failure must not log B's attributes.
+        await prepare()
+        onEvent(RoktEvent.HideLoadingIndicator())
+        onEvent(RoktEvent.PlacementFailure(identifier: nil))
+        #expect(loggedAttributes.count == 1)
+
+        // A later request that does start is logged once; a request rejected before starting is
+        // logged as its own attempt.
+        await prepare()
+        onEvent(RoktEvent.ShowLoadingIndicator())
+        onEvent(RoktEvent.PlacementReady(identifier: nil))
+        onEvent(RoktEvent.HideLoadingIndicator())
+        #expect(loggedAttributes.count == 2)
+        await prepare()
+        onEvent(RoktEvent.HideLoadingIndicator())
+        onEvent(RoktEvent.PlacementFailure(identifier: nil))
+        #expect(loggedAttributes.count == 3)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func remountAfterAttributeChangePreparesFreshAttributes() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let user = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        let spy = PlacementExecutionSpy()
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.isHidden = false
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+
+        let firstProbe = LayoutRenderProbe()
+        let firstTrigger = TriggerController(isTriggered: true)
+        let firstHost = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: firstTrigger,
+            attributes: ["email": "fresh@example.invalid"],
+            probe: firstProbe,
+            spy: spy
+        ))
+        window.rootViewController = firstHost
+        firstHost.view.layoutIfNeeded()
+
+        _ = await firstProbe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let finishFirst = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishFirst()
+        let firstExecutions = await spy.waitForExecution(count: 1)
+        #expect(firstExecutions == 1)
+        #expect(spy.constructedAttributes.last?["firstname"] == "Ada")
+
+        // Unmount the first screen, change a user attribute, then remount with sdkTriggered=false -> true.
+        window.rootViewController = nil
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        user.stored["firstname"] = "Grace"
+        implementation.syncNoTargetingAfterIdentityChange(user)
+
+        let secondProbe = LayoutRenderProbe()
+        let secondTrigger = TriggerController(isTriggered: false)
+        let secondHost = UIHostingController(rootView: TriggeredLayoutHost(
+            trigger: secondTrigger,
+            attributes: ["email": "fresh@example.invalid"],
+            probe: secondProbe,
+            spy: spy
+        ))
+        window.rootViewController = secondHost
+        secondHost.view.layoutIfNeeded()
+        _ = await secondProbe.waitForAppear()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        secondTrigger.isTriggered = true
+        secondHost.view.setNeedsLayout()
+        secondHost.view.layoutIfNeeded()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        let finishSecond = try #require(pendingBarriers.first)
+        pendingBarriers.removeFirst()
+        finishSecond()
+        let secondExecutions = await spy.waitForExecution(count: 2)
+
+        #expect(pendingBarriers.isEmpty)
+        #expect(secondExecutions == 2)
+        #expect(spy.constructedAttributes.last?["firstname"] == "Grace")
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func loadingIndicatorAfterPlacementReadyDoesNotLogDuplicateSelectPlacementsEvent() async throws {
+        let identity = LayoutIdentityClient()
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: ["firstname": "Ada"]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedOnEvent: ((RoktEvent) -> Void)?
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedOnEvent = onEvent
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        var placementEventCount = 0
+        let logEvent = try #require(class_getInstanceMethod(MParticle.self, NSSelectorFromString("logEvent:")))
+        let captureEvent: @convention(block) (AnyObject, MPBaseEvent) -> Void = { _, event in
+            if Thread.isMainThread && (event as? MPEvent)?.name == "selectPlacements" {
+                placementEventCount += 1
+            }
+        }
+        let eventStub = imp_implementationWithBlock(captureEvent)
+        let originalLogEvent = method_setImplementation(logEvent, eventStub)
+        defer {
+            method_setImplementation(logEvent, originalLogEvent)
+            imp_removeBlock(eventStub)
+        }
+
+        var isTriggered = true
+        let binding = Binding(get: { isTriggered }, set: { isTriggered = $0 })
+        let layout = MPRoktLayout(
+            sdkTriggered: binding,
+            identifier: "purchase_layout",
+            attributes: ["email": "fresh@example.invalid"]
+        )
+        #expect(layout.roktLayout != nil)
+        let onEvent = try #require(capturedOnEvent)
+        // The SDK only executes after preparation completes, so prepare before delivering events.
+        let preparer = try #require(capturedPreparer)
+        let _: [String: String]? = await withCheckedContinuation { continuation in
+            preparer { continuation.resume(returning: $0) }
+        }
+
+        // Initial placement load followed by a forward-payment purchase loading indicator pair.
+        onEvent(RoktEvent.ShowLoadingIndicator())
+        onEvent(RoktEvent.HideLoadingIndicator())
+        onEvent(RoktEvent.PlacementReady(identifier: "purchase_layout"))
+        onEvent(RoktEvent.ShowLoadingIndicator())
+        onEvent(RoktEvent.HideLoadingIndicator())
+
+        #expect(placementEventCount == 1)
+
+        // A subsequent trigger render creates a fresh attempt handler that logs the next placement.
+        isTriggered = true
+        let retriggeredLayout = MPRoktLayout(
+            sdkTriggered: binding,
+            identifier: "purchase_layout",
+            attributes: ["email": "fresh@example.invalid"]
+        )
+        #expect(retriggeredLayout.roktLayout != nil)
+        let secondOnEvent = try #require(capturedOnEvent)
+        let secondPreparer = try #require(capturedPreparer)
+        let _: [String: String]? = await withCheckedContinuation { continuation in
+            secondPreparer { continuation.resume(returning: $0) }
+        }
+
+        secondOnEvent(RoktEvent.ShowLoadingIndicator())
+        #expect(placementEventCount == 2)
+    }
+
+    @Test func inactiveImplementationSyncDoesNotAdvanceActiveAttributeEpoch() {
+        let activeOwner = MPKitRokt()
+        let activeUser = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let activeKitAPI = LayoutProfileKitAPI(user: activeUser)
+        let activeImpl = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: LayoutIdentityClient())
+        activeImpl.setContext(owner: activeOwner, kitAPI: activeKitAPI)
+        let status = activeImpl.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer {
+            activeImpl.stop()
+            withExtendedLifetime((activeOwner, activeKitAPI)) {}
+        }
+
+        let epochBefore = MPRoktKitImplementation.activeLayoutState().attributeEpoch
+
+        let inactiveIdentityUser = LayoutIdentityUser(userID: 123, stored: [:])
+        let inactiveIdentity = LayoutIdentityClient(currentUser: inactiveIdentityUser)
+        let inactiveUser = LayoutProfileUser(stored: [:])
+        let inactiveKitAPI = LayoutProfileKitAPI(user: inactiveUser)
+        let inactiveOwner = MPKitRokt()
+        let inactiveImpl = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: inactiveIdentity)
+        inactiveImpl.setContext(owner: inactiveOwner, kitAPI: inactiveKitAPI)
+        inactiveImpl.configuration = [
+            "accountId": "other_account",
+            "consentMappingSDK": "[{\"map\":\"targeted_advertising\",\"value\":\"noTargeting\"}]"
+        ]
+        inactiveImpl.syncNoTargetingAfterIdentityChange(inactiveUser)
+        inactiveImpl.syncNoTargetingAfterConsentChange()
+        withExtendedLifetime((inactiveOwner, inactiveKitAPI)) {}
+
+        #expect(MPRoktKitImplementation.activeLayoutState().attributeEpoch == epochBefore)
     }
 
     @MainActor @available(iOS 15, *)
@@ -1200,9 +3552,15 @@ struct mParticle_Rokt_SwiftTests {
 
         let probe = LayoutRenderProbe()
         let spy = PlacementExecutionSpy()
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
-            spy.recordConstruction(attributes: attributes)
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
         }
         var pendingBarriers: [() -> Void] = []
         implementation.filterUserAttributes = { _, _ in nil }
@@ -1221,18 +3579,18 @@ struct mParticle_Rokt_SwiftTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
 
+        _ = await probe.waitForAppear()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
         #expect(pendingBarriers.count == 1)
         #expect(spy.executionCount == 0)
 
-        // Complete preparation (queuing the main-queue refresh), then clear the session before
-        // that main-queue refresh executes.
+        // Clear the session while preparation is still in flight so the stale completion is dropped.
+        _ = implementation.clearSession()
         let finish = try #require(pendingBarriers.first)
         pendingBarriers.removeFirst()
         finish()
-        _ = implementation.clearSession()
 
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
@@ -1244,37 +3602,29 @@ struct mParticle_Rokt_SwiftTests {
         }
 
         #expect(probe.triggerWrites.isEmpty)
-        #expect(probe.renderedReadyGeneration == nil)
         #expect(spy.executionCount == 0)
+        #expect(spy.constructedAttributes.isEmpty)
         #expect(pendingBarriers.isEmpty)
 
-        // Populate the cache in a new session, then verify clearSession purges it too.
-        let cachedProbe = LayoutRenderProbe()
-        let cachedHost = UIHostingController(rootView: BodyStyleLayoutHost(
+        // Mount a fresh host in the new session and verify it prepares and executes cleanly.
+        let freshProbe = LayoutRenderProbe()
+        let freshHost = UIHostingController(rootView: BodyStyleLayoutHost(
             sdkTriggered: true,
-            probe: cachedProbe,
+            probe: freshProbe,
             spy: spy
         ))
-        window.rootViewController = cachedHost
-        cachedHost.view.layoutIfNeeded()
+        window.rootViewController = freshHost
+        freshHost.view.layoutIfNeeded()
+        _ = await freshProbe.waitForAppear()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
-        let finishCached = try #require(pendingBarriers.first)
+        let finishFresh = try #require(pendingBarriers.first)
         pendingBarriers.removeFirst()
-        finishCached()
-        _ = await cachedProbe.waitForAppear()
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
-
-        _ = implementation.clearSession()
-        let nextLayout = MPRoktLayout(
-            sdkTriggered: .constant(true),
-            identifier: "test_layout",
-            attributes: ["email": "fresh@example.invalid"]
-        )
-        #expect(nextLayout.roktLayout == nil)
+        finishFresh()
+        let observedExecutions = await spy.waitForExecution(count: 1)
+        #expect(observedExecutions == 1)
+        #expect(freshProbe.triggerWrites.isEmpty)
     }
 
     @MainActor @available(iOS 15, *)
@@ -1298,9 +3648,15 @@ struct mParticle_Rokt_SwiftTests {
         let probe = LayoutRenderProbe()
         let spy = PlacementExecutionSpy()
         let signal = ReRenderSignal()
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
-            spy.recordConstruction(attributes: attributes)
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        spy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
         }
         var pendingBarriers: [() -> Void] = []
         implementation.filterUserAttributes = { _, _ in nil }
@@ -1334,6 +3690,8 @@ struct mParticle_Rokt_SwiftTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
 
+        let appearedGeneration = await probe.waitForAppear()
+        #expect(appearedGeneration == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
@@ -1343,8 +3701,6 @@ struct mParticle_Rokt_SwiftTests {
         pendingBarriers.removeFirst()
         finish()
 
-        let appearedGeneration = await probe.waitForAppear()
-        #expect(appearedGeneration >= 2)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
@@ -1360,7 +3716,7 @@ struct mParticle_Rokt_SwiftTests {
 
         #expect(probe.bodyEvaluations > evaluationsBeforeReRender)
         #expect(pendingBarriers.isEmpty)
-        #expect(probe.triggerWrites == [false, true])
+        #expect(probe.triggerWrites.isEmpty)
         #expect(identity.identifyCount == 1)
         #expect(placementEventCount == 1)
         await spy.waitForExecutionCount(1)
@@ -1390,10 +3746,16 @@ struct mParticle_Rokt_SwiftTests {
         let firstSpy = PlacementExecutionSpy()
         let secondProbe = LayoutRenderProbe()
         let secondSpy = PlacementExecutionSpy()
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
-            firstSpy.recordConstruction(attributes: attributes)
-            secondSpy.recordConstruction(attributes: attributes)
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        firstSpy.recordConstruction(attributes: attributes)
+                        secondSpy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
         }
         var pendingBarriers: [() -> Void] = []
         implementation.filterUserAttributes = { _, _ in nil }
@@ -1412,13 +3774,13 @@ struct mParticle_Rokt_SwiftTests {
         defer { firstWindow.isHidden = true }
         firstHost.view.layoutIfNeeded()
 
+        _ = await firstProbe.waitForAppear()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
         #expect(pendingBarriers.count == 1)
         pendingBarriers.removeFirst()()
 
-        _ = await firstProbe.waitForAppear()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
@@ -1439,23 +3801,19 @@ struct mParticle_Rokt_SwiftTests {
         defer { secondWindow.isHidden = true }
         secondHost.view.layoutIfNeeded()
 
+        let appearedGeneration = await secondProbe.waitForAppear()
+        #expect(appearedGeneration == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
-        #expect(secondProbe.renderedReadyGeneration == nil)
         #expect(pendingBarriers.count == 1)
         pendingBarriers.removeFirst()()
 
-        let appearedGeneration = await secondProbe.waitForAppear()
-        #expect(appearedGeneration >= 2)
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+        let observedExecutions = await secondSpy.waitForExecution(count: 1)
 
         #expect(pendingBarriers.isEmpty)
-        #expect(secondProbe.triggerWrites == [false, true])
-        await secondSpy.waitForExecutionCount(1)
-        #expect(secondSpy.executionCount == 1)
+        #expect(secondProbe.triggerWrites.isEmpty)
+        #expect(observedExecutions == 1)
         #expect(secondSpy.constructedAttributes.last?["firstname"] == "Grace")
         #expect(secondSpy.constructedAttributes.last?["email"] == "fresh@example.invalid")
     }
@@ -1508,9 +3866,15 @@ struct mParticle_Rokt_SwiftTests {
         let secondProbe = LayoutRenderProbe()
         let secondSpy = PlacementExecutionSpy()
         var activeSpy = firstSpy
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
-            activeSpy.recordConstruction(attributes: attributes)
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            originalMakeRoktLayout(sdkTriggered, identifier, location, token, { completion in
+                prepare { attributes in
+                    if let attributes {
+                        activeSpy.recordConstruction(attributes: attributes)
+                    }
+                    completion(attributes)
+                }
+            }, config, options, onEvent)
         }
         var pendingBarriers: [() -> Void] = []
         implementation.filterUserAttributes = { _, _ in nil }
@@ -1529,13 +3893,13 @@ struct mParticle_Rokt_SwiftTests {
         defer { firstWindow.isHidden = true }
         firstHost.view.layoutIfNeeded()
 
+        _ = await firstProbe.waitForAppear()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
         #expect(pendingBarriers.count == 1)
         pendingBarriers.removeFirst()()
 
-        _ = await firstProbe.waitForAppear()
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
@@ -1543,7 +3907,7 @@ struct mParticle_Rokt_SwiftTests {
         #expect(firstSpy.constructedAttributes.last?["$NoTargeting"] == nil)
         #expect(pendingBarriers.isEmpty)
 
-        // Deny mapped consent while the first layout remains mounted (leased) and before
+        // Deny mapped consent while the first layout remains mounted and before
         // any queued setConsentState notification reaches the kit.
         denyConsent(user)
         activeSpy = secondSpy
@@ -1559,23 +3923,19 @@ struct mParticle_Rokt_SwiftTests {
         defer { secondWindow.isHidden = true }
         secondHost.view.layoutIfNeeded()
 
+        let appearedGeneration = await secondProbe.waitForAppear()
+        #expect(appearedGeneration == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
-        #expect(secondProbe.renderedReadyGeneration == nil)
         #expect(pendingBarriers.count == 1)
         pendingBarriers.removeFirst()()
 
-        let appearedGeneration = await secondProbe.waitForAppear()
-        #expect(appearedGeneration >= 2)
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+        let observedExecutions = await secondSpy.waitForExecution(count: 1)
 
         #expect(pendingBarriers.isEmpty)
-        #expect(secondProbe.triggerWrites == [false, true])
-        await secondSpy.waitForExecutionCount(1)
-        #expect(secondSpy.executionCount == 1)
+        #expect(secondProbe.triggerWrites.isEmpty)
+        #expect(observedExecutions == 1)
         #expect(secondSpy.constructedAttributes.last?["noTargeting"] == "true")
         #expect(secondSpy.constructedAttributes.last?["$NoTargeting"] == "true")
         #expect(secondSpy.constructedAttributes.last?["email"] == "fresh@example.invalid")
@@ -1600,11 +3960,13 @@ struct mParticle_Rokt_SwiftTests {
         }
 
         var retainedEventCallbacks: [(RoktEvent) -> Void] = []
-        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, attributes, config, options, onEvent in
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
             if let onEvent {
                 retainedEventCallbacks.append(onEvent)
             }
-            return originalMakeRoktLayout(sdkTriggered, identifier, location, attributes, config, options, onEvent)
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
         }
         var pendingBarriers: [() -> Void] = []
         implementation.filterUserAttributes = { _, _ in nil }
@@ -1641,19 +4003,16 @@ struct mParticle_Rokt_SwiftTests {
             window.rootViewController = firstHost
             firstHost.view.layoutIfNeeded()
 
+            _ = await firstProbe.waitForAppear()
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.async { continuation.resume() }
             }
             #expect(pendingBarriers.count == 1)
             pendingBarriers.removeFirst()()
 
-            _ = await firstProbe.waitForAppear()
-            await withCheckedContinuation { continuation in
-                DispatchQueue.main.async { continuation.resume() }
-            }
+            let firstExecutions = await firstSpy.waitForExecution(count: 1)
             #expect(placementEventCount == 1)
-            await firstSpy.waitForExecutionCount(1)
-            #expect(firstSpy.executionCount == 1)
+            #expect(firstExecutions == 1)
             #expect(!retainedEventCallbacks.isEmpty)
         }
 
@@ -1675,23 +4034,20 @@ struct mParticle_Rokt_SwiftTests {
         window.rootViewController = secondHost
         secondHost.view.layoutIfNeeded()
 
+        let appearedGeneration = await secondProbe.waitForAppear()
+        #expect(appearedGeneration == 1)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
-        #expect(secondProbe.renderedReadyGeneration == nil)
         #expect(pendingBarriers.count == 1)
         pendingBarriers.removeFirst()()
 
-        let appearedGeneration = await secondProbe.waitForAppear()
-        #expect(appearedGeneration >= 2)
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+        let secondExecutions = await secondSpy.waitForExecution(count: 1)
 
         #expect(pendingBarriers.isEmpty)
+        #expect(secondProbe.triggerWrites.isEmpty)
         #expect(placementEventCount == 2)
-        await secondSpy.waitForExecutionCount(1)
-        #expect(secondSpy.executionCount == 1)
+        #expect(secondExecutions == 1)
         withExtendedLifetime(retainedEventCallbacks) {}
     }
 

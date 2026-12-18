@@ -34,7 +34,7 @@ let package = Package(
         // its range in Kits/rokt-sdk-plus/rokt-sdk-plus-ios/Package.swift together with this one.
         .package(
             url: "https://github.com/ROKT/rokt-sdk-ios",
-            .upToNextMajor(from: "5.7.0")
+            .upToNextMajor(from: "5.8.0")
         ),
         .package(
             url: "https://github.com/ROKT/rokt-contracts-apple.git",

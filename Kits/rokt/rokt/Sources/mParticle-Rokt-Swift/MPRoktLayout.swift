@@ -11,7 +11,6 @@
 //
 //  You may obtain a copy of the License at https://rokt.com/sdk-license-2-0/
 
-import CoreFoundation
 import Foundation
 import SwiftUI
 import Rokt_Widget
@@ -22,92 +21,175 @@ import mParticle_Rokt
 import mParticle_Rokt_Internal
 #endif
 
-private struct InFlightLayoutKey: Hashable {
+private final class DeferredCompletionBox {
+    private let lock = NSLock()
+    private var completion: (([String: String]?) -> Void)?
+
+    init(_ completion: @escaping ([String: String]?) -> Void) {
+        self.completion = completion
+    }
+
+    func complete(_ attributes: [String: String]?) {
+        lock.lock()
+        let handler = completion
+        completion = nil
+        lock.unlock()
+        guard let handler else { return }
+        if Thread.isMainThread {
+            handler(attributes)
+        } else {
+            DispatchQueue.main.async {
+                handler(attributes)
+            }
+        }
+    }
+}
+
+private struct ActiveDeferredPreparation {
     let workspaceEpoch: UInt64
-    let attributeEpoch: UInt64
-    let userID: Int64?
-    let profilePrivacyAttributes: [String: String]
-    let consentPrivacyAttributes: [String: String]
-    let identifier: String
-    let locationName: String
-    let attributes: [String: String]
+    let completionBox: DeferredCompletionBox
+}
 
-    init(
-        state: MPRoktKitImplementation.LayoutStateSnapshot,
-        identifier: String,
-        locationName: String,
-        attributes: [String: String]
-    ) {
-        workspaceEpoch = state.workspaceEpoch
-        attributeEpoch = state.attributeEpoch
-        userID = state.userID
-        profilePrivacyAttributes = state.profilePrivacyAttributes
-        consentPrivacyAttributes = state.consentPrivacyAttributes
-        self.identifier = identifier
-        self.locationName = locationName
-        self.attributes = attributes
+/// Tracks which user a retained layout's caller attributes belong to.
+///
+/// With no user at init (for example before the kit is active), the first accepted preparation binds
+/// to the user it ran for. Ownership then moves only on an allowed change (this layout's own identify,
+/// or the first sign-in after an anonymous mount) and becomes a known account as soon as the bound
+/// user has a known identity, including a sign-in that keeps the same MPID. A later switch to a
+/// different account cannot receive the attributes.
+@available(iOS 15, *)
+private final class LayoutUserOwnership {
+    private let lock = NSLock()
+    private var binding: MPRoktKitImplementation.LayoutUserBinding?
+
+    init(_ binding: MPRoktKitImplementation.LayoutUserBinding?) {
+        self.binding = binding
+    }
+
+    func claim(_ attributes: [String: String], currentUserID: Int64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let binding,
+           !MPRoktKitImplementation.layoutAttributes(
+               attributes,
+               mayPrepareFor: binding,
+               currentUserID: currentUserID
+           ) {
+            return false
+        }
+        // Rebind only to the user that was just validated, never to one read after it changed.
+        guard let currentUserID,
+              let current = MPRoktKitImplementation.layoutUserBinding(),
+              current.userID == currentUserID else {
+            return true
+        }
+        if let binding, binding.userID == current.userID {
+            if current.hadKnownIdentity, !binding.hadKnownIdentity {
+                self.binding = current
+            }
+        } else {
+            self.binding = current
+        }
+        return true
     }
 }
 
-private struct PendingLayoutKey: Hashable {
-    let state: MPRoktKitImplementation.LayoutStateSnapshot
-    let identifier: String
-    let locationName: String
-    let attributes: [String: String]
-}
+/// Connects prepared attributes to the placement execution the SDK actually runs, so each accepted
+/// execution logs one `selectPlacements` event with the attributes it was prepared with.
+///
+/// An accepted execution emits `ShowLoadingIndicator` and ends with `HideLoadingIndicator`, followed
+/// by `PlacementFailure` when it fails. An execution rejected before it starts emits
+/// `HideLoadingIndicator` and `PlacementFailure` without `ShowLoadingIndicator`. A request queued
+/// while another is running emits nothing until it starts, and nothing at all if it is cancelled.
+@available(iOS 15, *)
+private final class PlacementAttempt {
+    private let lock = NSLock()
+    private let onEvent: ((RoktEvent) -> Void)?
+    private var pendingAttributes: [String: String]?
+    private var runActive = false
+    private var suppressNextFailure = false
 
-private final class MountedLayoutLease {
-    private let onRelease: () -> Void
-
-    init(onRelease: @escaping () -> Void) {
-        self.onRelease = onRelease
+    init(onEvent: ((RoktEvent) -> Void)?) {
+        self.onEvent = onEvent
     }
 
-    deinit {
-        onRelease()
+    func recordPreparedAttributes(_ attributes: [String: String]) {
+        lock.lock()
+        pendingAttributes = attributes
+        suppressNextFailure = false
+        lock.unlock()
     }
-}
 
-private struct PendingPreparedLayout {
-    let token: UInt64
-    let preparedAttributes: [String: String]
-    let options: RoktPlacementOptions
-    var activeLeases: Int
-}
+    func handle(_ event: RoktEvent) {
+        var attributesToLog: [String: String]?
+        lock.lock()
+        if event is RoktEvent.ShowLoadingIndicator {
+            // A run starts with the latest prepared attributes; a Show without new prepared
+            // attributes (for example a payment step inside a displayed placement) is not a new run.
+            if !runActive, let pending = pendingAttributes {
+                attributesToLog = pending
+                pendingAttributes = nil
+                runActive = true
+            }
+            suppressNextFailure = false
+        } else if event is RoktEvent.HideLoadingIndicator {
+            // Ending a run: a failure that follows belongs to it and was logged at its start.
+            suppressNextFailure = runActive
+            runActive = false
+        } else if event is RoktEvent.PlacementFailure {
+            if suppressNextFailure {
+                suppressNextFailure = false
+            } else if !runActive, let pending = pendingAttributes {
+                // Rejected before starting: still an attempt with these attributes.
+                attributesToLog = pending
+                pendingAttributes = nil
+            }
+        }
+        lock.unlock()
 
-private enum PreparedLayoutStoreResult {
-    case stored
-    case staleAttributes
-    case sessionEnded
+        if let attributesToLog {
+            if Thread.isMainThread {
+                MPRoktKitImplementation.logSelectPlacementEvent(attributesToLog)
+            } else {
+                DispatchQueue.main.async {
+                    MPRoktKitImplementation.logSelectPlacementEvent(attributesToLog)
+                }
+            }
+        }
+        onEvent?(event)
+    }
 }
 
 @available(iOS 15, *)
 public class MPRoktLayout {
     public var roktLayout: RoktLayout?
 
-    private static let pendingLock = NSLock()
-    private static let maxPendingPreparedLayouts = 32
-    private static var nextPendingToken: UInt64 = 0
-    private static var pendingPreparedLayouts: [PendingLayoutKey: PendingPreparedLayout] = [:]
-    private static var inFlightRefreshCallbacks: [InFlightLayoutKey: [() -> Void]] = [:]
-    private static var didRegisterSessionInvalidation = false
+    private static let maxStaleAttributeRetries = 2
+    private static let stateLock = NSLock()
+    private static var nextPreparationID: UInt64 = 0
+    private static var activePreparations: [UInt64: ActiveDeferredPreparation] = [:]
+    private static var didRegisterWorkspaceStopHandler = false
 
     static var makeRoktLayout: (
         Binding<Bool>,
         String,
         String,
-        [String: String],
+        AnyHashable?,
+        @escaping (@escaping ([String: String]?) -> Void) -> Void,
         RoktConfig?,
         RoktPlacementOptions?,
         ((RoktEvent) -> Void)?
-    ) -> RoktLayout = { sdkTriggered, identifier, location, attributes, config, placementOptions, onEvent in
+    ) -> RoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
         RoktLayout(
             sdkTriggered: sdkTriggered,
             identifier: identifier,
             location: location,
-            attributes: attributes,
+            deferredAttributes: RoktLayoutDeferredAttributes(
+                invalidationToken: token,
+                prepare
+            ),
             config: config,
-            placementOptions: placementOptions,
+            placementOptions: options,
             onEvent: onEvent
         )
     }
@@ -120,67 +202,13 @@ public class MPRoktLayout {
         config: RoktConfig? = nil,
         onEvent: ((RoktEvent) -> Void)? = nil
     ) {
-        Self.ensureSessionInvalidationRegistered()
-        let initialState = MPRoktKitImplementation.activeLayoutState()
-        let lookupKey = PendingLayoutKey(
-            state: initialState,
-            identifier: identifier,
-            locationName: locationName,
-            attributes: attributes
-        )
-        if sdkTriggered.wrappedValue,
-           let (pending, lease) = Self.claimPendingPreparedLayout(for: lookupKey) {
-            let leasedTrigger = Binding<Bool>(
-                get: {
-                    _ = lease
-                    return sdkTriggered.wrappedValue
-                },
-                set: { newValue, transaction in
-                    _ = lease
-                    sdkTriggered.transaction(transaction).wrappedValue = newValue
-                }
-            )
-            roktLayout = Self.makeRoktLayout(
-                leasedTrigger,
-                identifier,
-                locationName,
-                pending.preparedAttributes,
-                config,
-                pending.options,
-                onEvent
-            )
-            return
-        }
-
-        let inFlightKey = InFlightLayoutKey(
-            state: initialState,
-            identifier: identifier,
-            locationName: locationName,
-            attributes: attributes
-        )
-        let joinedInFlight: Bool
-        if sdkTriggered.wrappedValue {
-            joinedInFlight = !Self.beginOrJoinInFlightPreparation(for: inFlightKey) {
-                guard sdkTriggered.wrappedValue else { return }
-                sdkTriggered.wrappedValue = false
-                sdkTriggered.wrappedValue = true
-            }
-        } else {
-            joinedInFlight = false
-        }
-        if joinedInFlight {
-            return
-        }
-
-        // Capture the timestamp when the SwiftUI component is rendered
+        Self.ensureWorkspaceStopHandlerRegistered()
+        let capturedUser = attributes.isEmpty
+            ? nil
+            : LayoutUserOwnership(MPRoktKitImplementation.layoutUserBinding())
+        let invalidationToken = MPRoktKitImplementation.layoutInvalidationToken(for: attributes)
         let options = RoktPlacementOptions(timestamp: Int64(Date().timeIntervalSince1970 * 1000))
-        let initializationLock = NSLock()
-        var initializationFinished = false
-        defer {
-            initializationLock.lock()
-            initializationFinished = true
-            initializationLock.unlock()
-        }
+        let attempt = PlacementAttempt(onEvent: onEvent)
 
         MPRoktLayout
             .mpLog(
@@ -191,33 +219,91 @@ public class MPRoktLayout {
                     "attributes:\(attributes)"
             )
 
-        MPRoktKitImplementation.prepareAttributesForLayout(attributes) { preparedAttributes, _ in
-            let waitingRefreshes = Self.finishInFlightPreparation(for: inFlightKey)
-            let completionState = MPRoktKitImplementation.activeLayoutState()
-            let sessionCurrent = completionState.workspaceEpoch == initialState.workspaceEpoch
-                && completionState.userID == initialState.userID
-            let attributesCurrent = completionState.matchesInFlightEpoch(initialState)
-
-            // An inline completion already has a layout for the first render. Refreshing it
-            // would rebuild this view while the identify request is still pending.
-            initializationLock.lock()
-            let needsRefresh = initializationFinished
-            if !needsRefresh && sessionCurrent {
-                self.roktLayout = Self.makeRoktLayout(
-                    sdkTriggered,
-                    identifier,
-                    locationName,
-                    preparedAttributes,
-                    config,
-                    options,
-                    onEvent
+        roktLayout = Self.makeRoktLayout(
+            sdkTriggered,
+            identifier,
+            locationName,
+            invalidationToken,
+            { completion in
+                let completionBox = DeferredCompletionBox(completion)
+                guard sdkTriggered.wrappedValue else {
+                    completionBox.complete(nil)
+                    return
+                }
+                Self.prepareDeferredAttributes(
+                    attributes,
+                    identifier: identifier,
+                    locationName: locationName,
+                    sdkTriggered: sdkTriggered,
+                    capturedUser: capturedUser,
+                    remainingRetries: Self.maxStaleAttributeRetries,
+                    attempt: attempt,
+                    completionBox: completionBox
                 )
+            },
+            config,
+            options,
+            { event in
+                attempt.handle(event)
             }
-            initializationLock.unlock()
+        )
+    }
 
-            if (!needsRefresh && sessionCurrent) || attributesCurrent {
-                // Log custom event for selectPlacements call
-                MPRoktKitImplementation.logSelectPlacementEvent(preparedAttributes)
+    private static func prepareDeferredAttributes(
+        _ attributes: [String: String],
+        identifier: String,
+        locationName: String,
+        sdkTriggered: Binding<Bool>,
+        capturedUser: LayoutUserOwnership?,
+        remainingRetries: Int,
+        attempt: PlacementAttempt,
+        completionBox: DeferredCompletionBox
+    ) {
+        let initialState = MPRoktKitImplementation.activeLayoutState()
+        if let capturedUser, !capturedUser.claim(attributes, currentUserID: initialState.userID) {
+            completionBox.complete(nil)
+            return
+        }
+        let preparationID = registerActivePreparation(
+            ActiveDeferredPreparation(
+                workspaceEpoch: initialState.workspaceEpoch,
+                completionBox: completionBox
+            )
+        )
+
+        MPRoktKitImplementation.prepareAttributesForLayout(attributes) { preparedAttributes, _ in
+            let finishOnMain = {
+                guard removeActivePreparation(id: preparationID) != nil else {
+                    completionBox.complete(nil)
+                    return
+                }
+                let completionState = MPRoktKitImplementation.activeLayoutState()
+                let sessionCurrent = completionState.workspaceEpoch == initialState.workspaceEpoch
+                    && completionState.userID == initialState.userID
+                guard sessionCurrent, sdkTriggered.wrappedValue else {
+                    completionBox.complete(nil)
+                    return
+                }
+                let attributesCurrent = completionState.matchesInFlightEpoch(initialState)
+                if !attributesCurrent {
+                    guard remainingRetries > 0 else {
+                        completionBox.complete(nil)
+                        return
+                    }
+                    Self.prepareDeferredAttributes(
+                        attributes,
+                        identifier: identifier,
+                        locationName: locationName,
+                        sdkTriggered: sdkTriggered,
+                        capturedUser: capturedUser,
+                        remainingRetries: remainingRetries - 1,
+                        attempt: attempt,
+                        completionBox: completionBox
+                    )
+                    return
+                }
+
+                attempt.recordPreparedAttributes(preparedAttributes)
 
                 MPRoktLayout
                     .mpLog(
@@ -228,199 +314,66 @@ public class MPRoktLayout {
                             "attributes:\(preparedAttributes)"
                     )
 
-                if needsRefresh {
-                    self.roktLayout = Self.makeRoktLayout(
-                        sdkTriggered,
-                        identifier,
-                        locationName,
-                        preparedAttributes,
-                        config,
-                        options,
-                        onEvent
-                    )
-                }
+                completionBox.complete(preparedAttributes)
             }
-
-            guard needsRefresh && sessionCurrent && (sdkTriggered.wrappedValue || !waitingRefreshes.isEmpty) else {
-                return
-            }
-            let completionKey = PendingLayoutKey(
-                state: completionState,
-                identifier: identifier,
-                locationName: locationName,
-                attributes: attributes
-            )
-            MPRoktLayout.mpLog("Triggering Rokt Swift UI re-render")
-            DispatchQueue.main.async {
-                let storeResult = Self.storePendingPreparedLayout(
-                    preparedAttributes: preparedAttributes,
-                    options: options,
-                    for: completionKey,
-                    initialState: initialState,
-                    attributesCurrent: attributesCurrent
-                )
-                // End the old request if the workspace, session, or user account changed before refresh.
-                guard storeResult != .sessionEnded else { return }
-                if sdkTriggered.wrappedValue {
-                    sdkTriggered.wrappedValue = false
-                    sdkTriggered.wrappedValue = true
-                }
-                for refresh in waitingRefreshes {
-                    refresh()
-                }
+            if Thread.isMainThread {
+                finishOnMain()
+            } else {
+                DispatchQueue.main.async(execute: finishOnMain)
             }
         }
     }
 
-    private static func ensureSessionInvalidationRegistered() {
+    private static func ensureWorkspaceStopHandlerRegistered() {
         let shouldRegister: Bool
-        pendingLock.lock()
-        if !didRegisterSessionInvalidation {
-            didRegisterSessionInvalidation = true
+        stateLock.lock()
+        if !didRegisterWorkspaceStopHandler {
+            didRegisterWorkspaceStopHandler = true
             shouldRegister = true
         } else {
             shouldRegister = false
         }
-        pendingLock.unlock()
+        stateLock.unlock()
 
-        if shouldRegister {
-            MPRoktKitImplementation.setLayoutSessionInvalidationHandler {
-                Self.purgeStalePreparedLayouts()
+        guard shouldRegister else { return }
+
+        MPRoktKitImplementation.setLayoutWorkspaceStopHandler { stoppedEpochs in
+            Self.handleWorkspaceStop(epochs: stoppedEpochs)
+        }
+    }
+
+    private static func registerActivePreparation(_ preparation: ActiveDeferredPreparation) -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        nextPreparationID &+= 1
+        let id = nextPreparationID
+        activePreparations[id] = preparation
+        return id
+    }
+
+    private static func removeActivePreparation(id: UInt64) -> ActiveDeferredPreparation? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activePreparations.removeValue(forKey: id)
+    }
+
+    private static func handleWorkspaceStop(epochs: ClosedRange<UInt64>) {
+        let cancelled: [ActiveDeferredPreparation]
+        stateLock.lock()
+        var remaining: [UInt64: ActiveDeferredPreparation] = [:]
+        var matched: [ActiveDeferredPreparation] = []
+        for (id, preparation) in activePreparations {
+            if epochs.contains(preparation.workspaceEpoch) {
+                matched.append(preparation)
+            } else {
+                remaining[id] = preparation
             }
         }
-    }
-
-    private static func beginOrJoinInFlightPreparation(
-        for key: InFlightLayoutKey,
-        refresh: @escaping () -> Void
-    ) -> Bool {
-        let current = MPRoktKitImplementation.activeLayoutState()
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        inFlightRefreshCallbacks = inFlightRefreshCallbacks.filter {
-            $0.key.workspaceEpoch == current.workspaceEpoch && $0.key.userID == current.userID
-        }
-        if var existing = inFlightRefreshCallbacks[key] {
-            existing.append(refresh)
-            inFlightRefreshCallbacks[key] = existing
-            return false
-        }
-        inFlightRefreshCallbacks[key] = []
-        return true
-    }
-
-    private static func finishInFlightPreparation(for key: InFlightLayoutKey) -> [() -> Void] {
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        return inFlightRefreshCallbacks.removeValue(forKey: key) ?? []
-    }
-
-    private static func storePendingPreparedLayout(
-        preparedAttributes: [String: String],
-        options: RoktPlacementOptions,
-        for key: PendingLayoutKey,
-        initialState: MPRoktKitImplementation.LayoutStateSnapshot,
-        attributesCurrent: Bool
-    ) -> PreparedLayoutStoreResult {
-        let current = MPRoktKitImplementation.activeLayoutState()
-        let storedToken: UInt64?
-        pendingLock.lock()
-        pendingPreparedLayouts = pendingPreparedLayouts.filter { $0.key.state == current }
-        if initialState.workspaceEpoch != current.workspaceEpoch || initialState.userID != current.userID {
-            pendingLock.unlock()
-            return .sessionEnded
-        }
-        if !attributesCurrent || key.state != current {
-            pendingLock.unlock()
-            return .staleAttributes
-        }
-        nextPendingToken &+= 1
-        let token = nextPendingToken
-        pendingPreparedLayouts[key] = PendingPreparedLayout(
-            token: token,
-            preparedAttributes: preparedAttributes,
-            options: options,
-            activeLeases: 0
-        )
-        if pendingPreparedLayouts.count > maxPendingPreparedLayouts,
-           let oldestKey = pendingPreparedLayouts.min(by: { $0.value.token < $1.value.token })?.key {
-            pendingPreparedLayouts.removeValue(forKey: oldestKey)
-        }
-        storedToken = token
-        pendingLock.unlock()
-        if let storedToken {
-            scheduleUnclaimedExpiry(for: key, token: storedToken)
-        }
-        return .stored
-    }
-
-    private static func scheduleUnclaimedExpiry(for key: PendingLayoutKey, token: UInt64) {
-        let observer = CFRunLoopObserverCreateWithHandler(
-            kCFAllocatorDefault,
-            CFRunLoopActivity.beforeWaiting.rawValue,
-            false,
-            CFIndex.max
-        ) { _, _ in
-            Self.expireUnclaimedPreparedLayout(for: key, token: token)
-        }
-        if let observer {
-            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
-        }
-    }
-
-    private static func expireUnclaimedPreparedLayout(for key: PendingLayoutKey, token: UInt64) {
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        guard let entry = pendingPreparedLayouts[key],
-              entry.token == token,
-              entry.activeLeases == 0 else {
-            return
-        }
-        pendingPreparedLayouts.removeValue(forKey: key)
-    }
-
-    private static func claimPendingPreparedLayout(
-        for key: PendingLayoutKey
-    ) -> (PendingPreparedLayout, MountedLayoutLease)? {
-        let current = MPRoktKitImplementation.activeLayoutState()
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        pendingPreparedLayouts = pendingPreparedLayouts.filter { $0.key.state == current }
-        guard key.state == current,
-              var entry = pendingPreparedLayouts[key] else {
-            return nil
-        }
-        entry.activeLeases += 1
-        pendingPreparedLayouts[key] = entry
-        let token = entry.token
-        let lease = MountedLayoutLease {
-            Self.releasePreparedLayoutLease(for: key, token: token)
-        }
-        return (entry, lease)
-    }
-
-    private static func releasePreparedLayoutLease(for key: PendingLayoutKey, token: UInt64) {
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        guard var entry = pendingPreparedLayouts[key],
-              entry.token == token else {
-            return
-        }
-        entry.activeLeases = max(0, entry.activeLeases - 1)
-        if entry.activeLeases == 0 {
-            pendingPreparedLayouts.removeValue(forKey: key)
-        } else {
-            pendingPreparedLayouts[key] = entry
-        }
-    }
-
-    private static func purgeStalePreparedLayouts() {
-        let current = MPRoktKitImplementation.activeLayoutState()
-        pendingLock.lock()
-        defer { pendingLock.unlock() }
-        pendingPreparedLayouts = pendingPreparedLayouts.filter { $0.key.state == current }
-        inFlightRefreshCallbacks = inFlightRefreshCallbacks.filter {
-            $0.key.workspaceEpoch == current.workspaceEpoch && $0.key.userID == current.userID
+        activePreparations = remaining
+        cancelled = matched
+        stateLock.unlock()
+        for preparation in cancelled {
+            preparation.completionBox.complete(nil)
         }
     }
 
