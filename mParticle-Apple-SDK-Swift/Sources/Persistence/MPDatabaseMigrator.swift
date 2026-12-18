@@ -75,11 +75,13 @@ public final class MPDatabaseMigratorPRIVATE: NSObject {
         // migration opens it, so a migration that fails does not leave its events unprotected.
         fileSystem.protectDatabaseFiles(atPath: oldPath)
         fileSystem.protectDatabaseFiles(atPath: currentPath)
-        let current = try MPSQLiteConnection(path: currentPath, logger: logger)
-        try createCurrentSchema(in: current, version: currentVersion)
         let old = try MPSQLiteConnection(path: oldPath, logger: logger)
+        defer { old.close() }
         try deleteExpiredRecords(in: old)
 
+        let current = try MPSQLiteConnection(path: currentPath, logger: logger)
+        defer { current.close() }
+        try createCurrentSchema(in: current, version: currentVersion)
         try current.transaction {
             try migrateSessions(from: old, to: current)
             try migrateMessages(from: old, to: current)

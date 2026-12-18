@@ -237,7 +237,26 @@ extension MPPersistenceStorePRIVATE {
     }
 
     func moveDatabaseContentFromMpidZero(to mpid: NSNumber) throws {
-        let connection = try requireConnection()
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        remapPendingMessagesFromMpidZero(to: mpid)
+        let connection: MPSQLiteConnection
+        do {
+            connection = try openConnection()
+        } catch {
+            if Self.isRetryableError(error) {
+                recordPendingMpidZeroRemap(mpid)
+            }
+            throw error
+        }
+        if hasPendingWrites {
+            try? replayPendingWritesLocked(using: connection)
+        }
+        try applyMpidZeroRemap(to: mpid, using: connection)
+        clearPendingMpidZeroRemap()
+    }
+
+    func applyMpidZeroRemap(to mpid: NSNumber, using connection: MPSQLiteConnection) throws {
         try connection.transaction {
             for table in MPPersistenceSchemaPRIVATE.mpidKeyedTableNames {
                 guard let table = table as? String else {

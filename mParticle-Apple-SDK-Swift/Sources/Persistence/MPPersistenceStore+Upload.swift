@@ -103,7 +103,12 @@ extension MPPersistenceStorePRIVATE: MPUploadPersistingStore {
         deleting messages: [MPMessagePRIVATE],
         optedOut: Bool = false
     ) throws -> Bool {
-        let connection = try requireConnection()
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        let connection = try openConnection()
+        if hasPendingWrites {
+            try? replayPendingWritesLocked(using: connection)
+        }
         do {
             try connection.transaction {
                 for upload in uploads {

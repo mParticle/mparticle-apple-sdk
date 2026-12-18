@@ -76,6 +76,7 @@ static NSString *const kMPStateKey = @"state";
 #endif
 > {
     BOOL sdkInitialized;
+    NSObject *_persistenceLock;
 }
 
 @property (nonatomic, strong) MPPersistenceStorePRIVATE *persistenceStore;
@@ -163,6 +164,7 @@ MPLog* logger;
     }
 
     executor = (id<ExecutorProtocol>)[[MPExecutorPRIVATE alloc] init];
+    _persistenceLock = [[NSObject alloc] init];
     sdkInitialized = NO;
     _initialized = NO;
     _identity = [[MPIdentityApi alloc] init];
@@ -204,29 +206,33 @@ MPLog* logger;
 }
 
 - (void)initializePersistence {
-    if (_persistenceStore || _persistenceAdapter) {
-        return;
+    @synchronized (_persistenceLock) {
+        if (_persistenceStore || _persistenceAdapter) {
+            return;
+        }
+        MPPersistenceFileSystemPRIVATE *fileSystem =
+            [[MPPersistenceFileSystemPRIVATE alloc] initWithLogger:logger];
+        [fileSystem migrateLegacyDatabaseDirectoryIfNeeded];
+        [fileSystem removeLegacySessionNumberFileIfNeeded];
+        MPPersistenceUploadSettingsCodec *codec = [[MPPersistenceUploadSettingsCodec alloc] init];
+        MPDatabaseMigratorPRIVATE *migrator =
+            [[MPDatabaseMigratorPRIVATE alloc] initWithDatabaseVersions:MPPersistenceSchemaPRIVATE.databaseVersions
+                                                             fileSystem:fileSystem
+                                                                 logger:logger
+                                                 uploadSettingsProvider:[[MPPersistenceUploadSettingsProvider alloc] initWithStateMachine:_stateMachine
+                                                                                                                       networkOptions:_networkOptions]
+                                                   uploadSettingsCodec:codec];
+        NSNumber *version = migrator.versionNeedingMigration;
+        BOOL needsDeferredMigration = NO;
+        if (version != nil) {
+            needsDeferredMigration = ![migrator migrateFromVersion:version];
+        }
+        _persistenceStore = [[MPPersistenceStorePRIVATE alloc] initWithFileSystem:fileSystem
+                                                                           logger:logger
+                                                              uploadSettingsCodec:codec
+                                                                         migrator:needsDeferredMigration ? migrator : nil];
+        _persistenceAdapter = [[MPPersistenceAdapter alloc] initWithStore:_persistenceStore];
     }
-    MPPersistenceFileSystemPRIVATE *fileSystem =
-        [[MPPersistenceFileSystemPRIVATE alloc] initWithLogger:logger];
-    [fileSystem migrateLegacyDatabaseDirectoryIfNeeded];
-    [fileSystem removeLegacySessionNumberFileIfNeeded];
-    MPPersistenceUploadSettingsCodec *codec = [[MPPersistenceUploadSettingsCodec alloc] init];
-    MPDatabaseMigratorPRIVATE *migrator =
-        [[MPDatabaseMigratorPRIVATE alloc] initWithDatabaseVersions:MPPersistenceSchemaPRIVATE.databaseVersions
-                                                         fileSystem:fileSystem
-                                                             logger:logger
-                                             uploadSettingsProvider:[[MPPersistenceUploadSettingsProvider alloc] initWithStateMachine:_stateMachine
-                                                                                                                   networkOptions:_networkOptions]
-                                               uploadSettingsCodec:codec];
-    NSNumber *version = migrator.versionNeedingMigration;
-    if (version != nil) {
-        (void)[migrator migrateFromVersion:version];
-    }
-    _persistenceStore = [[MPPersistenceStorePRIVATE alloc] initWithFileSystem:fileSystem
-                                                                       logger:logger
-                                                          uploadSettingsCodec:codec];
-    _persistenceAdapter = [[MPPersistenceAdapter alloc] initWithStore:_persistenceStore];
 }
 
 - (MPPersistenceStorePRIVATE *)persistenceStore {

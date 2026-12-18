@@ -1,4 +1,5 @@
 import CommonCrypto
+import Security
 import XCTest
 @testable import mParticle_Apple_SDK_Swift
 
@@ -138,9 +139,123 @@ final class MPConnectorSwiftTests: XCTestCase {
         for encodedCertificate in MPConnector.defaultPinnedCertificates() {
             let certificateData = try XCTUnwrap(Data(base64Encoded: encodedCertificate))
             let certificate = try XCTUnwrap(SecCertificateCreateWithData(nil, certificateData as CFData))
+            let summary = SecCertificateCopySubjectSummary(certificate) as String? ?? ""
             let subject = try XCTUnwrap(SecCertificateCopyNormalizedSubjectSequence(certificate) as Data?)
             let issuer = try XCTUnwrap(SecCertificateCopyNormalizedIssuerSequence(certificate) as Data?)
-            XCTAssertEqual(subject, issuer, "\(SecCertificateCopySubjectSummary(certificate) as String? ?? "")")
+            XCTAssertEqual(subject, issuer, summary)
+            XCTAssertTrue(
+                try Self.verifySelfSignature(of: certificate, derData: certificateData),
+                "Certificate is not self-signed by its own public key: \(summary)"
+            )
+        }
+    }
+
+    func testSelfSignatureVerificationRejectsMismatchedSignature() throws {
+        let certificateData = try XCTUnwrap(Data(base64Encoded: MPConnector.defaultPinnedCertificates()[0]))
+        var tamperedData = certificateData
+        // Flip the last byte of the signature BIT STRING while keeping subject, issuer, and key intact,
+        // matching a rollover certificate signed by a different key under the same subject/issuer DN.
+        tamperedData[tamperedData.count - 1] ^= 0xFF
+        let tamperedCertificate = try XCTUnwrap(SecCertificateCreateWithData(nil, tamperedData as CFData))
+        let subject = try XCTUnwrap(SecCertificateCopyNormalizedSubjectSequence(tamperedCertificate) as Data?)
+        let issuer = try XCTUnwrap(SecCertificateCopyNormalizedIssuerSequence(tamperedCertificate) as Data?)
+        XCTAssertEqual(subject, issuer)
+        XCTAssertFalse(try Self.verifySelfSignature(of: tamperedCertificate, derData: tamperedData))
+    }
+
+    private static func verifySelfSignature(of certificate: SecCertificate, derData: Data) throws -> Bool {
+        let bytes = [UInt8](derData)
+        let outer = try readDERTLV(in: bytes, at: 0)
+        guard outer.tag == 0x30, outer.valueEnd == bytes.count else {
+            return false
+        }
+
+        let tbs = try readDERTLV(in: bytes, at: outer.valueStart)
+        let algorithmSeq = try readDERTLV(in: bytes, at: tbs.valueEnd)
+        let signatureBitString = try readDERTLV(in: bytes, at: algorithmSeq.valueEnd)
+        guard algorithmSeq.tag == 0x30,
+              signatureBitString.tag == 0x03,
+              signatureBitString.valueStart < signatureBitString.valueEnd,
+              bytes[signatureBitString.valueStart] == 0x00,
+              signatureBitString.valueEnd == outer.valueEnd
+        else {
+            return false
+        }
+
+        let oid = try readDERTLV(in: bytes, at: algorithmSeq.valueStart)
+        guard oid.tag == 0x06,
+              let algorithm = signatureAlgorithm(forOID: Array(bytes[oid.valueStart..<oid.valueEnd])),
+              let publicKey = SecCertificateCopyKey(certificate)
+        else {
+            return false
+        }
+
+        let tbsData = Data(bytes[outer.valueStart..<tbs.valueEnd])
+        let signatureData = Data(bytes[(signatureBitString.valueStart + 1)..<signatureBitString.valueEnd])
+        return SecKeyVerifySignature(
+            publicKey,
+            algorithm,
+            tbsData as CFData,
+            signatureData as CFData,
+            nil
+        )
+    }
+
+    private struct DERTLV {
+        let tag: UInt8
+        let valueStart: Int
+        let valueEnd: Int
+    }
+
+    private static func readDERTLV(
+        in bytes: [UInt8],
+        at offset: Int
+    ) throws -> DERTLV {
+        guard offset + 2 <= bytes.count else {
+            throw NSError(domain: "MPConnectorSwiftTests", code: 1)
+        }
+        let tag = bytes[offset]
+        let lengthByte = bytes[offset + 1]
+        var cursor = offset + 2
+        let length: Int
+        if lengthByte < 0x80 {
+            length = Int(lengthByte)
+        } else {
+            let numBytes = Int(lengthByte & 0x7F)
+            guard numBytes > 0, numBytes <= 4, cursor + numBytes <= bytes.count else {
+                throw NSError(domain: "MPConnectorSwiftTests", code: 2)
+            }
+            var decoded = 0
+            for index in 0..<numBytes {
+                decoded = (decoded << 8) | Int(bytes[cursor + index])
+            }
+            cursor += numBytes
+            length = decoded
+        }
+        guard length >= 0, length <= bytes.count - cursor else {
+            throw NSError(domain: "MPConnectorSwiftTests", code: 3)
+        }
+        return DERTLV(tag: tag, valueStart: cursor, valueEnd: cursor + length)
+    }
+
+    private static func signatureAlgorithm(forOID oid: [UInt8]) -> SecKeyAlgorithm? {
+        switch oid {
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]:
+            return .rsaSignatureMessagePKCS1v15SHA1
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]:
+            return .rsaSignatureMessagePKCS1v15SHA256
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]:
+            return .rsaSignatureMessagePKCS1v15SHA384
+        case [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]:
+            return .rsaSignatureMessagePKCS1v15SHA512
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]:
+            return .ecdsaSignatureMessageX962SHA256
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]:
+            return .ecdsaSignatureMessageX962SHA384
+        case [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]:
+            return .ecdsaSignatureMessageX962SHA512
+        default:
+            return nil
         }
     }
 

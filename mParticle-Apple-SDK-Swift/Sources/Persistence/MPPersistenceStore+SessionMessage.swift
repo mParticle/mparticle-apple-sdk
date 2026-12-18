@@ -19,7 +19,13 @@ typealias MPPersistedMessageGroups =
 
 extension MPPersistenceStorePRIVATE: MPSessionPersisting, MPMessagePersisting {
     func saveSession(_ session: MPSessionPRIVATE) throws {
-        let statement = try requireConnection().prepare(
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        let connection = try openConnection()
+        if hasPendingWrites {
+            try? replayPendingWritesLocked(using: connection)
+        }
+        let statement = try connection.prepare(
             "INSERT INTO sessions "
                 + "(uuid, start_time, end_time, background_time, attributes_data, session_number, "
                 + "number_interruptions, event_count, suspend_time, length, mpid, session_user_ids, "
@@ -42,7 +48,7 @@ extension MPPersistenceStorePRIVATE: MPSessionPersisting, MPMessagePersisting {
         guard try statement.step() == .done else {
             return
         }
-        session.sessionId = sqlite3_last_insert_rowid(try requireConnection().handle)
+        session.sessionId = sqlite3_last_insert_rowid(connection.handle)
     }
 
     func updateSession(_ session: MPSessionPRIVATE) throws {
@@ -190,13 +196,38 @@ extension MPPersistenceStorePRIVATE: MPSessionPersisting, MPMessagePersisting {
     func saveMessage(_ message: MPMessagePRIVATE) throws {
         guard message.shouldUploadEvent,
               let messageType = message.messageType,
+              message.uuid != nil,
+              let messageData = message.messageData,
+              messageData.count <= MPPersistenceSchemaPRIVATE.maxBytesPerEvent(for: messageType)
+        else {
+            return
+        }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        do {
+            let connection = try openConnection()
+            if hasPendingWrites {
+                try replayPendingWritesLocked(using: connection)
+            }
+            try insertMessage(message, using: connection)
+        } catch {
+            if Self.isRetryableError(error) {
+                bufferPendingMessage(message)
+            }
+            throw error
+        }
+    }
+
+    func insertMessage(_ message: MPMessagePRIVATE, using connection: MPSQLiteConnection) throws {
+        guard message.shouldUploadEvent,
+              let messageType = message.messageType,
               let uuid = message.uuid,
               let messageData = message.messageData,
               messageData.count <= MPPersistenceSchemaPRIVATE.maxBytesPerEvent(for: messageType)
         else {
             return
         }
-        let statement = try requireConnection().prepare(
+        let statement = try connection.prepare(
             "INSERT INTO messages "
                 + "(message_type, session_id, uuid, timestamp, message_data, upload_status, "
                 + "data_plan_id, data_plan_version, mpid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -220,7 +251,7 @@ extension MPPersistenceStorePRIVATE: MPSessionPersisting, MPMessagePersisting {
         }
         try statement.bind(message.userId.int64Value, at: 9)
         _ = try statement.step()
-        message.messageId = sqlite3_last_insert_rowid(try requireConnection().handle)
+        message.messageId = sqlite3_last_insert_rowid(connection.handle)
     }
 
     func deleteMessages(_ messages: [MPMessagePRIVATE]) throws {

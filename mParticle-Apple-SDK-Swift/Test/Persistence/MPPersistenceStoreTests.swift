@@ -1,4 +1,7 @@
 import SQLite3
+#if os(iOS)
+import UIKit
+#endif
 import XCTest
 @testable import mParticle_Apple_SDK_Swift
 
@@ -763,6 +766,329 @@ final class MPPersistenceStoreTests: XCTestCase {
         XCTAssertEqual(try messages.step(), .row)
         XCTAssertEqual(messages.string(at: 0), "queued")
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldPath))
+    }
+
+    func testPreUnlockSaveMessageIsBufferedAndReplayedOnProtectedDataAvailable() throws {
+        let databasePath = fileSystem.resolvedDatabasePath(
+            databaseName: MPPersistenceSchemaPRIVATE.databaseName(
+                for: MPPersistenceSchemaPRIVATE.currentDatabaseVersion
+            )
+        )
+        XCTAssertTrue(FileManager.default.createFile(atPath: databasePath, contents: Data()))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: databasePath)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath) }
+
+        let notificationCenter = NotificationCenter()
+        let replayQueue = DispatchQueue(label: "MPPersistenceStoreTests.replay")
+        #if os(iOS)
+        let notificationName = UIApplication.protectedDataDidBecomeAvailableNotification
+        #else
+        let notificationName = Notification.Name("MPPersistenceStoreTests.protectedDataAvailable")
+        #endif
+
+        let store = MPPersistenceStorePRIVATE(
+            fileSystem: fileSystem,
+            logger: logger,
+            mpidProvider: { 42 },
+            notificationCenter: notificationCenter,
+            protectedDataNotificationName: notificationName,
+            replayQueue: replayQueue
+        )
+        XCTAssertFalse(store.isDatabaseOpen)
+
+        let message = MPMessagePRIVATE(
+            sessionId: nil,
+            messageId: 0,
+            uuid: "pre-unlock-event",
+            messageType: "e",
+            messageData: Data(#"{"event":"background"}"#.utf8),
+            timestamp: 10,
+            uploadStatus: 1,
+            userId: 42,
+            dataPlanId: nil,
+            dataPlanVersion: nil
+        )
+        store.objectiveCSaveMessage(message)
+
+        XCTAssertFalse(store.isDatabaseOpen)
+        XCTAssertEqual(store.pendingWriteCount, 1)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath)
+        notificationCenter.post(name: notificationName, object: nil)
+        replayQueue.sync {}
+
+        XCTAssertTrue(store.isDatabaseOpen)
+        XCTAssertEqual(store.pendingWriteCount, 0)
+        let groups = try store.fetchMessagesForUploading()
+        XCTAssertEqual(groups[42]?[0]?["0"]?[0]?.map(\.uuid), ["pre-unlock-event"])
+    }
+
+    func testPreUnlockBufferIsBoundedAndRetainsNewestMessages() throws {
+        let databasePath = fileSystem.resolvedDatabasePath(
+            databaseName: MPPersistenceSchemaPRIVATE.databaseName(
+                for: MPPersistenceSchemaPRIVATE.currentDatabaseVersion
+            )
+        )
+        XCTAssertTrue(FileManager.default.createFile(atPath: databasePath, contents: Data()))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: databasePath)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath) }
+
+        let notificationCenter = NotificationCenter()
+        let replayQueue = DispatchQueue(label: "MPPersistenceStoreTests.bounded")
+        let notificationName = Notification.Name("MPPersistenceStoreTests.boundedReplay")
+        let store = MPPersistenceStorePRIVATE(
+            fileSystem: fileSystem,
+            logger: logger,
+            mpidProvider: { 42 },
+            notificationCenter: notificationCenter,
+            protectedDataNotificationName: notificationName,
+            maxPendingWrites: 3,
+            replayQueue: replayQueue
+        )
+
+        for index in 1...5 {
+            let message = MPMessagePRIVATE(
+                sessionId: nil,
+                messageId: 0,
+                uuid: "msg-\(index)",
+                messageType: "e",
+                messageData: Data(#"{"index":\#(index)}"#.utf8),
+                timestamp: 10,
+                uploadStatus: 1,
+                userId: 42,
+                dataPlanId: nil,
+                dataPlanVersion: nil
+            )
+            store.objectiveCSaveMessage(message)
+        }
+
+        XCTAssertEqual(store.pendingWriteCount, 3)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath)
+        notificationCenter.post(name: notificationName, object: nil)
+        replayQueue.sync {}
+
+        XCTAssertEqual(store.pendingWriteCount, 0)
+        let groups = try store.fetchMessagesForUploading()
+        XCTAssertEqual(groups[42]?[0]?["0"]?[0]?.map(\.uuid), ["msg-3", "msg-4", "msg-5"])
+    }
+
+    func testResetClearsPendingPreUnlockWrites() throws {
+        let databasePath = fileSystem.resolvedDatabasePath(
+            databaseName: MPPersistenceSchemaPRIVATE.databaseName(
+                for: MPPersistenceSchemaPRIVATE.currentDatabaseVersion
+            )
+        )
+        XCTAssertTrue(FileManager.default.createFile(atPath: databasePath, contents: Data()))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: databasePath)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath) }
+
+        let store = MPPersistenceStorePRIVATE(
+            fileSystem: fileSystem,
+            logger: logger,
+            mpidProvider: { 42 },
+            protectedDataNotificationName: nil
+        )
+        let message = MPMessagePRIVATE(
+            sessionId: nil,
+            messageId: 0,
+            uuid: "stale-pending",
+            messageType: "e",
+            messageData: Data(#"{"event":"stale"}"#.utf8),
+            timestamp: 10,
+            uploadStatus: 1,
+            userId: 42,
+            dataPlanId: nil,
+            dataPlanVersion: nil
+        )
+        store.objectiveCSaveMessage(message)
+        XCTAssertEqual(store.pendingWriteCount, 1)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath)
+        store.resetDatabase()
+
+        XCTAssertEqual(store.pendingWriteCount, 0)
+        XCTAssertTrue(try store.openDatabase())
+        XCTAssertTrue(try store.fetchMessagesForUploading().isEmpty)
+    }
+
+    func testFailedLaunchMigrationRetriesOnUnlockAndReplaysBufferedWrites() throws {
+        let oldPath = fileSystem.resolvedDatabasePath(databaseName: MPPersistenceSchemaPRIVATE.databaseName(for: 30))
+        let old = try MPSQLiteConnection(path: oldPath)
+        for sql in MPPersistenceSchemaPRIVATE.createTableStatements {
+            try old.execute(try XCTUnwrap(sql as? String))
+        }
+        try old.execute("DROP TABLE uploads")
+        try old.execute(
+            "CREATE TABLE uploads ("
+                + "_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, uuid TEXT NOT NULL, "
+                + "message_data BLOB NOT NULL, timestamp REAL NOT NULL, upload_type INTEGER NOT NULL, "
+                + "data_plan_id TEXT, data_plan_version INTEGER)"
+        )
+        try old.execute(
+            "INSERT INTO messages (message_type, uuid, timestamp, message_data, upload_status, mpid) "
+                + "VALUES ('e', 'migrated-queued', \(Date().timeIntervalSince1970), X'7B7D', 1, 42)"
+        )
+        try old.execute(MPPersistenceSchemaPRIVATE.userVersionPragma(for: 30))
+        old.close()
+
+        let codec = TestUploadSettingsCodec()
+        let migrator = MPDatabaseMigratorPRIVATE(
+            databaseVersions: [30, 31],
+            fileSystem: fileSystem,
+            logger: logger,
+            uploadSettingsProvider: { NSObject() },
+            uploadSettingsCodec: codec
+        )
+
+        // Simulate a pre-unlock launch where the earlier database cannot be opened.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: oldPath)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: oldPath) }
+
+        XCTAssertFalse(migrator.objectiveCMigrate(from: 30))
+
+        let notificationCenter = NotificationCenter()
+        let replayQueue = DispatchQueue(label: "MPPersistenceStoreTests.migrationRetry")
+        let notificationName = Notification.Name("MPPersistenceStoreTests.migrationUnlock")
+        let store = MPPersistenceStorePRIVATE(
+            fileSystem: fileSystem,
+            logger: logger,
+            mpidProvider: { 42 },
+            uploadSettingsCodec: codec,
+            migrator: migrator,
+            notificationCenter: notificationCenter,
+            protectedDataNotificationName: notificationName,
+            replayQueue: replayQueue
+        )
+
+        XCTAssertFalse(store.isDatabaseOpen)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.databasePath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldPath))
+
+        let bufferedMessage = MPMessagePRIVATE(
+            sessionId: nil,
+            messageId: 0,
+            uuid: "buffered-during-locked-migration",
+            messageType: "e",
+            messageData: Data(#"{"event":"pending"}"#.utf8),
+            timestamp: Date().timeIntervalSince1970 + 1,
+            uploadStatus: 1,
+            userId: 42,
+            dataPlanId: nil,
+            dataPlanVersion: nil
+        )
+        store.objectiveCSaveMessage(bufferedMessage)
+        XCTAssertEqual(store.pendingWriteCount, 1)
+
+        // Unlock: restore permissions and notify.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: oldPath)
+        notificationCenter.post(name: notificationName, object: nil)
+        replayQueue.sync {}
+
+        XCTAssertTrue(store.isDatabaseOpen)
+        XCTAssertEqual(store.pendingWriteCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.databasePath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldPath))
+
+        let groups = try store.fetchMessagesForUploading()
+        let uuids = groups[42]?[0]?["0"]?[0]?.compactMap(\.uuid) ?? []
+        XCTAssertEqual(uuids, ["migrated-queued", "buffered-during-locked-migration"])
+
+        // Re-opening after migration is idempotent.
+        store.closeDatabase()
+        XCTAssertTrue(try store.openDatabase())
+    }
+
+    func testPersistentlyFailingRetryableMigrationStopsBlockingAfterMaxAttempts() throws {
+        let oldPath = fileSystem.resolvedDatabasePath(databaseName: MPPersistenceSchemaPRIVATE.databaseName(for: 30))
+        XCTAssertTrue(FileManager.default.createFile(atPath: oldPath, contents: Data("locked".utf8)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: oldPath)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: oldPath) }
+
+        let codec = TestUploadSettingsCodec()
+        let migrator = MPDatabaseMigratorPRIVATE(
+            databaseVersions: [30, 31],
+            fileSystem: fileSystem,
+            logger: logger,
+            uploadSettingsProvider: { NSObject() },
+            uploadSettingsCodec: codec
+        )
+
+        let store = MPPersistenceStorePRIVATE(
+            fileSystem: fileSystem,
+            logger: logger,
+            mpidProvider: { 42 },
+            uploadSettingsCodec: codec,
+            migrator: migrator,
+            protectedDataNotificationName: nil,
+            maxMigrationAttempts: 2
+        )
+        XCTAssertFalse(store.isDatabaseOpen)
+
+        // Second attempt hits maxMigrationAttempts, stops blocking opens, and retains the legacy file.
+        XCTAssertTrue(try store.openDatabase())
+        XCTAssertTrue(store.isDatabaseOpen)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldPath))
+
+        let message = MPMessagePRIVATE(
+            sessionId: nil,
+            messageId: 0,
+            uuid: "post-abandon-event",
+            messageType: "e",
+            messageData: Data(#"{"event":"after"}"#.utf8),
+            timestamp: 10,
+            uploadStatus: 1,
+            userId: 42,
+            dataPlanId: nil,
+            dataPlanVersion: nil
+        )
+        try store.saveMessage(message)
+        let groups = try store.fetchMessagesForUploading()
+        XCTAssertEqual(groups[42]?[0]?["0"]?[0]?.map(\.uuid), ["post-abandon-event"])
+    }
+
+    func testDeferredMpidZeroRemapKeepsFirstTargetAcrossPreUnlockChanges() throws {
+        let initialStore = MPPersistenceStorePRIVATE(
+            fileSystem: fileSystem,
+            logger: logger,
+            mpidProvider: { 0 },
+            protectedDataNotificationName: nil
+        )
+        let diskMessage = MPMessagePRIVATE(
+            sessionId: nil,
+            messageId: 0,
+            uuid: "disk-anon",
+            messageType: "e",
+            messageData: Data(#"{"event":"anon"}"#.utf8),
+            timestamp: 10,
+            uploadStatus: 1,
+            userId: 0,
+            dataPlanId: nil,
+            dataPlanVersion: nil
+        )
+        try initialStore.saveMessage(diskMessage)
+        let databasePath = initialStore.databasePath
+        initialStore.closeDatabase()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: databasePath)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath) }
+
+        let store = MPPersistenceStorePRIVATE(
+            fileSystem: fileSystem,
+            logger: logger,
+            mpidProvider: { 0 },
+            protectedDataNotificationName: nil
+        )
+        XCTAssertFalse(store.isDatabaseOpen)
+
+        XCTAssertThrowsError(try store.moveDatabaseContentFromMpidZero(to: 101))
+        XCTAssertThrowsError(try store.moveDatabaseContentFromMpidZero(to: 202))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: databasePath)
+        XCTAssertTrue(try store.openDatabase())
+        let groups = try store.fetchMessagesForUploading()
+        XCTAssertEqual(groups[101]?[0]?["0"]?[0]?.map(\.uuid), ["disk-anon"])
+        XCTAssertNil(groups[202])
     }
 
     func testNegativeAndOverRangeOnDiskSessionCountersAreClamped() throws {
