@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -440,6 +441,126 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         self.assertEqual(parsed, {"ok": True})
         self.assertEqual(calls["n"], 2)
 
+    def test_main_pops_app_private_key_from_environ_before_jwt_and_checks(self) -> None:
+        matrix_path = self.root / "matrix.json"
+        matrix_path.write_text(json.dumps([self._kit()]), encoding="utf-8")
+        summary_path = self.root / "summary.md"
+        observed_env_in_jwt: list[bool] = []
+        observed_env_in_check: list[bool] = []
+
+        def fake_create_jwt(client_id: str, pem: str, now: int | None = None) -> str:
+            observed_env_in_jwt.append("SDK_RELEASE_GITHUB_APP_PRIVATE_KEY" in os.environ)
+            self.assertEqual(client_id, "Iv1.testclient")
+            self.assertEqual(pem, "synthetic-test-key-value")
+            return "jwt_test"
+
+        def fake_check_kit(kit, **_kw):
+            observed_env_in_check.append("SDK_RELEASE_GITHUB_APP_PRIVATE_KEY" in os.environ)
+            return preflight.CheckResult(
+                kit_name=kit["name"],
+                dest_org=kit["dest_org"],
+                dest_repo=kit["dest_repo"],
+                ok=True,
+                status="empty-ready",
+                detail="ok",
+            )
+
+        env = {
+            "MATRIX_PATH": str(matrix_path),
+            "GITHUB_TOKEN": "ghs_test",
+            "SDK_RELEASE_GITHUB_CLIENT_ID": "Iv1.testclient",
+            "SDK_RELEASE_GITHUB_APP_PRIVATE_KEY": "synthetic-test-key-value",
+            "GITHUB_STEP_SUMMARY": str(summary_path),
+            "PREFLIGHT_TIMEOUT_MINUTES": "25",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(preflight, "create_app_jwt", side_effect=fake_create_jwt),
+            mock.patch.object(preflight, "check_kit", side_effect=fake_check_kit),
+        ):
+            rc = preflight.main([])
+            self.assertNotIn("SDK_RELEASE_GITHUB_APP_PRIVATE_KEY", os.environ)
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed_env_in_jwt, [False])
+        self.assertEqual(observed_env_in_check, [False])
+        self.assertIn("25m", summary_path.read_text(encoding="utf-8"))
+
+    def test_render_summary_reports_timing_headroom_and_timeout_warning(self) -> None:
+        results = [
+            preflight.CheckResult(
+                "kit-a",
+                "example-org",
+                "example-kit-a",
+                True,
+                "existing-track",
+                "ok",
+                elapsed_s=620.0,
+                split_elapsed_s=600.0,
+            ),
+            preflight.CheckResult(
+                "kit-b",
+                "example-org",
+                "example-kit-b",
+                True,
+                "existing-track",
+                "ok",
+                elapsed_s=630.0,
+                split_elapsed_s=610.0,
+            ),
+        ]
+        md = preflight.render_summary(results, total_elapsed_s=1250.0, timeout_minutes=25)
+        self.assertIn("Elapsed: **20m 50.0s**", md)
+        self.assertIn("subtree splits: **20m 10.0s** across 2/2 kits", md)
+        self.assertIn("script headroom, excluding checkout and token steps: **4m 10.0s**", md)
+        self.assertIn("WARNING: Preflight runtime used 83% of the 25m timeout", md)
+        self.assertIn("10m 20.0s (split 10m 00.0s)", md)
+
+    def test_time_splits_mode_runs_serial_splits_without_tokens(self) -> None:
+        (self.root / "Kits" / "example" / "example-2").mkdir(parents=True)
+        matrix_path = self.root / "matrix.json"
+        matrix_path.write_text(
+            json.dumps(
+                [
+                    self._kit(),
+                    self._kit(name="missing-kit", local_path="Kits/missing"),
+                    self._kit(name="example-2", local_path="Kits/example/example-2"),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        summary_path = self.root / "summary.md"
+        seen_paths: list[str] = []
+
+        def fake_split(local_path: str, repo_root=None) -> str:
+            self.assertNotIn("SDK_RELEASE_GITHUB_APP_PRIVATE_KEY", os.environ)
+            seen_paths.append(local_path)
+            return "a" * 40
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "MATRIX_PATH": str(matrix_path),
+                    "GITHUB_STEP_SUMMARY": str(summary_path),
+                    "SDK_RELEASE_GITHUB_APP_PRIVATE_KEY": "secret-should-be-popped",
+                },
+                clear=True,
+            ),
+            mock.patch.object(preflight, "compute_subtree_split_sha", side_effect=fake_split),
+            mock.patch.object(preflight.Path, "cwd", return_value=self.root),
+        ):
+            rc = preflight.main(["--time-splits"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(seen_paths, ["Kits/example/example-1", "Kits/example/example-2"])
+        summary_md = summary_path.read_text(encoding="utf-8")
+        self.assertIn("Subtree Split Timing", summary_md)
+        self.assertIn("split-timed", summary_md)
+        self.assertIn("missing-local-path", summary_md)
+        self.assertIn("25m", summary_md)
+
+    def test_main_rejects_unknown_flags(self) -> None:
+        self.assertEqual(preflight.main(["--time-split"]), 2)
+
 
 class ReleasePublishSummaryTests(unittest.TestCase):
     def test_half_published_release_banner_and_ordering(self) -> None:
@@ -556,6 +677,28 @@ class ReleasePublishSummaryTests(unittest.TestCase):
                 "tok",
                 urlopen_fn=fake_urlopen,
             )
+
+    def test_preflight_only_summary_reflects_preflight_stage_outcome(self) -> None:
+        rows = [summary.KitSummaryRow("kit-a", "org", "repo-a", "skipped", "", "")]
+        passed_md = summary.render_summary(
+            rows,
+            release_tag="v9.9.1",
+            dry_run=True,
+            stage_results=[("Preflight kit mirrors", "success"), ("Mirror & Release kits", "skipped")],
+            preflight_only=True,
+        )
+        self.assertIn("Preflight-only run passed", passed_md)
+        self.assertNotIn("Dry run incomplete", passed_md)
+
+        failed_md = summary.render_summary(
+            rows,
+            release_tag="v9.9.1",
+            dry_run=True,
+            stage_results=[("Preflight kit mirrors", "failure"), ("Mirror & Release kits", "skipped")],
+            preflight_only=True,
+        )
+        self.assertIn("Preflight-only run did not pass", failed_md)
+        self.assertNotIn("Preflight-only run passed", failed_md)
 
 
 if __name__ == "__main__":

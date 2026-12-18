@@ -21,6 +21,7 @@ The repository retains the podspecs, but releases no longer publish to CocoaPods
 
 > [!NOTE]
 > New kit track destination repos must be created completely empty (no README, `.gitignore`, or license) with the `rokt-releases` GitHub App installed (including on **ROKT** for `rokt-sdk-plus-ios`).
+> To time the preflight job and its serial `git subtree split` checks against the 25-minute job timeout without running macOS builds or mirroring, dispatch **Release – Publish** manually with `dry_run: true` and `preflight_only: true`.
 
 ## Post-release verification
 

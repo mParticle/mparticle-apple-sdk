@@ -249,6 +249,7 @@ def render_summary(
     release_tag: str,
     dry_run: bool,
     stage_results: list[tuple[str, str]],
+    preflight_only: bool = False,
 ) -> str:
     total = len(rows)
     succeeded = [r for r in rows if r.result == "success"]
@@ -257,11 +258,30 @@ def render_summary(
 
     lines = [f"## Release – Publish Summary (`{release_tag}`)", ""]
 
-    if dry_run:
+    if preflight_only:
+        preflight_stage = next((res for label, res in stage_results if label == "Preflight kit mirrors"), "")
+        if preflight_stage == "success":
+            lines.append(
+                "> **Preflight-only run**: core build, kit builds, and mirror pushes were skipped; "
+                "see the Kit Mirror Preflight timing summary above."
+            )
+            lines.append("")
+            lines.append(f"**Preflight-only run passed** ({total} kits skipped by request).")
+        else:
+            lines.append(
+                "> **Preflight-only run**: core build, kit builds, and mirror pushes were skipped."
+            )
+            lines.append("")
+            lines.append(
+                f"> **Preflight-only run did not pass** (preflight: `{preflight_stage or 'unknown'}`)."
+            )
+    elif dry_run:
         lines.append("> **Dry run**: no mirror pushes or GitHub releases were created.")
         lines.append("")
 
-    if succeeded and (failed or other):
+    if preflight_only:
+        pass
+    elif succeeded and (failed or other):
         if dry_run:
             lines.append(
                 f"> **WARNING: Partial dry-run failure** — {len(succeeded)}/{total} kits succeeded, "
@@ -335,6 +355,7 @@ def main() -> int:
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+    preflight_only = os.environ.get("PREFLIGHT_ONLY", "false").strip().lower() == "true"
 
     if not repository or not run_id or not token:
         msg = "Missing GITHUB_REPOSITORY, GITHUB_RUN_ID, or GITHUB_TOKEN for release summary."
@@ -358,22 +379,27 @@ def main() -> int:
     ]
     release_tag = _read_release_tag(version_path)
 
-    try:
-        jobs = fetch_run_jobs(api_url, repository, run_id, token)
-    except Exception as exc:
-        err_md = f"## Release – Publish Summary (`{release_tag}`)\n\n> **ERROR**: Could not read Mirror & Release job results: {exc}\n"
-        print(f"::error::{exc}", file=sys.stderr)
-        if summary_path:
-            with open(summary_path, "a", encoding="utf-8") as fh:
-                fh.write(err_md)
-        return 1
+    mirror_stage_result = os.environ.get("MIRROR_KITS_RESULT", "")
+    if mirror_stage_result == "skipped":
+        jobs: list[dict[str, Any]] = []
+    else:
+        try:
+            jobs = fetch_run_jobs(api_url, repository, run_id, token)
+        except Exception as exc:
+            err_md = f"## Release – Publish Summary (`{release_tag}`)\n\n> **ERROR**: Could not read Mirror & Release job results: {exc}\n"
+            print(f"::error::{exc}", file=sys.stderr)
+            if summary_path:
+                with open(summary_path, "a", encoding="utf-8") as fh:
+                    fh.write(err_md)
+            return 1
 
-    rows = build_kit_rows(matrix, jobs, mirror_stage_result=os.environ.get("MIRROR_KITS_RESULT", ""))
+    rows = build_kit_rows(matrix, jobs, mirror_stage_result=mirror_stage_result)
     summary_md = render_summary(
         rows,
         release_tag=release_tag,
         dry_run=dry_run,
         stage_results=stage_results,
+        preflight_only=preflight_only,
     )
     print(summary_md)
     if summary_path:

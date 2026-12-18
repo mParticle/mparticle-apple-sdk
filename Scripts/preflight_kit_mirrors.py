@@ -36,6 +36,8 @@ RETRY_BACKOFF_SECONDS = 2.0
 MAX_RETRY_AFTER_SECONDS = 60.0
 GIT_REMOTE_TIMEOUT_SECONDS = 60
 GIT_SUBTREE_TIMEOUT_SECONDS = 300
+DEFAULT_TIMEOUT_MINUTES = 25
+TIMEOUT_WARNING_RATIO = 0.80
 JWT_TTL_SECONDS = 540
 JWT_REFRESH_AFTER_SECONDS = 420
 RELEASE_TAG_RE = re.compile(r"^refs/tags/v[0-9]")
@@ -120,6 +122,26 @@ class CheckResult:
     ok: bool
     status: str
     detail: str
+    elapsed_s: float = 0.0
+    split_elapsed_s: float | None = None
+
+
+def format_duration(seconds: float) -> str:
+    tenths = round(max(0.0, seconds) * 10)
+    if tenths < 600:
+        return f"{tenths / 10:.1f}s"
+    minutes, rem_tenths = divmod(tenths, 600)
+    return f"{minutes}m {rem_tenths / 10:04.1f}s"
+
+
+def _parse_timeout_minutes(raw: str | None) -> int:
+    if not raw:
+        return DEFAULT_TIMEOUT_MINUTES
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return DEFAULT_TIMEOUT_MINUTES
+    return val if val > 0 else DEFAULT_TIMEOUT_MINUTES
 
 
 def _is_truthy_flag(value: Any) -> bool:
@@ -350,13 +372,19 @@ def is_remote_main_ancestor_of_subtree(
     repo_root: Path | None = None,
     remote_url: str | None = None,
     split_sha_fn=compute_subtree_split_sha,
+    split_timing_out: list[float] | None = None,
     max_attempts: int = MAX_HTTP_ATTEMPTS,
     backoff_seconds: float = RETRY_BACKOFF_SECONDS,
     timeout_seconds: int = GIT_REMOTE_TIMEOUT_SECONDS,
 ) -> bool:
     """Return True iff remote_main_sha is an ancestor of git subtree split for local_path."""
     cwd = str(repo_root) if repo_root is not None else None
-    split_sha = split_sha_fn(local_path, repo_root=repo_root)
+    split_start = time.monotonic()
+    try:
+        split_sha = split_sha_fn(local_path, repo_root=repo_root)
+    finally:
+        if split_timing_out is not None:
+            split_timing_out.append(time.monotonic() - split_start)
 
     target_url = remote_url if remote_url is not None else f"https://github.com/{dest_org}/{dest_repo}.git"
     temp_ref = f"refs/preflight/{kit_name}"
@@ -617,7 +645,11 @@ def check_kit(
             ),
         )
 
+    split_timings: list[float] = []
     try:
+        ancestor_kwargs: dict[str, Any] = {"repo_root": repo_root}
+        if ancestor_fn is is_remote_main_ancestor_of_subtree:
+            ancestor_kwargs["split_timing_out"] = split_timings
         is_ancestor = ancestor_fn(
             kit_name,
             local_path,
@@ -625,7 +657,7 @@ def check_kit(
             dest_repo,
             remote_main_sha,
             org_token,
-            repo_root=repo_root,
+            **ancestor_kwargs,
         )
     except Exception as exc:
         return CheckResult(
@@ -635,7 +667,10 @@ def check_kit(
             ok=False,
             status="git-error",
             detail=str(exc),
+            split_elapsed_s=split_timings[0] if split_timings else None,
         )
+
+    split_elapsed_s = split_timings[0] if split_timings else None
 
     if is_ancestor:
         status_label = "existing-track" if _has_release_tag(tags) else "first-push-retry"
@@ -646,6 +681,7 @@ def check_kit(
             ok=True,
             status=status_label,
             detail=f"refs/heads/main ({remote_main_sha[:12]}) is an ancestor of {local_path}.",
+            split_elapsed_s=split_elapsed_s,
         )
 
     if _has_release_tag(tags):
@@ -659,6 +695,7 @@ def check_kit(
                 f"Destination repository {dest_org}/{dest_repo} refs/heads/main ({remote_main_sha[:12]}) "
                 f"has diverged from {local_path} subtree history."
             ),
+            split_elapsed_s=split_elapsed_s,
         )
 
     return CheckResult(
@@ -673,28 +710,132 @@ def check_kit(
             "— likely created with a README, .gitignore, or license). Recreate it empty and reinstall "
             "rokt-releases."
         ),
+        split_elapsed_s=split_elapsed_s,
     )
 
 
-def render_summary(results: list[CheckResult]) -> str:
+def render_summary(
+    results: list[CheckResult],
+    *,
+    total_elapsed_s: float | None = None,
+    timeout_minutes: int = DEFAULT_TIMEOUT_MINUTES,
+    mode: str = "preflight",
+) -> str:
     failed = [r for r in results if not r.ok]
     passed = [r for r in results if r.ok]
-    lines = ["## Kit Mirror Preflight", ""]
-    if failed:
+    total_s = total_elapsed_s if total_elapsed_s is not None else sum(r.elapsed_s for r in results)
+    split_times = [r.split_elapsed_s for r in results if r.split_elapsed_s is not None]
+    total_split_s = sum(split_times)
+    budget_s = timeout_minutes * 60.0
+    headroom_s = budget_s - total_s
+    headroom_label = (
+        f"-{format_duration(-headroom_s)} over budget" if headroom_s < 0 else format_duration(headroom_s)
+    )
+
+    heading = "## Kit Mirror Subtree Split Timing" if mode == "splits" else "## Kit Mirror Preflight"
+    lines = [heading, ""]
+    if mode == "splits":
+        if failed:
+            lines.append(f"**FAILED**: {len(failed)} of {len(results)} kit subtree split(s) failed.")
+        else:
+            lines.append(f"**PASSED**: timed all {len(results)} serial kit subtree split(s) (destination checks not run).")
+    elif failed:
         lines.append(f"**FAILED**: {len(failed)} of {len(results)} kit destination(s) failed preflight.")
     else:
         lines.append(f"**PASSED**: all {len(results)} kit destination(s) are ready.")
     lines.append("")
+    lines.append(
+        f"Elapsed: **{format_duration(total_s)}** "
+        f"(subtree splits: **{format_duration(total_split_s)}** across {len(split_times)}/{len(results)} kits) "
+        f"vs **{timeout_minutes}m** job timeout (script headroom, excluding checkout and token steps: **{headroom_label}**)."
+    )
+    if total_s >= budget_s * TIMEOUT_WARNING_RATIO:
+        pct = (total_s / budget_s) * 100.0 if budget_s > 0 else 100.0
+        lines.append("")
+        lines.append(
+            f"> **WARNING: Preflight runtime used {pct:.0f}% of the {timeout_minutes}m timeout** — "
+            "raise `timeout-minutes` on `preflight-kit-mirrors` or cache/reuse subtree splits."
+        )
+    lines.append("")
 
     ordered = failed + passed
-    lines.append("| Kit | Destination | Status | Detail |")
-    lines.append("|-----|-------------|--------|--------|")
+    lines.append("| Kit | Destination | Status | Duration | Detail |")
+    lines.append("|-----|-------------|--------|----------|--------|")
     for r in ordered:
         icon = "PASS" if r.ok else "FAIL"
-        safe_detail = r.detail.replace("|", "\\|")
-        lines.append(f"| `{r.kit_name}` | `{r.dest_org}/{r.dest_repo}` | **{icon}** (`{r.status}`) | {safe_detail} |")
+        duration_cell = (
+            f"{format_duration(r.elapsed_s)} (split {format_duration(r.split_elapsed_s)})"
+            if r.split_elapsed_s is not None
+            else format_duration(r.elapsed_s)
+        )
+        safe_detail = " ".join(r.detail.splitlines()).replace("|", "\\|")
+        lines.append(
+            f"| `{r.kit_name}` | `{r.dest_org}/{r.dest_repo}` | **{icon}** (`{r.status}`) | "
+            f"{duration_cell} | {safe_detail} |"
+        )
     lines.append("")
     return "\n".join(lines)
+
+
+def time_all_splits(
+    matrix: list[dict[str, Any]],
+    *,
+    repo_root: Path,
+    split_sha_fn=None,
+) -> tuple[list[CheckResult], float]:
+    """Time serial git subtree split across every kit in matrix without remote API calls."""
+    split_fn = compute_subtree_split_sha if split_sha_fn is None else split_sha_fn
+    run_start = time.monotonic()
+    results: list[CheckResult] = []
+    for kit in matrix:
+        kit_name = str(kit["name"])
+        local_path = str(kit["local_path"])
+        dest_org = str(kit.get("dest_org") or DEFAULT_DEST_ORG)
+        dest_repo = str(kit["dest_repo"])
+        kit_start = time.monotonic()
+        if not (repo_root / local_path).is_dir():
+            results.append(
+                CheckResult(
+                    kit_name=kit_name,
+                    dest_org=dest_org,
+                    dest_repo=dest_repo,
+                    ok=False,
+                    status="missing-local-path",
+                    detail=f"Local kit path '{local_path}' does not exist in checkout.",
+                    elapsed_s=time.monotonic() - kit_start,
+                )
+            )
+            continue
+        try:
+            sha = split_fn(local_path, repo_root=repo_root)
+            elapsed = time.monotonic() - kit_start
+            results.append(
+                CheckResult(
+                    kit_name=kit_name,
+                    dest_org=dest_org,
+                    dest_repo=dest_repo,
+                    ok=True,
+                    status="split-timed",
+                    detail=f"git subtree split -> {sha[:12]}",
+                    elapsed_s=elapsed,
+                    split_elapsed_s=elapsed,
+                )
+            )
+        except Exception as exc:
+            elapsed = time.monotonic() - kit_start
+            results.append(
+                CheckResult(
+                    kit_name=kit_name,
+                    dest_org=dest_org,
+                    dest_repo=dest_repo,
+                    ok=False,
+                    status="git-error",
+                    detail=str(exc),
+                    elapsed_s=elapsed,
+                    split_elapsed_s=elapsed,
+                )
+            )
+    return results, time.monotonic() - run_start
 
 
 def _load_org_tokens_from_env() -> dict[str, str]:
@@ -708,13 +849,70 @@ def _load_org_tokens_from_env() -> dict[str, str]:
     return tokens
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    # Pop the App private key before any child process starts.
+    private_key_pem = os.environ.pop("SDK_RELEASE_GITHUB_APP_PRIVATE_KEY", "").strip()
+
+    if args not in ([], ["--time-splits"]):
+        print(f"::error::Unknown arguments: {' '.join(args)}. Usage: preflight_kit_mirrors.py [--time-splits]", file=sys.stderr)
+        return 2
+    time_splits_only = args == ["--time-splits"]
+
     matrix_path = Path(os.environ.get("MATRIX_PATH", "Kits/matrix.json"))
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    timeout_minutes = _parse_timeout_minutes(os.environ.get("PREFLIGHT_TIMEOUT_MINUTES"))
+
+    repo_root = Path.cwd()
+    if time_splits_only:
+        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+        if not isinstance(matrix, list) or not matrix:
+            print(f"::error::Kit matrix at {matrix_path} is empty or invalid.", file=sys.stderr)
+            return 1
+        results, total_elapsed_s = time_all_splits(matrix, repo_root=repo_root)
+        for res in results:
+            if res.ok:
+                print(
+                    f"[PASS] {res.kit_name} ({res.dest_org}/{res.dest_repo}): "
+                    f"{res.status} in {format_duration(res.elapsed_s)} - {res.detail}"
+                )
+            else:
+                print(
+                    f"::error::{res.kit_name} ({res.dest_org}/{res.dest_repo}) "
+                    f"({format_duration(res.elapsed_s)}): {res.detail}"
+                )
+        if total_elapsed_s >= timeout_minutes * 60.0 * TIMEOUT_WARNING_RATIO:
+            print(
+                f"::warning::Subtree split timing {format_duration(total_elapsed_s)} reached "
+                f">=80% of the {timeout_minutes}m timeout.",
+                file=sys.stderr,
+            )
+        summary_md = render_summary(
+            results,
+            total_elapsed_s=total_elapsed_s,
+            timeout_minutes=timeout_minutes,
+            mode="splits",
+        )
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(summary_md)
+        failed = [r for r in results if not r.ok]
+        if failed:
+            print(
+                f"\nSubtree split timing failed for {len(failed)} of {len(results)} kit(s) "
+                f"in {format_duration(total_elapsed_s)}.",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"\nTimed {len(results)} serial subtree split(s) in {format_duration(total_elapsed_s)} "
+            f"(budget {timeout_minutes}m)."
+        )
+        return 0
+
     api_url = os.environ.get("GITHUB_API_URL", DEFAULT_API_URL).rstrip("/")
     github_token = os.environ.get("GITHUB_TOKEN", "").strip()
     client_id = os.environ.get("SDK_RELEASE_GITHUB_CLIENT_ID", "").strip()
-    private_key_pem = os.environ.get("SDK_RELEASE_GITHUB_APP_PRIVATE_KEY", "").strip()
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
 
     if not github_token:
         print("::error::Missing GITHUB_TOKEN for destination repository lookup.", file=sys.stderr)
@@ -732,6 +930,7 @@ def main() -> int:
         print(f"::error::Kit matrix at {matrix_path} is empty or invalid.", file=sys.stderr)
         return 1
 
+    run_start = time.monotonic()
     app_jwt = create_app_jwt(client_id, private_key_pem)
     jwt_created_at = time.monotonic()
 
@@ -744,10 +943,10 @@ def main() -> int:
         except Exception as exc:
             org_errors[org] = str(exc)
 
-    repo_root = Path.cwd()
     results: list[CheckResult] = []
 
     for kit in matrix:
+        kit_start = time.monotonic()
         if time.monotonic() - jwt_created_at >= JWT_REFRESH_AFTER_SECONDS:
             app_jwt = create_app_jwt(client_id, private_key_pem)
             jwt_created_at = time.monotonic()
@@ -771,22 +970,46 @@ def main() -> int:
                 app_jwt=app_jwt,
                 repo_root=repo_root,
             )
+        res.elapsed_s = time.monotonic() - kit_start
         results.append(res)
+        split_note = f", split {format_duration(res.split_elapsed_s)}" if res.split_elapsed_s is not None else ""
         if res.ok:
-            print(f"[PASS] {res.kit_name} ({res.dest_org}/{res.dest_repo}): {res.status} - {res.detail}")
+            print(
+                f"[PASS] {res.kit_name} ({res.dest_org}/{res.dest_repo}): "
+                f"{res.status} ({format_duration(res.elapsed_s)}{split_note}) - {res.detail}"
+            )
         else:
-            print(f"::error::{res.kit_name} ({res.dest_org}/{res.dest_repo}): {res.detail}")
+            print(
+                f"::error::{res.kit_name} ({res.dest_org}/{res.dest_repo}) "
+                f"({format_duration(res.elapsed_s)}{split_note}): {res.detail}"
+            )
 
-    summary_md = render_summary(results)
+    total_elapsed_s = time.monotonic() - run_start
+    if total_elapsed_s >= timeout_minutes * 60.0 * TIMEOUT_WARNING_RATIO:
+        print(
+            f"::warning::Preflight elapsed time {format_duration(total_elapsed_s)} reached "
+            f">=80% of the {timeout_minutes}m timeout.",
+            file=sys.stderr,
+        )
+
+    summary_md = render_summary(
+        results,
+        total_elapsed_s=total_elapsed_s,
+        timeout_minutes=timeout_minutes,
+    )
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as fh:
             fh.write(summary_md)
 
     failed = [r for r in results if not r.ok]
     if failed:
-        print(f"\nPreflight failed for {len(failed)} of {len(results)} kit(s).", file=sys.stderr)
+        print(
+            f"\nPreflight failed for {len(failed)} of {len(results)} kit(s) "
+            f"in {format_duration(total_elapsed_s)}.",
+            file=sys.stderr,
+        )
         return 1
-    print(f"\nPreflight passed for all {len(results)} kit(s).")
+    print(f"\nPreflight passed for all {len(results)} kit(s) in {format_duration(total_elapsed_s)}.")
     return 0
 
 
