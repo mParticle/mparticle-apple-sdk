@@ -556,10 +556,26 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         self.assertIn("Subtree Split Timing", summary_md)
         self.assertIn("split-timed", summary_md)
         self.assertIn("missing-local-path", summary_md)
-        self.assertIn("25m", summary_md)
+        self.assertIn(f"{preflight.DEFAULT_TIMEOUT_MINUTES}m", summary_md)
 
     def test_main_rejects_unknown_flags(self) -> None:
         self.assertEqual(preflight.main(["--time-split"]), 2)
+
+
+RELEASE_PUBLISH_WORKFLOW = SCRIPTS_DIR.parent / ".github" / "workflows" / "release-publish.yml"
+
+
+class PreflightTimeoutSyncTests(unittest.TestCase):
+    def test_script_default_stays_under_token_lifetime(self) -> None:
+        self.assertLess(preflight.DEFAULT_TIMEOUT_MINUTES, 60)
+
+    @unittest.skipUnless(RELEASE_PUBLISH_WORKFLOW.parent.is_dir(), "workflows folder is not in this checkout")
+    def test_workflow_timeout_matches_script_default(self) -> None:
+        workflow = RELEASE_PUBLISH_WORKFLOW.read_text(encoding="utf-8")
+        job = workflow.split("  preflight-kit-mirrors:\n", 1)[1].split("\n  build-kits:\n", 1)[0]
+        minutes = preflight.DEFAULT_TIMEOUT_MINUTES
+        self.assertIn(f"    timeout-minutes: {minutes}\n", job)
+        self.assertIn(f'PREFLIGHT_TIMEOUT_MINUTES: "{minutes}"', job)
 
 
 class ReleasePublishSummaryTests(unittest.TestCase):

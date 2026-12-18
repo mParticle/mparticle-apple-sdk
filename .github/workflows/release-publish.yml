@@ -144,8 +144,9 @@ jobs:
     needs: load-matrix
     runs-on: ubuntu-latest
     environment: release
-    # PREFLIGHT_TIMEOUT_MINUTES in the verify step below must match this value.
-    timeout-minutes: 25
+    # PREFLIGHT_TIMEOUT_MINUTES in the verify step below must match this value. The org tokens
+    # minted below are never refreshed and expire after 60 minutes, so stay under that.
+    timeout-minutes: 55
     permissions:
       contents: read
     steps:
@@ -184,7 +185,7 @@ jobs:
           SDK_RELEASE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
           # Keep equal to timeout-minutes on the preflight-kit-mirrors job above.
-          PREFLIGHT_TIMEOUT_MINUTES: "25"
+          PREFLIGHT_TIMEOUT_MINUTES: "55"
         run: python3 ./Scripts/preflight_kit_mirrors.py
 
   build-kits:
