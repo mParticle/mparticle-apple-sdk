@@ -88,14 +88,23 @@ public final class MPBackendStartupCoordinator: NSObject {
 
         host.messageQueue().async { [weak self] in
             guard let self, let owner = self.owner else { return }
-            owner.setPersistence(host.openPersistence())
+            let persistence = host.openPersistence()
+            owner.setPersistence(persistence)
 
-            // A different API key than last time means a workspace switch: batch what is stored
-            // under the old settings before starting, and drop the cached configuration. No stored
-            // settings counts as different, and the batching is then asked for with nil settings.
             let lastUploadSettings = host.lastUploadSettings()
-            if host.apiKey(ofUploadSettings: lastUploadSettings) != apiKey {
-                owner.prepareBatches?(forUploadSettings: lastUploadSettings)
+            let previousApiKey = host.apiKey(ofUploadSettings: lastUploadSettings)
+            if previousApiKey != apiKey {
+                // A decoded archive can still lack a workspace key.
+                if let lastUploadSettings, let previousApiKey, !previousApiKey.isEmpty {
+                    owner.prepareBatches?(forUploadSettings: lastUploadSettings)
+                } else if let persistence {
+                    let storedMessages = persistence.objectiveCFetchMessagesForUploading() as? [AnyHashable: Any]
+                    for group in MPUploadGrouping.groups(fromStoredMessages: storedMessages) {
+                        persistence.objectiveCDeleteMessages(group.messages)
+                    }
+                    persistence.objectiveCDeleteNetworkPerformanceMessages()
+                    persistence.objectiveCDeleteAllSessions(except: nil)
+                }
                 host.deleteCachedConfiguration()
             }
             host.storeUploadSettings(apiKey: apiKey, secret: secret, networkOptions: networkOptions)

@@ -21,6 +21,8 @@ private let kMPUserIdentitySharedGroupIdentifier = "sgi"
 private let kMResponseConfigurationKey = "responseConfiguration"
 private let kMResponseConfigurationMigrationKey = "responseConfigurationMigrated"
 private let kMResponseConfigurationCompressedKey = "responseConfigurationCompressed"
+private let kMPLastUploadSettingsPrefixedKey =
+    "\(NSUserDefaultsPrefix)\(Miscellaneous.kMPLastUploadSettingsUserDefaultsKey)"
 
 @objc
 public protocol MPUserDefaultsProtocol {
@@ -65,6 +67,11 @@ public protocol MPUserDefaultsProtocol {
 
     @objc public func mpObject(forKey key: String, userId: NSNumber) -> Any? {
         let prefixedKey = MPUserDefaults.prefixedKey(key, userId: userId)
+        if prefixedKey == kMPLastUploadSettingsPrefixedKey {
+            // The standard search list can include suites added by the app.
+            guard let domain = Bundle.main.bundleIdentifier else { return nil }
+            return UserDefaults.standard.persistentDomain(forName: domain)?[prefixedKey]
+        }
 
         var mpObject = customUserDefaults().object(forKey: prefixedKey)
         if mpObject == nil {
@@ -77,8 +84,13 @@ public protocol MPUserDefaultsProtocol {
         let prefixedKey = MPUserDefaults.prefixedKey(key, userId: userId)
 
         UserDefaults.standard.set(value, forKey: prefixedKey)
-        if sharedGroupID != nil {
-            UserDefaults(suiteName: sharedGroupID)?.set(value, forKey: prefixedKey)
+        if let sharedGroupID {
+            let groupDefaults = UserDefaults(suiteName: sharedGroupID)
+            if prefixedKey == kMPLastUploadSettingsPrefixedKey {
+                groupDefaults?.removeObject(forKey: prefixedKey)
+            } else {
+                groupDefaults?.set(value, forKey: prefixedKey)
+            }
         }
     }
 
@@ -86,7 +98,7 @@ public protocol MPUserDefaultsProtocol {
         let prefixedKey = MPUserDefaults.prefixedKey(key, userId: userId)
 
         UserDefaults.standard.removeObject(forKey: prefixedKey)
-        if sharedGroupID != nil {
+        if let sharedGroupID {
             UserDefaults(suiteName: sharedGroupID)?.removeObject(forKey: prefixedKey)
         }
     }
@@ -129,6 +141,9 @@ public protocol MPUserDefaultsProtocol {
         ) as? String
 
         if storedGroupID == groupIdentifier {
+            if let groupIdentifier, !groupIdentifier.isEmpty {
+                UserDefaults(suiteName: groupIdentifier)?.removeObject(forKey: kMPLastUploadSettingsPrefixedKey)
+            }
         } else if let groupIdentifier = groupIdentifier, !groupIdentifier.isEmpty {
             migrateToSharedGroupIdentifier(groupIdentifier: groupIdentifier)
         } else {
@@ -148,9 +163,10 @@ public protocol MPUserDefaultsProtocol {
         let predicate = NSPredicate(format: "SELF CONTAINS %@", NSUserDefaultsPrefix)
         let mParticleKeys = UserDefaults.standard.dictionaryRepresentation().keys.filter { predicate.evaluate(with: $0) }
 
-        for key in mParticleKeys {
+        for key in mParticleKeys where key != kMPLastUploadSettingsPrefixedKey {
             groupUserDefaults?.set(standardUserDefaults.object(forKey: key), forKey: key)
         }
+        groupUserDefaults?.removeObject(forKey: kMPLastUploadSettingsPrefixedKey)
 
         if let compressedFlag = standardUserDefaults.object(forKey: kMResponseConfigurationCompressedKey) {
             groupUserDefaults?.set(compressedFlag, forKey: kMResponseConfigurationCompressedKey)
@@ -161,7 +177,11 @@ public protocol MPUserDefaultsProtocol {
 
     @objc public func migrateFromSharedGroupIdentifier() {
         let standardUserDefaults = UserDefaults.standard
-        let groupUserDefaults = UserDefaults(suiteName: sharedGroupID)
+        let resolvedGroupID = sharedGroupID ?? (mpObject(
+            forKey: kMPUserIdentitySharedGroupIdentifier,
+            userId: connector.mpId()
+        ) as? String)
+        let groupUserDefaults = resolvedGroupID.flatMap { $0.isEmpty ? nil : UserDefaults(suiteName: $0) }
 
         let predicate = NSPredicate(format: "SELF CONTAINS %@", NSUserDefaultsPrefix)
         let mParticleKeys = UserDefaults.standard.dictionaryRepresentation().keys.filter { predicate.evaluate(with: $0) }
@@ -169,6 +189,7 @@ public protocol MPUserDefaultsProtocol {
         for key in mParticleKeys {
             groupUserDefaults?.removeObject(forKey: key)
         }
+        groupUserDefaults?.removeObject(forKey: kMPLastUploadSettingsPrefixedKey)
 
         let prefixedKey =
             MPUserDefaults.prefixedKey(kMPUserIdentitySharedGroupIdentifier, userId: connector.mpId())
@@ -336,11 +357,14 @@ public protocol MPUserDefaultsProtocol {
     }
 
     @objc public func resetDefaults() {
+        // Reset upload settings through their app-local path, not the merged defaults search list.
+        removeLastUploadSettings()
+
         let dict = UserDefaults.standard.dictionaryRepresentation()
         let predicate = NSPredicate(format: "SELF CONTAINS %@", NSUserDefaultsPrefix)
-        let mParticleKeys = dict.keys.filter { predicate.evaluate(with: $0) }
+        let mParticleKeys = dict.keys.filter { $0 != kMPLastUploadSettingsPrefixedKey && predicate.evaluate(with: $0) }
 
-        // Clear while the shared group is still active so both suites are wiped.
+        // Clear the compression flag while both defaults domains are still available.
         removeConfigurationCompressedFlag()
 
         if sharedGroupID != nil {
@@ -412,6 +436,7 @@ public protocol MPUserDefaultsProtocol {
         mpObject(forKey: Miscellaneous.MPSideloadedKitsCountUserDefaultsKey, userId: 0) as? UInt ?? 0
     }
 
+    /// Upload settings for this app's pending messages, stored only in the app's own defaults.
     @objc public func lastUploadSettingsData() -> Data? {
         return mpObject(forKey: Miscellaneous.kMPLastUploadSettingsUserDefaultsKey, userId: 0) as? Data
     }

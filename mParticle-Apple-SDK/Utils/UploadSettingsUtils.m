@@ -18,10 +18,14 @@
         if (data && !error) {
             [userDefaults setLastUploadSettingsData:data];
         } else {
+            MPUploadSettings *existingSettings = [self lastUploadSettingsWithUserDefaults:userDefaults];
+            if (!existingSettings || ![existingSettings.apiKey isEqualToString:lastUploadSettings.apiKey]) {
+                [userDefaults removeLastUploadSettings];
+            }
             MParticle* mparticle = MParticle.sharedInstance;
             MPLog* logger = [[MPLog alloc] initWithLogLevel:[MPLog fromRawValue:mparticle.logLevel]];
             logger.customLogger = mparticle.customLogger;
-            [logger error:[NSString stringWithFormat:@"Failed to archive upload settings: %@", error]];
+            [logger error:@"Failed to archive upload settings"];
         }
     } else {
         [userDefaults removeLastUploadSettings];
@@ -40,7 +44,7 @@
                                           fromData:(NSData *)obj
                                              error:&error];
 
-    if (settings) {
+    if (settings && !error) {
         return settings;
     }
 
@@ -48,7 +52,7 @@
         MParticle* mparticle = MParticle.sharedInstance;
         MPLog* logger = [[MPLog alloc] initWithLogLevel:[MPLog fromRawValue:mparticle.logLevel]];
         logger.customLogger = mparticle.customLogger;
-        [logger error:[NSString stringWithFormat:@"Failed to unarchive upload settings: %@", error]];
+        [logger error:@"Failed to unarchive upload settings"];
     }
     return nil;
 }

@@ -1152,6 +1152,121 @@ class MPUserDefaultsTests: XCTestCase {
         )
     }
 
+    func testUploadSettingsStayLocalAcrossSharedGroupMigration() throws {
+        let key = "mParticle::\(Miscellaneous.kMPLastUploadSettingsUserDefaultsKey)"
+        let suite = "group.\(UUID().uuidString)"
+        let groupDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            userDefaults.setSharedGroupIdentifier(nil)
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+        let localSettings = Data([1])
+        let legacySettings = Data([2])
+        groupDefaults.set(legacySettings, forKey: key)
+        userDefaults.setLastUploadSettingsData(localSettings)
+        userDefaults["mparticleKey"] = "shared-value"
+
+        userDefaults.setSharedGroupIdentifier(suite)
+
+        XCTAssertEqual(userDefaults.lastUploadSettingsData(), localSettings)
+        XCTAssertNil(groupDefaults.data(forKey: key))
+        XCTAssertEqual(groupDefaults.string(forKey: "mParticle::mparticleKey"), "shared-value")
+
+        groupDefaults.set(legacySettings, forKey: key)
+        let updatedSettings = Data([3])
+        userDefaults.setMPObject(updatedSettings, forKey: Miscellaneous.kMPLastUploadSettingsUserDefaultsKey, userId: 0)
+        XCTAssertEqual(userDefaults.lastUploadSettingsData(), updatedSettings)
+        XCTAssertNil(groupDefaults.data(forKey: key))
+
+        groupDefaults.set(legacySettings, forKey: key)
+        userDefaults.setSharedGroupIdentifier(nil)
+
+        XCTAssertEqual(userDefaults.lastUploadSettingsData(), updatedSettings)
+        XCTAssertNil(groupDefaults.data(forKey: key))
+    }
+
+    func testRemovingUploadSettingsNeverFallsBackToAnAddedDefaultsSuite() throws {
+        let key = "mParticle::\(Miscellaneous.kMPLastUploadSettingsUserDefaultsKey)"
+        let suite = "group.\(UUID().uuidString)"
+        let addedSuite = "group.added.\(UUID().uuidString)"
+        let groupDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let addedDefaults = try XCTUnwrap(UserDefaults(suiteName: addedSuite))
+        let standard = UserDefaults.standard
+        standard.addSuite(named: addedSuite)
+        defer {
+            standard.removeSuite(named: addedSuite)
+            userDefaults.setSharedGroupIdentifier(nil)
+            standard.removePersistentDomain(forName: suite)
+            standard.removePersistentDomain(forName: addedSuite)
+        }
+        let legacySettings = Data([2])
+        let addedSettings = Data([9])
+        addedDefaults.set(addedSettings, forKey: key)
+        userDefaults.setSharedGroupIdentifier(suite)
+        userDefaults.setLastUploadSettingsData(Data([1]))
+        groupDefaults.set(legacySettings, forKey: key)
+
+        userDefaults.removeLastUploadSettings()
+
+        XCTAssertNil(userDefaults.lastUploadSettingsData())
+        XCTAssertNil(groupDefaults.data(forKey: key))
+        XCTAssertEqual(addedDefaults.data(forKey: key), addedSettings)
+
+        userDefaults.setLastUploadSettingsData(Data([3]))
+        groupDefaults.set(legacySettings, forKey: key)
+        userDefaults.resetDefaults()
+
+        let appDomain = try XCTUnwrap(Bundle.main.bundleIdentifier)
+        XCTAssertNil(standard.persistentDomain(forName: appDomain)?[key])
+        XCTAssertNil(userDefaults.lastUploadSettingsData())
+        XCTAssertNil(groupDefaults.persistentDomain(forName: suite)?[key])
+        XCTAssertEqual(addedDefaults.data(forKey: key), addedSettings)
+
+        userDefaults.setSharedGroupIdentifier(suite)
+        groupDefaults.set(legacySettings, forKey: key)
+        let nextSettings = Data([4])
+        userDefaults.setLastUploadSettingsData(nextSettings)
+
+        XCTAssertEqual(userDefaults.lastUploadSettingsData(), nextSettings)
+        XCTAssertNil(groupDefaults.persistentDomain(forName: suite)?[key])
+    }
+
+    func testColdLaunchWithExistingGroupClearsSharedCopyWithoutDroppingLocalSettings() throws {
+        let key = "mParticle::\(Miscellaneous.kMPLastUploadSettingsUserDefaultsKey)"
+        let suite = "group.\(UUID().uuidString)"
+        let groupDefaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            UserDefaults.standard.removeObject(forKey: "mParticle::coldKey")
+            UserDefaults.standard.removeObject(forKey: "mParticle::coldWriteKey")
+            userDefaults.setSharedGroupIdentifier(nil)
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+        let localSettings = Data([5])
+        let legacySettings = Data([6])
+        userDefaults.setSharedGroupIdentifier(nil)
+        UserDefaults.standard.set(suite, forKey: "mParticle::sgi")
+        userDefaults.setLastUploadSettingsData(localSettings)
+        groupDefaults.set(legacySettings, forKey: key)
+        UserDefaults.standard.set("local-value", forKey: "mParticle::coldKey")
+        groupDefaults.set("group-value", forKey: "mParticle::coldKey")
+
+        // Cold launch with a matching stored group id scrubs the shared copy without activating group reads/writes.
+        let coldDefaults = MPUserDefaults(connector: connector)
+        coldDefaults.setSharedGroupIdentifier(suite)
+        XCTAssertEqual(coldDefaults.lastUploadSettingsData(), localSettings)
+        XCTAssertNil(groupDefaults.data(forKey: key))
+        XCTAssertEqual(coldDefaults["coldKey"] as? String, "local-value")
+        coldDefaults["coldWriteKey"] = "standard-only"
+        XCTAssertNil(groupDefaults.string(forKey: "mParticle::coldWriteKey"))
+
+        // Cold launch disabling the stored group clears the shared copy while keeping local upload settings.
+        groupDefaults.set(legacySettings, forKey: key)
+        let disablingDefaults = MPUserDefaults(connector: connector)
+        disablingDefaults.setSharedGroupIdentifier(nil)
+        XCTAssertEqual(disablingDefaults.lastUploadSettingsData(), localSettings)
+        XCTAssertNil(groupDefaults.data(forKey: key))
+    }
+
     // MARK: - Thread Safety Tests
 
     func testUserDefaultsSingletonThreadSafety() {

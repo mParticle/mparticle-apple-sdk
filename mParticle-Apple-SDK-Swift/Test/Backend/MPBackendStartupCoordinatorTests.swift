@@ -75,11 +75,21 @@ final class MPBackendStartupCoordinatorTests: XCTestCase {
         let last = NSObject()
         host.lastUploadSettingsValue = last
         host.uploadSettingsApiKeys[ObjectIdentifier(last)] = "old"
+        let queued = MPMessagePRIVATE(
+            sessionId: nil, messageId: 5, uuid: "queued-5", messageType: "e",
+            messageData: Data("{}".utf8), timestamp: 120, uploadStatus: 1,
+            userId: 1, dataPlanId: nil, dataPlanVersion: nil
+        )
+        persistence.messagesForUploading = NSMutableDictionary(dictionary: [
+            NSNumber(value: 1): [NSNumber(value: -1): ["0": [NSNumber(value: 0): [queued]]]]
+        ])
 
         start(apiKey: "new")
 
         XCTAssertEqual(owner.preparedUploadSettings.count, 1)
         XCTAssertTrue(owner.preparedUploadSettings.first.flatMap { $0 } === last)
+        XCTAssertTrue(persistence.deletedMessages.isEmpty)
+        XCTAssertEqual(persistence.deletedAllSessionsCount, 0)
         XCTAssertTrue(host.calls.contains("deleteCachedConfiguration"))
         XCTAssertTrue(host.calls.contains("restoreCachedConfiguration"))
     }
@@ -96,11 +106,49 @@ final class MPBackendStartupCoordinatorTests: XCTestCase {
         XCTAssertTrue(host.calls.contains("restoreCachedConfiguration"))
     }
 
-    func testAFirstStartWithNoStoredSettingsStillBatches() {
+    func testAStartWithoutStoredSettingsDeletesQueuedRecordsInsteadOfBatching() {
+        let queued = MPMessagePRIVATE(
+            sessionId: nil, messageId: 7, uuid: "queued-7", messageType: "e",
+            messageData: Data("{}".utf8), timestamp: 120, uploadStatus: 1,
+            userId: 1, dataPlanId: nil, dataPlanVersion: nil
+        )
+        persistence.messagesForUploading = NSMutableDictionary(dictionary: [
+            NSNumber(value: 1): [NSNumber(value: -1): ["0": [NSNumber(value: 0): [queued]]]]
+        ])
+
         start()
 
-        XCTAssertEqual(owner.preparedUploadSettings.count, 1)
-        XCTAssertNil(owner.preparedUploadSettings.first.flatMap { $0 })
+        XCTAssertTrue(owner.preparedUploadSettings.isEmpty)
+        XCTAssertEqual(persistence.deletedMessages.map(\.messageId), [7])
+        XCTAssertEqual(persistence.deletedNetworkPerformanceMessagesCount, 1)
+        XCTAssertEqual(persistence.deletedAllSessionsCount, 1)
+        XCTAssertTrue(host.calls.contains("deleteCachedConfiguration"))
+        XCTAssertEqual(host.storedUploadSettings.map(\.apiKey), ["key"])
+        XCTAssertTrue(host.calls.contains("restoreCachedConfiguration"))
+        XCTAssertEqual(owner.calls.filter { $0 == "upload" }.count, 1)
+    }
+
+    func testStoredSettingsWithAnEmptyWorkspaceKeyDeleteQueuedRecords() {
+        let last = NSObject()
+        host.lastUploadSettingsValue = last
+        host.uploadSettingsApiKeys[ObjectIdentifier(last)] = ""
+        let queued = MPMessagePRIVATE(
+            sessionId: nil, messageId: 9, uuid: "queued-9", messageType: "e",
+            messageData: Data("{}".utf8), timestamp: 120, uploadStatus: 1,
+            userId: 1, dataPlanId: nil, dataPlanVersion: nil
+        )
+        persistence.messagesForUploading = NSMutableDictionary(dictionary: [
+            NSNumber(value: 1): [NSNumber(value: -1): ["0": [NSNumber(value: 0): [queued]]]]
+        ])
+
+        start(apiKey: "new")
+
+        XCTAssertTrue(owner.preparedUploadSettings.isEmpty)
+        XCTAssertEqual(persistence.deletedMessages.map(\.messageId), [9])
+        XCTAssertEqual(persistence.deletedNetworkPerformanceMessagesCount, 1)
+        XCTAssertEqual(persistence.deletedAllSessionsCount, 1)
+        XCTAssertTrue(host.calls.contains("deleteCachedConfiguration"))
+        XCTAssertEqual(host.storedUploadSettings.map(\.apiKey), ["new"])
     }
 
     func testAFirstRunWritesTheFirstRunMessageAndStartsUploading() {

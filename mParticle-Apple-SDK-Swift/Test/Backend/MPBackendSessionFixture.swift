@@ -185,6 +185,10 @@ final class MPBackendRecordingPersistence: NSObject, MPBackendPersistence {
     // nil is the "no array at all" case the reporter distinguishes from an empty one.
     var breadcrumbs: NSArray?
     var crashSessions: NSArray?
+    var messagesForUploading: NSMutableDictionary?
+    var deletedMessages: [MPMessagePRIVATE] = []
+    var deletedAllSessionsCount = 0
+    var deletedNetworkPerformanceMessagesCount = 0
 
     func objectiveCSaveMessage(_ message: MPMessagePRIVATE) {
         calls.append("message")
@@ -223,11 +227,20 @@ final class MPBackendRecordingPersistence: NSObject, MPBackendPersistence {
     func objectiveCFetchPreviousSession() -> MPSessionPRIVATE? { calls.append("previous"); return previousSession }
     func objectiveCDeletePreviousSession() {}
     func objectiveCDeleteSession(_: MPSessionPRIVATE) {}
-    func objectiveCDeleteAllSessions(except _: MPSessionPRIVATE?) {}
+    func objectiveCDeleteAllSessions(except _: MPSessionPRIVATE?) {
+        calls.append("deleteAllSessions")
+        deletedAllSessionsCount += 1
+    }
     func objectiveCAppAndDeviceInfo(forSessionId _: NSNumber) -> NSDictionary { [:] }
-    func objectiveCDeleteMessages(_: [MPMessagePRIVATE]) {}
-    func objectiveCDeleteNetworkPerformanceMessages() {}
-    func objectiveCFetchMessagesForUploading() -> NSMutableDictionary? { nil }
+    func objectiveCDeleteMessages(_ messages: [MPMessagePRIVATE]) {
+        calls.append("deleteMessages")
+        deletedMessages.append(contentsOf: messages)
+    }
+    func objectiveCDeleteNetworkPerformanceMessages() {
+        calls.append("deleteNetworkPerformanceMessages")
+        deletedNetworkPerformanceMessagesCount += 1
+    }
+    func objectiveCFetchMessagesForUploading() -> NSMutableDictionary? { messagesForUploading }
     func objectiveCFetchUploadedMessages(in _: MPSessionPRIVATE) -> NSArray? { nil }
     func objectiveCFetchBreadcrumbs() -> NSArray? {
         calls.append("breadcrumbs")

@@ -9,6 +9,7 @@
 #import "MPConsentState.h"
 #import "MPCCPAConsent.h"
 #import "MPUploadSettings.h"
+#import "UploadSettingsUtils.h"
 
 @interface MParticle ()
 
@@ -54,6 +55,74 @@
     attributes = @{@"keyB":@"valueB"};
     integrationAttributes = [[MPIntegrationAttributes alloc] initWithIntegrationId:integrationId attributes:attributes];
     [persistence saveIntegrationAttributes:integrationAttributes];
+}
+
+- (void)testFailedArchiveClearsThePreviousUploadSettings {
+    MPUploadSettings *settings = [[MPUploadSettings alloc] init];
+    settings.apiKey = @"new-key";
+    id defaults = OCMClassMock([MPUserDefaults class]);
+    OCMStub([defaults lastUploadSettingsData]).andReturn(nil);
+    id archiver = OCMClassMock([NSKeyedArchiver class]);
+    @try {
+        OCMStub(ClassMethod([archiver archivedDataWithRootObject:settings
+                                           requiringSecureCoding:YES
+                                                           error:[OCMArg anyObjectRef]])).andReturn(nil);
+
+        [UploadSettingsUtils setLastUploadSettings:settings userDefaults:defaults];
+
+        OCMVerify([defaults removeLastUploadSettings]);
+    } @finally {
+        [archiver stopMocking];
+    }
+}
+
+- (void)testFailedArchivePreservesExistingSettingsForSameWorkspace {
+    MPUploadSettings *existing = [[MPUploadSettings alloc] init];
+    existing.apiKey = @"same-key";
+    MPUploadSettings *replacement = [[MPUploadSettings alloc] init];
+    replacement.apiKey = @"same-key";
+    NSData *existingData = [NSKeyedArchiver archivedDataWithRootObject:existing
+                                                 requiringSecureCoding:YES
+                                                                 error:nil];
+    XCTAssertNotNil(existingData);
+    id defaults = OCMClassMock([MPUserDefaults class]);
+    OCMStub([defaults lastUploadSettingsData]).andReturn(existingData);
+    [[defaults reject] removeLastUploadSettings];
+    id archiver = OCMClassMock([NSKeyedArchiver class]);
+    @try {
+        OCMStub(ClassMethod([archiver archivedDataWithRootObject:replacement
+                                           requiringSecureCoding:YES
+                                                           error:[OCMArg anyObjectRef]])).andReturn(nil);
+
+        [UploadSettingsUtils setLastUploadSettings:replacement userDefaults:defaults];
+
+        [defaults verify];
+    } @finally {
+        [archiver stopMocking];
+    }
+}
+
+- (void)testSettingsReturnedWithADecodeErrorAreRejected {
+    NSData *data = [NSData data];
+    MPUploadSettings *settings = [[MPUploadSettings alloc] init];
+    NSError *decodeError = [NSError errorWithDomain:NSCocoaErrorDomain
+                                              code:NSCoderReadCorruptError
+                                          userInfo:nil];
+    id defaults = OCMClassMock([MPUserDefaults class]);
+    OCMStub([defaults lastUploadSettingsData]).andReturn(data);
+    id unarchiver = OCMClassMock([NSKeyedUnarchiver class]);
+    @try {
+        OCMStub(ClassMethod([unarchiver unarchivedObjectOfClass:[MPUploadSettings class]
+                                                     fromData:data
+                                                        error:(NSError *__autoreleasing *)[OCMArg setTo:decodeError]])).andReturn(settings);
+
+        XCTAssertNil([UploadSettingsUtils lastUploadSettingsWithUserDefaults:defaults]);
+        OCMVerify(ClassMethod([unarchiver unarchivedObjectOfClass:[MPUploadSettings class]
+                                                       fromData:data
+                                                          error:[OCMArg anyObjectRef]]));
+    } @finally {
+        [unarchiver stopMocking];
+    }
 }
 
 - (void)configureCustomModules {
