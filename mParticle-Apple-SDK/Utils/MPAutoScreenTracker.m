@@ -68,6 +68,8 @@ static const char *const kUnnamedHostingRootsCSV =
 @interface MPAutoScreenSceneState : NSObject {
 @package
     uintptr_t _key;
+    __weak UIWindowScene *_scene;
+    __weak UIWindow *_window;
     __weak UIViewController *_activeController;
     NSString * _Nullable _activeScreenName;
     uint64_t _emissionId;
@@ -76,6 +78,7 @@ static const char *const kUnnamedHostingRootsCSV =
     MPAutoScreenClaimRecord * _Nullable _activeClaim;
     MPAutoScreenClaimRecord * _Nullable _committedClaim;
     NSMutableArray<MPAutoScreenClaimRecord *> *_presentedClaims;
+    NSMutableArray<MPAutoScreenClaimRecord *> *_suspendedClaims;
     MPAutoScreenSceneState * _Nullable _next;
 }
 @end
@@ -85,6 +88,7 @@ static const char *const kUnnamedHostingRootsCSV =
 - (instancetype)init {
     if ((self = [super init])) {
         _presentedClaims = [[NSMutableArray alloc] init];
+        _suspendedClaims = [[NSMutableArray alloc] init];
     }
     return self;
 }
@@ -576,6 +580,20 @@ static BOOL MPIsSameOrParentDescendant(__unsafe_unretained UIViewController *vc,
     return NO;
 }
 
+static BOOL MPIsInRootHierarchy(__unsafe_unretained UIViewController *vc,
+                                __unsafe_unretained UIViewController *root) {
+    UIViewController *cur = vc;
+    for (NSInteger depth = 0; cur && depth < 32; depth++) {
+        if (MPIsSameOrParentDescendant(cur, root)) return YES;
+        UIViewController *top = MPTopParentAncestor(cur);
+        if (top.isBeingDismissed) return NO;
+        UIViewController *presenter = top.presentingViewController;
+        if (!presenter || presenter == top || presenter == cur) break;
+        cur = presenter;
+    }
+    return NO;
+}
+
 static BOOL MPIsClaimStillPresented(__unsafe_unretained UIViewController *vc) {
     UIViewController *top = MPTopParentAncestor(vc);
     if (top.isBeingDismissed) return NO;
@@ -621,6 +639,17 @@ static BOOL MPIsControllerVisiblyPresentedAbove(__unsafe_unretained UIViewContro
     CGRect visibleRect = MPClippedRect(candidateView, window);
     if (CGRectIsNull(visibleRect) || CGRectIsEmpty(visibleRect)) return NO;
     return MPIsControllerPresentedAbove(candidate, leaf);
+}
+
+static BOOL MPIsAnyModalPresentedAbove(__unsafe_unretained UIViewController *vc) {
+    UIViewController *anchor = vc;
+    for (NSInteger depth = 0; anchor && depth < 32; anchor = anchor.parentViewController, depth++) {
+        UIViewController *presented = anchor.presentedViewController;
+        if (presented && !presented.isBeingDismissed && ![presented isKindOfClass:[UIAlertController class]]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL MPIsActiveExposed(__unsafe_unretained UIViewController *active, __unsafe_unretained UIViewController *skipped) {
@@ -866,6 +895,9 @@ static BOOL MPStateMatchesMode(__unsafe_unretained MPAutoScreenSceneState *st,
         for (NSUInteger i = 0, n = st->_presentedClaims.count; i < n; i++) {
             if (st->_presentedClaims[i]->_claimToken == token) return YES;
         }
+        for (NSUInteger i = 0, n = st->_suspendedClaims.count; i < n; i++) {
+            if (st->_suspendedClaims[i]->_claimToken == token) return YES;
+        }
         return NO;
     }
     if (mode == 1) return st->_activeClaim != nil && MPClaimMatches(st->_activeClaim, vc, name, claimId);
@@ -906,6 +938,57 @@ static MPAutoScreenSceneState * _Nullable MPFindStateLocked(__unsafe_unretained 
         if (cur->_key == key) return cur;
     }
     return nil;
+}
+
+static void MPStateRecordContainerLocked(__unsafe_unretained MPAutoScreenSceneState *s,
+                                         __unsafe_unretained UIWindowScene * _Nullable scene,
+                                         __unsafe_unretained UIWindow * _Nullable window) {
+    if (scene) s->_scene = scene;
+    if (window) s->_window = window;
+}
+
+static void MPSaveSuspendedClaimLocked(__unsafe_unretained MPAutoScreenSceneState *s,
+                                       __unsafe_unretained MPAutoScreenClaimRecord * _Nullable claim) {
+    if (!claim || !claim->_controller || claim->_name.length == 0) return;
+    UIViewController *owner = claim->_controller;
+    NSInteger replaceIndex = -1;
+    for (NSInteger i = (NSInteger)s->_suspendedClaims.count - 1; i >= 0; i--) {
+        MPAutoScreenClaimRecord *existing = s->_suspendedClaims[(NSUInteger)i];
+        if (!existing->_controller) {
+            [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+            if (replaceIndex > i) replaceIndex -= 1;
+        } else if (existing->_controller == owner) {
+            if (replaceIndex < 0) {
+                replaceIndex = i;
+                if (claim->_claimToken >= existing->_claimToken) {
+                    s->_suspendedClaims[(NSUInteger)i] = claim;
+                }
+            } else {
+                [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+                replaceIndex -= 1;
+            }
+        }
+    }
+    if (replaceIndex < 0) {
+        [s->_suspendedClaims addObject:claim];
+    }
+}
+
+static BOOL MPStateOwnsControllerLocked(__unsafe_unretained MPAutoScreenSceneState *cur,
+                                        __unsafe_unretained UIViewController *vc) {
+    if (cur->_activeController != nil && MPIsSameOrParentDescendant(cur->_activeController, vc)) return YES;
+    if (cur->_committedClaim && cur->_committedClaim->_controller != nil &&
+        MPIsSameOrParentDescendant(cur->_committedClaim->_controller, vc)) return YES;
+    if (cur->_activeClaim &&
+        ((cur->_activeClaim->_controller != nil && MPIsSameOrParentDescendant(cur->_activeClaim->_controller, vc)) ||
+         (cur->_activeClaim->_suppressionController != nil && MPIsSameOrParentDescendant(cur->_activeClaim->_suppressionController, vc)))) {
+        return YES;
+    }
+    for (NSUInteger i = 0, n = cur->_presentedClaims.count; i < n; i++) {
+        UIViewController *owner = cur->_presentedClaims[i]->_controller;
+        if (owner && MPIsSameOrParentDescendant(owner, vc)) return YES;
+    }
+    return NO;
 }
 
 static MPAutoScreenSceneState *MPStateLocked(__unsafe_unretained MPAutoScreenTracker *t, uintptr_t key) {
@@ -957,7 +1040,15 @@ static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t, BOOL 
                 rec->_needsSessionReemit = YES;
             }
         }
-        if (cur->_activeClaim != nil || cur->_presentedClaims.count > 0) {
+        for (NSInteger i = (NSInteger)cur->_suspendedClaims.count - 1; i >= 0; i--) {
+            MPAutoScreenClaimRecord *rec = cur->_suspendedClaims[(NSUInteger)i];
+            if (rec->_controller == nil) {
+                [cur->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+            } else if (reemitPreservedClaims) {
+                rec->_needsSessionReemit = YES;
+            }
+        }
+        if (cur->_activeClaim != nil || cur->_presentedClaims.count > 0 || cur->_suspendedClaims.count > 0) {
             cur->_next = keptHead;
             keptHead = cur;
         } else {
@@ -991,7 +1082,8 @@ static void MPRollbackEmission(__unsafe_unretained MPAutoScreenTracker *t,
                                __unsafe_unretained UIViewController * _Nullable emittedLeaf,
                                __unsafe_unretained NSArray<MPAutoScreenClaimRecord *> * _Nullable presentedLeafBackups,
                                __unsafe_unretained MPAutoScreenClaimRecord * _Nullable rollbackClaim,
-                               __unsafe_unretained MPAutoScreenClaimRecord * _Nullable rollbackPresentedClaim) {
+                               __unsafe_unretained MPAutoScreenClaimRecord * _Nullable rollbackPresentedClaim,
+                               __unsafe_unretained MPAutoScreenClaimRecord * _Nullable rollbackSuspendedClaim) {
     [t->_lock lock];
     NSUInteger backupCount = presentedLeafBackups.count;
     if (backupCount > 0) {
@@ -1025,7 +1117,9 @@ static void MPRollbackEmission(__unsafe_unretained MPAutoScreenTracker *t,
                 }
             } else if (s->_emissionId == emitId) {
                 MPStateClear(s, NO);
-                if (rollbackClaim && s->_activeClaim == nil) {
+                if (rollbackSuspendedClaim) {
+                    MPSaveSuspendedClaimLocked(s, rollbackSuspendedClaim);
+                } else if (rollbackClaim && s->_activeClaim == nil) {
                     s->_activeClaim = rollbackClaim;
                     for (NSUInteger pi = 0, pn = s->_presentedClaims.count; pi < pn; pi++) {
                         MPAutoScreenClaimRecord *rec = s->_presentedClaims[pi];
@@ -1084,6 +1178,15 @@ static void MPPerformClaimRollback(__unsafe_unretained MPAutoScreenTracker *t,
                 break;
             }
         }
+        for (NSUInteger i = 0, n = matchedState->_suspendedClaims.count; i < n; i++) {
+            MPAutoScreenClaimRecord *rec = matchedState->_suspendedClaims[i];
+            if (rec->_claimToken == token) {
+                if (!targetController) targetController = rec->_controller ?: controller;
+                [matchedState->_suspendedClaims removeObjectAtIndex:i];
+                didMatch = YES;
+                break;
+            }
+        }
         if (matchedState->_emissionId == token) {
             if (!targetController) {
                 UIViewController *owner = matchedState->_committedClaim ? matchedState->_committedClaim->_controller : nil;
@@ -1103,9 +1206,11 @@ static void MPPerformClaimRollback(__unsafe_unretained MPAutoScreenTracker *t,
 
 static void MPScheduleSettle(__unsafe_unretained MPAutoScreenTracker *t, __unsafe_unretained UIWindowScene * _Nullable scene, __unsafe_unretained UIViewController * _Nullable rootHint) {
     uintptr_t key = MPSceneKey(scene);
+    UIWindow *hintWindow = rootHint.viewIfLoaded.window;
     [t->_lock lock];
     uint64_t gen = t->_stateGeneration;
     MPAutoScreenSceneState *s = MPStateLocked(t, key);
+    MPStateRecordContainerLocked(s, scene, hintWindow);
     uint64_t token = ++s->_settleToken;
     s->_hasPendingSettle = YES;
     [t->_lock unlock];
@@ -1328,7 +1433,8 @@ static void MPInstallHooksOnce(void) {
                             controller:(nullable UIViewController *)controller
                                  scene:(nullable UIWindowScene *)scene {
     UIViewController *resolvedController = controller ?: [MPStateMachine_PRIVATE mp_resolveVisibleController];
-    UIWindowScene *resolvedScene = scene ?: resolvedController.viewIfLoaded.window.windowScene;
+    UIWindow *claimWindow = resolvedController.viewIfLoaded.window;
+    UIWindowScene *resolvedScene = scene ?: claimWindow.windowScene;
     BOOL isSmallChild = resolvedController ? MPIsSmallEmbeddedChild(resolvedController) : NO;
     UIViewController *resolvedSuppressionLeaf = (resolvedController && !isSmallChild)
         ? MPResolveLeaf(self, resolvedController, NO, 0, NO)
@@ -1340,12 +1446,16 @@ static void MPInstallHooksOnce(void) {
     uintptr_t key = MPSceneKey(resolvedScene);
 
     UIViewController *previousActiveController = nil;
+    MPAutoScreenClaimRecord *previousClaim = nil;
     NSArray<MPAutoScreenClaimRecord *> *existingPresentedClaims = @[];
+    NSArray<MPAutoScreenClaimRecord *> *existingSuspendedClaims = @[];
     if (!isSmallChild && resolvedController != nil) {
         [_lock lock];
         MPAutoScreenSceneState *snapshotState = MPFindStateLocked(self, key);
         previousActiveController = snapshotState ? snapshotState->_activeController : nil;
+        previousClaim = snapshotState ? (snapshotState->_committedClaim ?: snapshotState->_activeClaim) : nil;
         existingPresentedClaims = MPSnapshotPresentedClaimsLocked(snapshotState ? snapshotState->_presentedClaims : nil);
+        existingSuspendedClaims = MPSnapshotPresentedClaimsLocked(snapshotState ? snapshotState->_suspendedClaims : nil);
         [_lock unlock];
     }
 
@@ -1354,6 +1464,13 @@ static void MPInstallHooksOnce(void) {
     MPClaimTokenFlag *flags = (MPClaimTokenFlag *)flagsData.mutableBytes;
     if (flags == NULL) snapCount = 0;
     BOOL hasStale = NO;
+    NSUInteger suspCount = existingSuspendedClaims.count;
+    NSMutableData *suspFlagsData = suspCount > 0 ? [NSMutableData dataWithLength:suspCount * sizeof(MPClaimTokenFlag)] : nil;
+    MPClaimTokenFlag *suspFlags = (MPClaimTokenFlag *)suspFlagsData.mutableBytes;
+    if (suspFlags == NULL) suspCount = 0;
+    BOOL hasStaleSuspended = NO;
+    BOOL suspendsPreviousClaim = NO;
+    BOOL claimCoveredByModal = NO;
     UIViewController *underlyingPresentedLeaf = nil;
     UIViewController *resolvedTopAncestor = nil;
     if (!isSmallChild && resolvedController != nil) {
@@ -1365,14 +1482,44 @@ static void MPInstallHooksOnce(void) {
             if (!owner || !MPIsClaimStillPresented(owner)) {
                 flags[i].flags = 1;
                 hasStale = YES;
+            } else if (MPIsControllerVisiblyPresentedAbove(owner, resolvedController)) {
+                claimCoveredByModal = YES;
             }
         }
-        underlyingPresentedLeaf = MPResolveUnderlyingPresentedLeaf(
-            self,
-            resolvedController,
-            previousActiveController,
-            existingPresentedClaims
-        );
+        if (!claimCoveredByModal) {
+            UIViewController *prevClaimOwner = (previousClaim && previousClaim->_name.length > 0)
+                ? previousClaim->_controller : nil;
+            if (prevClaimOwner && prevClaimOwner != resolvedController &&
+                MPIsControllerVisiblyPresentedAbove(prevClaimOwner, resolvedController)) {
+                claimCoveredByModal = YES;
+            } else if (previousActiveController && previousActiveController != resolvedController &&
+                       MPIsControllerVisiblyPresentedAbove(previousActiveController, resolvedController)) {
+                claimCoveredByModal = YES;
+            }
+        }
+        if (!claimCoveredByModal) {
+            for (NSUInteger i = 0; i < suspCount; i++) {
+                MPAutoScreenClaimRecord *rec = existingSuspendedClaims[i];
+                suspFlags[i].token = rec->_claimToken;
+                UIViewController *owner = rec->_controller;
+                if (!owner || owner == resolvedController || !MPIsControllerPresentedAbove(resolvedController, owner)) {
+                    suspFlags[i].flags = 1;
+                    hasStaleSuspended = YES;
+                }
+            }
+            UIViewController *prevClaimOwner = previousClaim ? previousClaim->_controller : nil;
+            if (previousClaim && previousClaim->_name.length > 0 &&
+                prevClaimOwner != nil && prevClaimOwner != resolvedController &&
+                MPIsControllerPresentedAbove(resolvedController, prevClaimOwner)) {
+                suspendsPreviousClaim = YES;
+            }
+            underlyingPresentedLeaf = MPResolveUnderlyingPresentedLeaf(
+                self,
+                resolvedController,
+                previousActiveController,
+                existingPresentedClaims
+            );
+        }
     }
 
     [_lock lock];
@@ -1383,38 +1530,67 @@ static void MPInstallHooksOnce(void) {
         NSString *copiedName = [name copy];
         NSString *copiedClaimId = [claimId copy];
         MPAutoScreenSceneState *s = MPStateLocked(self, key);
-        s->_settleToken += 1;
-        s->_hasPendingSettle = NO;
+        MPStateRecordContainerLocked(s, resolvedScene, claimWindow);
         MPAutoScreenClaimRecord *claim = MPNewClaimRecord(
             resolvedController, suppressionTarget, copiedName, copiedClaimId, copiedAttributes, token, hasDeferredSuppressionTarget
         );
-        s->_activeClaim = claim;
-
-        if (hasStale || resolvedController != nil) {
-            for (NSInteger i = (NSInteger)s->_presentedClaims.count - 1; i >= 0; i--) {
-                MPAutoScreenClaimRecord *rec = s->_presentedClaims[(NSUInteger)i];
-                UIViewController *recOwner = rec->_controller;
-                if (!recOwner ||
-                    (hasStale && (MPFindTokenFlags(flags, snapCount, rec->_claimToken) & 1)) ||
-                    (resolvedController && (recOwner == resolvedController ||
-                        (rec->_isReleasedSheetSuppression && recOwner == resolvedTopAncestor)))) {
-                    [s->_presentedClaims removeObjectAtIndex:(NSUInteger)i];
+        if (claimCoveredByModal) {
+            if (hasStale) {
+                for (NSInteger i = (NSInteger)s->_presentedClaims.count - 1; i >= 0; i--) {
+                    MPAutoScreenClaimRecord *rec = s->_presentedClaims[(NSUInteger)i];
+                    if (!rec->_controller || (MPFindTokenFlags(flags, snapCount, rec->_claimToken) & 1)) {
+                        [s->_presentedClaims removeObjectAtIndex:(NSUInteger)i];
+                    }
                 }
             }
-        }
-        if (resolvedController && underlyingPresentedLeaf) {
-            [s->_presentedClaims addObject:MPNewClaimRecord(
-                resolvedController, underlyingPresentedLeaf, copiedName, copiedClaimId, copiedAttributes, token, NO
-            )];
-        }
-        if (suppressionTarget) {
-            s->_activeController = suppressionTarget;
-            s->_activeScreenName = copiedName;
-            s->_emissionId = token;
-            s->_committedClaim = claim;
-        }
-        if (_enabled) {
-            _hasLoggedInitialScreenInSession = YES;
+            MPSaveSuspendedClaimLocked(s, claim);
+            if (_enabled) {
+                _hasLoggedInitialScreenInSession = YES;
+            }
+        } else {
+            s->_settleToken += 1;
+            s->_hasPendingSettle = NO;
+            if (hasStaleSuspended || resolvedController != nil) {
+                for (NSInteger i = (NSInteger)s->_suspendedClaims.count - 1; i >= 0; i--) {
+                    MPAutoScreenClaimRecord *rec = s->_suspendedClaims[(NSUInteger)i];
+                    UIViewController *recOwner = rec->_controller;
+                    if (!recOwner || recOwner == resolvedController ||
+                        (hasStaleSuspended && (MPFindTokenFlags(suspFlags, suspCount, rec->_claimToken) & 1))) {
+                        [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+                    }
+                }
+            }
+            if (suspendsPreviousClaim && (s->_committedClaim == previousClaim || s->_activeClaim == previousClaim)) {
+                MPSaveSuspendedClaimLocked(s, previousClaim);
+            }
+            s->_activeClaim = claim;
+
+            if (hasStale || resolvedController != nil) {
+                for (NSInteger i = (NSInteger)s->_presentedClaims.count - 1; i >= 0; i--) {
+                    MPAutoScreenClaimRecord *rec = s->_presentedClaims[(NSUInteger)i];
+                    UIViewController *recOwner = rec->_controller;
+                    if (!recOwner ||
+                        (hasStale && (MPFindTokenFlags(flags, snapCount, rec->_claimToken) & 1)) ||
+                        (resolvedController && (recOwner == resolvedController ||
+                            (rec->_isReleasedSheetSuppression && recOwner == resolvedTopAncestor)))) {
+                        [s->_presentedClaims removeObjectAtIndex:(NSUInteger)i];
+                    }
+                }
+            }
+            if (resolvedController && underlyingPresentedLeaf) {
+                [s->_presentedClaims addObject:MPNewClaimRecord(
+                    resolvedController, underlyingPresentedLeaf, copiedName, copiedClaimId, copiedAttributes, token, NO
+                )];
+            }
+            if (suppressionTarget) {
+                s->_activeController = suppressionTarget;
+                s->_activeScreenName = copiedName;
+                s->_emissionId = token;
+                s->_committedClaim = claim;
+            }
+            if (_enabled) {
+                _hasLoggedInitialScreenInSession = YES;
+            }
         }
     }
     [_lock unlock];
@@ -1527,14 +1703,35 @@ static void MPInstallHooksOnce(void) {
         released = YES;
     }
 
+    for (MPAutoScreenSceneState *cur = _headState; cur; cur = cur->_next) {
+        for (NSInteger i = (NSInteger)cur->_suspendedClaims.count - 1; i >= 0; i--) {
+            MPAutoScreenClaimRecord *rec = cur->_suspendedClaims[(NSUInteger)i];
+            if (!rec->_controller || MPClaimMatches(rec, viewController, name, claimId)) {
+                [cur->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+    }
+
+    MPAutoScreenSceneState *matchedState = matchedActiveState ?: matchedPresentedState ?: matchedClaimState;
+    UIWindowScene *matchedScene = matchedState ? matchedState->_scene : nil;
+    UIWindow *matchedWindow = matchedState ? matchedState->_window : nil;
     BOOL shouldReschedule = released && _enabled;
     [_lock unlock];
 
     if (shouldReschedule) {
-        UIWindow *fallbackWindow = isDismissing ? viewController.presentingViewController.viewIfLoaded.window : nil;
+        UIWindow *fallbackWindow = isDismissing
+            ? (viewController.presentingViewController.viewIfLoaded.window ?: matchedWindow)
+            : matchedWindow;
         UIWindow *window = viewController.viewIfLoaded.window ?: fallbackWindow;
-        UIViewController *rootHint = (isDismissing ? viewController.presentingViewController : nil) ?: viewController;
-        MPScheduleSettleForWindow(self, window, resolvedScene, rootHint);
+        UIWindowScene *targetScene = resolvedScene ?: window.windowScene ?: matchedScene;
+        UIViewController *rootHint = (isDismissing ? viewController.presentingViewController : nil)
+            ?: (window && !window.isHidden ? window.rootViewController : nil)
+            ?: viewController;
+        if (window && !window.isHidden) {
+            MPScheduleSettle(self, targetScene, window.rootViewController ?: rootHint);
+        } else if (!window && targetScene) {
+            MPScheduleSettle(self, targetScene, rootHint);
+        }
     }
 }
 
@@ -1571,15 +1768,24 @@ static void MPInstallHooksOnce(void) {
         [_lock lock];
         MPAutoScreenSceneState *st = MPFindStateLocked(self, key);
         UIViewController *active = st ? st->_activeController : nil;
+        MPAutoScreenClaimRecord *stClaim = st ? (st->_committedClaim ?: st->_activeClaim) : nil;
         [_lock unlock];
         if (MPShouldClearActive(self, viewController, active)) {
             BOOL uikitOptedOut = MPHasUIKitNoTrack(viewController);
+            UIViewController *stClaimOwner = stClaim ? stClaim->_controller : nil;
+            BOOL suspendsClaim = (!uikitOptedOut && stClaim != nil &&
+                                  stClaim->_name.length > 0 && stClaimOwner != nil &&
+                                  stClaimOwner != viewController &&
+                                  MPIsControllerPresentedAbove(viewController, stClaimOwner));
             [_lock lock];
             MPAutoScreenSceneState *cur = MPFindStateLocked(self, key);
             if (cur && cur->_activeController == active) {
                 UIViewController *claimOwner = cur->_committedClaim ? cur->_committedClaim->_controller : nil;
                 if (uikitOptedOut ||
                     (cur->_activeController != viewController && claimOwner != viewController)) {
+                    if (suspendsClaim && (cur->_committedClaim == stClaim || cur->_activeClaim == stClaim)) {
+                        MPSaveSuspendedClaimLocked(cur, stClaim);
+                    }
                     if (active) {
                         for (NSUInteger i = 0, n = cur->_presentedClaims.count; i < n; i++) {
                             MPAutoScreenClaimRecord *rec = cur->_presentedClaims[i];
@@ -1618,11 +1824,35 @@ static void MPInstallHooksOnce(void) {
     if (!MPCanTrackNow(self)) return;
     if (!MPIsBeingDismissedInParentChain(viewController)) return;
     UIViewController *presenter = viewController.presentingViewController;
-    UIWindowScene *scene = viewController.viewIfLoaded.window.windowScene ?: presenter.viewIfLoaded.window.windowScene;
+    UIWindow *vcWindow = viewController.viewIfLoaded.window;
+    UIWindow *presenterWindow = presenter.viewIfLoaded.window;
+    UIWindowScene *scene = vcWindow.windowScene ?: presenterWindow.windowScene;
     uintptr_t key = MPSceneKey(scene);
 
     [_lock lock];
-    MPAutoScreenSceneState *s = MPFindStateLocked(self, key);
+    MPAutoScreenSceneState *s = (scene || presenterWindow) ? MPFindStateLocked(self, key) : nil;
+    if (!s && !scene && !presenterWindow) {
+        for (MPAutoScreenSceneState *cur = _headState; cur; cur = cur->_next) {
+            if (MPStateOwnsControllerLocked(cur, viewController)) {
+                s = cur;
+                break;
+            }
+        }
+    }
+    UIWindowScene *stateScene = s ? s->_scene : nil;
+    UIWindow *stateWindow = s ? s->_window : nil;
+    if (!s && !scene && !presenterWindow && !vcWindow) {
+        [_lock unlock];
+        UIWindowScene *eligibleScene = MPEligibleWindowScene(MPSharedApp());
+        if (eligibleScene) {
+            scene = eligibleScene;
+            key = MPSceneKey(scene);
+        }
+        [_lock lock];
+        s = MPFindStateLocked(self, key);
+        stateScene = s ? s->_scene : nil;
+        stateWindow = s ? s->_window : nil;
+    }
     UIViewController *activeController = s ? s->_activeController : nil;
     UIViewController *claimOwner = (s && s->_committedClaim) ? s->_committedClaim->_controller : nil;
     BOOL wasTrackedActive =
@@ -1635,6 +1865,12 @@ static void MPInstallHooksOnce(void) {
             if (owner && MPIsSameOrParentDescendant(owner, viewController)) {
                 [s->_presentedClaims removeObjectAtIndex:(NSUInteger)i];
                 wasPresentedClaim = YES;
+            }
+        }
+        for (NSInteger i = (NSInteger)s->_suspendedClaims.count - 1; i >= 0; i--) {
+            UIViewController *owner = s->_suspendedClaims[(NSUInteger)i]->_controller;
+            if (!owner || MPIsSameOrParentDescendant(owner, viewController)) {
+                [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
             }
         }
         if (wasTrackedActive) {
@@ -1650,25 +1886,49 @@ static void MPInstallHooksOnce(void) {
     [_lock unlock];
 
     if (!shouldReevaluate) return;
-    MPScheduleSettle(self, scene, presenter.viewIfLoaded.window.rootViewController ?: presenter);
+    UIWindowScene *resolvedScene = scene ?: stateScene;
+    UIWindow *resolvedWindow = presenterWindow ?: stateWindow;
+    if (resolvedWindow && resolvedWindow.isHidden) {
+        resolvedWindow = nil;
+    }
+    if (!resolvedScene && resolvedWindow) {
+        resolvedScene = resolvedWindow.windowScene;
+    }
+    if (!resolvedScene && !resolvedWindow) {
+        UIApplication *app = MPSharedApp();
+        resolvedScene = MPEligibleWindowScene(app);
+        if (!resolvedScene && app && app.applicationState != UIApplicationStateBackground) {
+            resolvedWindow = MPPrimaryWindow(MPLegacyWindows(app) ?: @[]);
+        }
+    }
+    UIViewController *windowRoot = resolvedWindow.rootViewController;
+    UIViewController *rootHint = presenterWindow.rootViewController ?: windowRoot ?: presenter;
+    if (!resolvedScene && !rootHint) return;
+    MPScheduleSettle(self, resolvedScene, rootHint);
 }
 
 - (void)evaluateVisibleScreenNowWithRoot:(UIViewController *)root scene:(nullable UIWindowScene *)scene {
     if (!MPCanTrackNow(self) || (scene && !MPIsEligibleScene(scene))) return;
     UIViewController *leaf = MPResolveLeaf(self, root, YES, 0, NO);
-    if (!leaf || MPShouldSkip(self, leaf)) return;
-    NSString *name = MPScreenNameForVC(leaf);
-    if (!name) return;
-    UIWindowScene *resolvedScene = scene ?: leaf.viewIfLoaded.window.windowScene;
+    BOOL hasTrackableLeaf = (leaf != nil && !MPShouldSkip(self, leaf));
+    NSString *name = hasTrackableLeaf ? MPScreenNameForVC(leaf) : nil;
+    if (!name) hasTrackableLeaf = NO;
+    UIWindow *evalWindow = (hasTrackableLeaf ? leaf.viewIfLoaded.window : nil) ?: root.viewIfLoaded.window;
+    UIWindowScene *resolvedScene = scene ?: evalWindow.windowScene;
     if (resolvedScene && !MPIsEligibleScene(resolvedScene)) return;
     uintptr_t key = MPSceneKey(resolvedScene);
 
     [_lock lock];
     MPAutoScreenSceneState *snapshotState = MPFindStateLocked(self, key);
     MPAutoScreenClaimRecord *pendingClaim = snapshotState ? snapshotState->_activeClaim : nil;
+    MPAutoScreenClaimRecord *snapshotCommittedClaim = snapshotState ? snapshotState->_committedClaim : nil;
     NSArray<MPAutoScreenClaimRecord *> *snapshotPresentedClaims =
         MPSnapshotPresentedClaimsLocked(snapshotState ? snapshotState->_presentedClaims : nil);
+    NSArray<MPAutoScreenClaimRecord *> *snapshotSuspendedClaims =
+        MPSnapshotPresentedClaimsLocked(snapshotState ? snapshotState->_suspendedClaims : nil);
     [_lock unlock];
+
+    if (!hasTrackableLeaf && snapshotSuspendedClaims.count == 0) return;
 
     NSUInteger snapCount = snapshotPresentedClaims.count;
     NSMutableData *flagsData = snapCount > 0 ? [NSMutableData dataWithLength:snapCount * sizeof(MPClaimTokenFlag)] : nil;
@@ -1690,7 +1950,7 @@ static void MPInstallHooksOnce(void) {
             hasStale = YES;
             continue;
         }
-        if (MPIsControllerVisiblyPresentedAbove(owner, leaf)) {
+        if (hasTrackableLeaf && MPIsControllerVisiblyPresentedAbove(owner, leaf)) {
             uint8_t f = 2;
             hasVisiblyAbove = YES;
             if (MPHasNoTrack(self, owner)) f |= 4;
@@ -1701,10 +1961,63 @@ static void MPInstallHooksOnce(void) {
         }
     }
 
+    uint64_t restorableSuspendedToken = 0;
+    BOOL hasStaleSuspended = NO;
+    for (NSInteger i = (NSInteger)snapshotSuspendedClaims.count - 1; i >= 0; i--) {
+        MPAutoScreenClaimRecord *rec = snapshotSuspendedClaims[(NSUInteger)i];
+        UIViewController *claimVC = rec->_controller;
+        if (!claimVC) {
+            hasStaleSuspended = YES;
+            continue;
+        }
+        if (restorableSuspendedToken != 0) continue;
+        if (!MPIsControllerVisible(claimVC) || MPHasNoTrack(self, claimVC)) continue;
+        BOOL ancestorOptedOut = NO;
+        for (UIViewController *anc = claimVC.parentViewController; anc; anc = anc.parentViewController) {
+            if (MPHasNoTrack(self, anc)) {
+                ancestorOptedOut = YES;
+                break;
+            }
+            if (anc == root) break;
+        }
+        if (ancestorOptedOut) continue;
+        UIViewController *claimFullChild = MPFullBoundsChild(claimVC);
+        if (claimFullChild && MPHasNoTrack(self, claimFullChild)) continue;
+        if (!MPIsInRootHierarchy(claimVC, root) || MPIsAnyModalPresentedAbove(claimVC)) continue;
+        BOOL coveredByPresented = NO;
+        for (NSUInteger pi = 0; pi < snapCount; pi++) {
+            if (flags[pi].flags & 1) continue;
+            UIViewController *pOwner = snapshotPresentedClaims[pi]->_controller;
+            if (pOwner && MPIsControllerVisiblyPresentedAbove(pOwner, claimVC)) {
+                coveredByPresented = YES;
+                break;
+            }
+        }
+        if (coveredByPresented) continue;
+        if (hasTrackableLeaf) {
+            UIViewController *claimSup = rec->_suppressionController;
+            BOOL matchesLeaf = (leaf == claimVC) ||
+                (claimSup != nil && leaf == claimSup) ||
+                (MPFullBoundsFallbackParentHost(self, claimVC) == leaf) ||
+                MPIsControllerVisiblyPresentedAbove(claimVC, leaf);
+            if (!matchesLeaf) continue;
+        }
+        restorableSuspendedToken = rec->_claimToken;
+    }
+
+    BOOL leafSuspendsCommittedClaim = NO;
+    if (hasTrackableLeaf && restorableSuspendedToken == 0 && snapshotCommittedClaim != nil &&
+        snapshotCommittedClaim->_name.length > 0) {
+        UIViewController *committedOwner = snapshotCommittedClaim->_controller;
+        if (committedOwner && committedOwner != leaf && MPIsControllerPresentedAbove(leaf, committedOwner)) {
+            leafSuspendsCommittedClaim = YES;
+        }
+    }
+
     BOOL deferredPendingClaimPresentedAboveLeaf = NO;
     BOOL pendingClaimOwnerOptedOut = NO;
     UIViewController *pendingClaimTopAncestor = nil;
-    if (!presentedClaimSuppressesLeaf && !pendingClaimAlreadyRecorded && pendingClaim) {
+    if (hasTrackableLeaf && !presentedClaimSuppressesLeaf && !pendingClaimAlreadyRecorded && pendingClaim) {
         UIViewController *claimOwner = pendingClaim->_controller;
         if (claimOwner) {
             deferredPendingClaimPresentedAboveLeaf = MPIsControllerVisiblyPresentedAbove(claimOwner, leaf);
@@ -1717,7 +2030,7 @@ static void MPInstallHooksOnce(void) {
 
     UIViewController *reresolvedClaimTarget = nil;
     UIViewController *claimFallbackParent = nil;
-    if (pendingClaim && !presentedClaimSuppressesLeaf && !deferredPendingClaimPresentedAboveLeaf) {
+    if (hasTrackableLeaf && pendingClaim && !presentedClaimSuppressesLeaf && !deferredPendingClaimPresentedAboveLeaf) {
         UIViewController *claimOwner = pendingClaim->_controller;
         if (claimOwner) {
             if (pendingClaim->_hasDeferredSuppressionTarget) {
@@ -1732,6 +2045,7 @@ static void MPInstallHooksOnce(void) {
     [_lock lock];
     if (!_enabled) { [_lock unlock]; return; }
     MPAutoScreenSceneState *s = MPStateLocked(self, key);
+    MPStateRecordContainerLocked(s, resolvedScene, evalWindow);
     if (hasStale) {
         for (NSInteger i = (NSInteger)s->_presentedClaims.count - 1; i >= 0; i--) {
             MPAutoScreenClaimRecord *rec = s->_presentedClaims[(NSUInteger)i];
@@ -1740,19 +2054,69 @@ static void MPInstallHooksOnce(void) {
             }
         }
     }
-    NSString *emitName = name;
+    if (hasStaleSuspended) {
+        for (NSInteger i = (NSInteger)s->_suspendedClaims.count - 1; i >= 0; i--) {
+            if (s->_suspendedClaims[(NSUInteger)i]->_controller == nil) {
+                [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+    }
+    NSString *emitName = name ?: @"";
     UIViewController *emitController = leaf;
     NSDictionary<NSString *, id> * _Nullable emitAttributes = nil;
     BOOL isSwiftUIClaimReemit = NO;
     MPAutoScreenClaimRecord *rollbackClaim = nil;
     MPAutoScreenClaimRecord *rollbackPresentedClaim = nil;
+    MPAutoScreenClaimRecord *rollbackSuspendedClaim = nil;
     BOOL shouldEmit = NO;
     BOOL previousHasLogged = _hasLoggedInitialScreenInSession;
     uint64_t emitId = 0;
     uint64_t evalGen = _stateGeneration;
     NSMutableArray<MPAutoScreenClaimRecord *> *presentedLeafBackups = nil;
 
-    if (presentedClaimSuppressesLeaf && hasVisiblyAbove) {
+    if (!hasTrackableLeaf) {
+        MPAutoScreenClaimRecord *suspended = nil;
+        if (restorableSuspendedToken != 0) {
+            for (NSInteger i = (NSInteger)s->_suspendedClaims.count - 1; i >= 0; i--) {
+                MPAutoScreenClaimRecord *rec = s->_suspendedClaims[(NSUInteger)i];
+                if (rec->_claimToken == restorableSuspendedToken) {
+                    suspended = rec;
+                    [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+                    break;
+                }
+            }
+        }
+        if (!suspended || suspended->_controller == nil || suspended->_name.length == 0) {
+            [_lock unlock];
+            return;
+        }
+        if (++_emissionSequence == 0) _emissionSequence = 1;
+        emitId = _emissionSequence;
+        uint64_t oldSuspendedToken = suspended->_claimToken;
+        suspended->_claimToken = emitId;
+        suspended->_needsSessionReemit = NO;
+        for (NSUInteger pi = 0, pn = s->_presentedClaims.count; pi < pn; pi++) {
+            MPAutoScreenClaimRecord *rec = s->_presentedClaims[pi];
+            if (rec->_claimToken == oldSuspendedToken) {
+                rec->_claimToken = emitId;
+                rec->_needsSessionReemit = NO;
+            }
+        }
+        s->_activeController = suspended->_suppressionController ?: suspended->_controller;
+        s->_activeScreenName = [suspended->_name copy];
+        s->_emissionId = emitId;
+        s->_committedClaim = suspended;
+        s->_activeClaim = nil;
+        emitName = suspended->_name;
+        emitController = suspended->_controller;
+        emitAttributes = suspended->_attributes;
+        isSwiftUIClaimReemit = YES;
+        rollbackSuspendedClaim = suspended;
+        _hasLoggedInitialScreenInSession = YES;
+        shouldEmit = YES;
+    }
+
+    if (hasTrackableLeaf && presentedClaimSuppressesLeaf && hasVisiblyAbove) {
         MPAutoScreenClaimRecord *topMatchedPresented = nil;
         for (NSUInteger i = 0, n = s->_presentedClaims.count; i < n; i++) {
             MPAutoScreenClaimRecord *rec = s->_presentedClaims[i];
@@ -1760,7 +2124,8 @@ static void MPInstallHooksOnce(void) {
                 topMatchedPresented = rec;
             }
         }
-        if (topMatchedPresented) {
+        if (topMatchedPresented &&
+            !(restorableSuspendedToken != 0 && topMatchedPresented->_claimToken == restorableSuspendedToken)) {
             BOOL topOptedOut = (MPFindTokenFlags(flags, snapCount, topMatchedPresented->_claimToken) & 4) != 0;
             if (!topMatchedPresented->_needsSessionReemit ||
                 topMatchedPresented->_isReleasedSheetSuppression ||
@@ -1832,6 +2197,7 @@ static void MPInstallHooksOnce(void) {
             s->_activeController = leaf;
             s->_activeScreenName = [name copy];
             s->_emissionId = claim->_claimToken;
+            claim->_suppressionController = leaf;
             s->_committedClaim = claim;
             if (!claim->_needsSessionReemit || claim->_name.length == 0) {
                 [_lock unlock];
@@ -1850,10 +2216,50 @@ static void MPInstallHooksOnce(void) {
             shouldEmit = YES;
         }
     }
+    if (!shouldEmit && restorableSuspendedToken != 0) {
+        MPAutoScreenClaimRecord *suspended = nil;
+        for (NSInteger i = (NSInteger)s->_suspendedClaims.count - 1; i >= 0; i--) {
+            MPAutoScreenClaimRecord *rec = s->_suspendedClaims[(NSUInteger)i];
+            if (rec->_claimToken == restorableSuspendedToken) {
+                suspended = rec;
+                [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
+                break;
+            }
+        }
+        if (suspended && suspended->_controller != nil && suspended->_name.length > 0) {
+            if (++_emissionSequence == 0) _emissionSequence = 1;
+            emitId = _emissionSequence;
+            uint64_t oldSuspendedToken = suspended->_claimToken;
+            suspended->_claimToken = emitId;
+            suspended->_needsSessionReemit = NO;
+            for (NSUInteger pi = 0, pn = s->_presentedClaims.count; pi < pn; pi++) {
+                MPAutoScreenClaimRecord *rec = s->_presentedClaims[pi];
+                if (rec->_claimToken == oldSuspendedToken) {
+                    rec->_claimToken = emitId;
+                    rec->_needsSessionReemit = NO;
+                }
+            }
+            s->_activeController = leaf;
+            s->_activeScreenName = [name copy];
+            s->_emissionId = emitId;
+            suspended->_suppressionController = leaf;
+            s->_committedClaim = suspended;
+            emitName = suspended->_name;
+            emitController = suspended->_controller ?: leaf;
+            emitAttributes = suspended->_attributes;
+            isSwiftUIClaimReemit = YES;
+            rollbackSuspendedClaim = suspended;
+            _hasLoggedInitialScreenInSession = YES;
+            shouldEmit = YES;
+        }
+    }
     if (!shouldEmit) {
         if (s->_activeController == leaf && [s->_activeScreenName isEqualToString:name]) {
             [_lock unlock];
             return;
+        }
+        if (leafSuspendsCommittedClaim && s->_committedClaim == snapshotCommittedClaim) {
+            MPSaveSuspendedClaimLocked(s, s->_committedClaim);
         }
         if (++_emissionSequence == 0) _emissionSequence = 1;
         emitId = _emissionSequence;
@@ -1882,7 +2288,7 @@ static void MPInstallHooksOnce(void) {
     [_lock unlock];
 
     if (!MPCanTrackNow(self)) {
-        MPRollbackEmission(self, key, emitId, evalGen, previousHasLogged, leaf, presentedLeafBackups, rollbackClaim, rollbackPresentedClaim);
+        MPRollbackEmission(self, key, emitId, evalGen, previousHasLogged, leaf, presentedLeafBackups, rollbackClaim, rollbackPresentedClaim, rollbackSuspendedClaim);
         return;
     }
     NSDictionary<NSString *, id> *attrs = isSwiftUIClaimReemit
@@ -1894,7 +2300,7 @@ static void MPInstallHooksOnce(void) {
         if (!succeeded) {
             MPAutoScreenTracker *strongSelf = weakSelf;
             if (strongSelf) {
-                MPRollbackEmission(strongSelf, key, emitId, evalGen, previousHasLogged, weakLeaf, presentedLeafBackups, rollbackClaim, rollbackPresentedClaim);
+                MPRollbackEmission(strongSelf, key, emitId, evalGen, previousHasLogged, weakLeaf, presentedLeafBackups, rollbackClaim, rollbackPresentedClaim, rollbackSuspendedClaim);
             }
         }
     };

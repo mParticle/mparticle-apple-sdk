@@ -215,6 +215,7 @@
 		9A2200012F9000000000001B /* mParticle_SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9A2200012F90000000000002 /* mParticle_SwiftUI.framework */; };
 		9A2200012F9000000000001C /* mParticle_Apple_SDK.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 53A79DC629CE23F700E7489F /* mParticle_Apple_SDK.framework */; };
 		9A2200012F9000000000001E /* MPScreenModifierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A2200012F9000000000001D /* MPScreenModifierTests.swift */; };
+		B5A006032F91000000000001 /* MPAutoScreenTrackerHostedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5A006012F91000000000001 /* MPAutoScreenTrackerHostedTests.swift */; };
 		52E85F7B0EC9E0B299C16C1D /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3BE2884C03E5BF243E9A8441 /* Foundation.framework */; };
 		BD561C1FEE707CD2B17C7749 /* SwiftUITestHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 476502AA1F8B65C029C9DE65 /* SwiftUITestHost.swift */; };
 /* End PBXBuildFile section */
@@ -492,6 +493,8 @@
 		B5A005012F8A000000000001 /* MPAutoScreenTracker.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = MPAutoScreenTracker.h; sourceTree = "<group>"; };
 		B5A005022F8A000000000001 /* MPAutoScreenTracker.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = MPAutoScreenTracker.m; sourceTree = "<group>"; };
 		B5A005032F8A000000000001 /* MPAutoScreenTrackerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPAutoScreenTrackerTests.swift; sourceTree = "<group>"; };
+		B5A006012F91000000000001 /* MPAutoScreenTrackerHostedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPAutoScreenTrackerHostedTests.swift; sourceTree = "<group>"; };
+		B5A006022F91000000000001 /* MPAutoScreenTrackerHostedTests-Bridging-Header.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = "MPAutoScreenTrackerHostedTests-Bridging-Header.h"; sourceTree = "<group>"; };
 		9A2200012F90000000000002 /* mParticle_SwiftUI.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = mParticle_SwiftUI.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		9A2200012F9000000000000D /* MPScreenModifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MPScreenModifier.swift; sourceTree = "<group>"; };
 		9A2200012F90000000000012 /* mParticle-SwiftUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "mParticle-SwiftUITests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -1087,6 +1090,7 @@
 		53A79C6729CE019E00E7489F /* UnitTests */ = {
 			isa = PBXGroup;
 			children = (
+				B5A006042F91000000000001 /* HostedTests */,
 				7231B8112EB947F0001565E5 /* SwiftTests */,
 				7231B8102EB946C1001565E5 /* ObjCTests */,
 				356D4A572E58B01100CB69FE /* Mocks */,
@@ -1184,6 +1188,15 @@
 				531BCF392B28A83E00F5C573 /* MPIdentityCachingTests.m */,
 			);
 			path = ObjCTests;
+			sourceTree = "<group>";
+		};
+		B5A006042F91000000000001 /* HostedTests */ = {
+			isa = PBXGroup;
+			children = (
+				B5A006012F91000000000001 /* MPAutoScreenTrackerHostedTests.swift */,
+				B5A006022F91000000000001 /* MPAutoScreenTrackerHostedTests-Bridging-Header.h */,
+			);
+			path = HostedTests;
 			sourceTree = "<group>";
 		};
 		7231B8112EB947F0001565E5 /* SwiftTests */ = {
@@ -1754,6 +1767,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				9A2200012F9000000000001E /* MPScreenModifierTests.swift in Sources */,
+				B5A006032F91000000000001 /* MPAutoScreenTrackerHostedTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -2314,6 +2328,7 @@
 				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "./UnitTests/HostedTests/MPAutoScreenTrackerHostedTests-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2,3";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MPSwiftUITestHost.app/MPSwiftUITestHost";
@@ -2340,6 +2355,7 @@
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
 				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "./UnitTests/HostedTests/MPAutoScreenTrackerHostedTests-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2,3";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MPSwiftUITestHost.app/MPSwiftUITestHost";

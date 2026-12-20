@@ -745,6 +745,7 @@ internal final class MPScreenViewIdManager {
                 let visible: UIViewController?
                 if followPresented,
                    let candidate = nav.visibleViewController,
+                   !candidate.isBeingDismissed,
                    !skipAlerts || !(candidate is UIAlertController) {
                     visible = candidate
                 } else {

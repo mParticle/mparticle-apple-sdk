@@ -831,6 +831,88 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(idManager.currentScreenViewId(snapshot: homeSnapshot), originalId)
     }
 
+    func testDetachedAlertDismissalKeepsScreenAndId() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        let homeSnapshot = MPScreenSnapshot(controller: presenting, scene: window.windowScene, isOverlay: false)
+        let idManager = MPScreenViewIdManager(snapshotProvider: { homeSnapshot })
+        var emitted: [(String, String?)] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: homeSnapshot)
+            emitted.append((name, mintedId))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted.count, 1)
+        let originalId = emitted.first?.1
+        XCTAssertNotNil(originalId)
+
+        let alert = SampleDismissableAlert(title: "Notice", message: "Check", preferredStyle: .alert)
+        window.addSubview(alert.view)
+        presenting.stubbedPresentedController = alert
+        tracker.handleViewDidAppear(alert)
+        XCTAssertEqual(emitted.count, 1)
+
+        presenting.stubbedPresentedController = nil
+        alert.stubbedPresenting = nil
+        alert.view.removeFromSuperview()
+        alert.stubbedIsBeingDismissed = true
+        XCTAssertTrue(alert.isBeingDismissed)
+        XCTAssertNil(alert.viewIfLoaded?.window)
+        XCTAssertNil(alert.presentingViewController)
+
+        tracker.handleViewDidDisappear(alert)
+        drainMainQueue(description: "detached alert dismiss settle")
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(idManager.currentScreenViewId(snapshot: homeSnapshot), originalId)
+    }
+
+    func testDetachedApplePaySheetDismissalKeepsScreenAndId() {
+        let tracker = MPAutoScreenTracker()
+        let presenting = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: presenting)
+        defer { teardownWindow(window) }
+
+        let homeSnapshot = MPScreenSnapshot(controller: presenting, scene: window.windowScene, isOverlay: false)
+        let idManager = MPScreenViewIdManager(snapshotProvider: { homeSnapshot })
+        var emitted: [(String, String?)] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: homeSnapshot)
+            emitted.append((name, mintedId))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: presenting, scene: window.windowScene)
+        XCTAssertEqual(emitted.count, 1)
+        let originalId = emitted.first?.1
+        XCTAssertNotNil(originalId)
+
+        let paymentSheet = PKPaymentAuthorizationViewController()
+        window.addSubview(paymentSheet.view)
+        presenting.stubbedPresentedController = paymentSheet
+        tracker.handleViewDidAppear(paymentSheet)
+        XCTAssertEqual(emitted.count, 1)
+
+        presenting.stubbedPresentedController = nil
+        paymentSheet.stubbedPresenting = nil
+        paymentSheet.view.removeFromSuperview()
+        paymentSheet.stubbedIsBeingDismissed = true
+        XCTAssertTrue(paymentSheet.isBeingDismissed)
+        XCTAssertNil(paymentSheet.viewIfLoaded?.window)
+        XCTAssertNil(paymentSheet.presentingViewController)
+
+        tracker.handleViewDidDisappear(paymentSheet)
+        drainMainQueue(description: "detached payment sheet dismiss settle")
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(idManager.currentScreenViewId(snapshot: homeSnapshot), originalId)
+    }
+
     func testTrackedSheetDismissalLogsReturnToUnderlyingScreen() {
         let tracker = MPAutoScreenTracker()
         let presenting = SamplePresentingViewController()
@@ -2145,7 +2227,7 @@ final class MPAutoScreenTrackerTests: XCTestCase {
             scene: window.windowScene
         )
 
-        // Dismiss top sheet B while sheet A remains visible; presenter must not be re-logged.
+        // Dismiss top sheet B while sheet A remains visible; sheet A is restored and presenter stays suppressed.
         sheetBNav.stubbedIsBeingDismissed = true
         sheetANav.stubbedPresentedController = nil
         sheetBNav.view.removeFromSuperview()
@@ -2156,7 +2238,7 @@ final class MPAutoScreenTrackerTests: XCTestCase {
             scene: window.windowScene
         )
         drainMainQueue(description: "settle after dismissing top stacked sheet")
-        XCTAssertEqual(emitted, ["SamplePresentingViewController"])
+        XCTAssertEqual(emitted, ["SamplePresentingViewController", "SheetA"])
 
         // Dismiss sheet A; return to presenter must now be logged.
         sheetANav.stubbedIsBeingDismissed = true
@@ -2171,7 +2253,7 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         drainMainQueue(description: "settle after dismissing bottom stacked sheet")
         XCTAssertEqual(
             emitted,
-            ["SamplePresentingViewController", "SamplePresentingViewController"]
+            ["SamplePresentingViewController", "SheetA", "SamplePresentingViewController"]
         )
     }
 
@@ -2224,7 +2306,8 @@ final class MPAutoScreenTrackerTests: XCTestCase {
             ["SamplePresentingViewController", "SampleDismissableSheetController"]
         )
 
-        // Dismiss the trackable modal while the claimed sheet stays open; presenter must not be re-logged.
+        // Dismiss the trackable modal while the claimed sheet stays open; the claimed sheet is
+        // restored and the underlying presenter must not be re-logged.
         modal.stubbedIsBeingDismissed = true
         sheetNav.stubbedPresentedController = nil
         modal.view.removeFromSuperview()
@@ -2232,7 +2315,7 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         drainMainQueue(description: "settle after dismissing modal above claimed sheet")
         XCTAssertEqual(
             emitted,
-            ["SamplePresentingViewController", "SampleDismissableSheetController"]
+            ["SamplePresentingViewController", "SampleDismissableSheetController", "Settings"]
         )
 
         // Dismiss the claimed sheet; return to presenter is now logged.
@@ -2251,6 +2334,7 @@ final class MPAutoScreenTrackerTests: XCTestCase {
             [
                 "SamplePresentingViewController",
                 "SampleDismissableSheetController",
+                "Settings",
                 "SamplePresentingViewController"
             ]
         )
@@ -3181,5 +3265,327 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         )
         drainMainQueue(description: "repeat key window notification deduplicates active screen")
         XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+    }
+
+    func testDetachedPageSheetDismissalRelogsUnderlyingScreenAndMatchesPlacementId() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        struct EmittedDetachedScreen {
+            let name: String
+            let mintedId: String?
+            let controller: UIViewController
+            let scene: UIWindowScene?
+        }
+        var emitted: [EmittedDetachedScreen] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedDetachedScreen(
+                    name: name,
+                    mintedId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "home appear")
+        XCTAssertEqual(emitted.map(\.name), ["SamplePresentingViewController"])
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === window.windowScene)
+        let firstHomeId = emitted.first?.mintedId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstHomeId)
+
+        let sheet = SampleDismissableSheetController()
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overCurrentContext
+        #endif
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        home.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = home
+        tracker.handleViewDidAppear(sheet)
+        drainMainQueue(description: "pageSheet appear settle")
+        XCTAssertEqual(emitted.map(\.name), ["SamplePresentingViewController", "SampleDismissableSheetController"])
+
+        // Simulate UIKit detaching the sheet's view and clearing presentingViewController
+        // before viewDidDisappear fires, without calling viewDidAppear on the presenter.
+        home.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        XCTAssertTrue(sheet.isBeingDismissed)
+        XCTAssertNil(sheet.viewIfLoaded?.window)
+        XCTAssertNil(sheet.presentingViewController)
+
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "detached pageSheet dismiss settle")
+
+        XCTAssertEqual(
+            emitted.map(\.name),
+            [
+                "SamplePresentingViewController",
+                "SampleDismissableSheetController",
+                "SamplePresentingViewController"
+            ]
+        )
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === window.windowScene)
+        let secondHomeId = emitted.last?.mintedId
+        XCTAssertNotNil(secondHomeId)
+        XCTAssertNotEqual(secondHomeId, firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), secondHomeId)
+    }
+
+    func testDetachedPresentedNavigationSheetDismissalRelogsUnderlyingScreen() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        struct EmittedDetachedScreen {
+            let name: String
+            let mintedId: String?
+            let controller: UIViewController
+            let scene: UIWindowScene?
+        }
+        var emitted: [EmittedDetachedScreen] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedDetachedScreen(
+                    name: name,
+                    mintedId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "home appear before nav sheet")
+        XCTAssertEqual(emitted.map(\.name), ["SamplePresentingViewController"])
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === window.windowScene)
+        let firstHomeId = emitted.first?.mintedId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstHomeId)
+
+        let sheetRoot = SamplePartnerDetailViewController()
+        let sheetNav = SampleDismissableNavController(rootViewController: sheetRoot)
+        #if !os(tvOS)
+        sheetNav.modalPresentationStyle = .formSheet
+        #else
+        sheetNav.modalPresentationStyle = .overCurrentContext
+        #endif
+        sheetNav.view.frame = window.bounds
+        window.addSubview(sheetNav.view)
+        sheetNav.view.layoutIfNeeded()
+        home.stubbedPresentedController = sheetNav
+        sheetNav.stubbedPresenting = home
+        tracker.handleViewDidAppear(sheetNav)
+        tracker.handleViewDidAppear(sheetRoot)
+        drainMainQueue(description: "formSheet nav appear settle")
+        XCTAssertEqual(emitted.map(\.name), ["SamplePresentingViewController", "SamplePartnerDetailViewController"])
+
+        let sheetDetail = SamplePartnerHomeViewController()
+        sheetNav.pushViewController(sheetDetail, animated: false)
+        sheetNav.view.layoutIfNeeded()
+        tracker.handleViewDidAppear(sheetDetail)
+        drainMainQueue(description: "formSheet pushed detail appear settle")
+        XCTAssertEqual(
+            emitted.map(\.name),
+            [
+                "SamplePresentingViewController",
+                "SamplePartnerDetailViewController",
+                "SamplePartnerHomeViewController"
+            ]
+        )
+
+        // Simulate UIKit detaching the presented navigation controller and clearing
+        // presentingViewController before child and container viewDidDisappear callbacks fire.
+        home.stubbedPresentedController = nil
+        sheetNav.stubbedPresenting = nil
+        sheetNav.view.removeFromSuperview()
+        sheetNav.stubbedIsBeingDismissed = true
+        XCTAssertTrue(sheetNav.isBeingDismissed)
+        XCTAssertFalse(sheetDetail.isBeingDismissed)
+        XCTAssertNil(sheetNav.viewIfLoaded?.window)
+        XCTAssertNil(sheetNav.presentingViewController)
+        XCTAssertNil(sheetDetail.viewIfLoaded?.window)
+        XCTAssertNil(sheetDetail.presentingViewController)
+
+        tracker.handleViewDidDisappear(sheetDetail)
+        tracker.handleViewDidDisappear(sheetNav)
+        drainMainQueue(description: "detached formSheet nav dismiss settle")
+
+        XCTAssertEqual(
+            emitted.map(\.name),
+            [
+                "SamplePresentingViewController",
+                "SamplePartnerDetailViewController",
+                "SamplePartnerHomeViewController",
+                "SamplePresentingViewController"
+            ]
+        )
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === window.windowScene)
+        let secondHomeId = emitted.last?.mintedId
+        XCTAssertNotNil(secondHomeId)
+        XCTAssertNotEqual(secondHomeId, firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), secondHomeId)
+    }
+
+    func testRestoredClaimAfterSheetDismissalDeduplicatesSubsequentSettles() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        struct EmittedRestoredScreen {
+            let name: String
+            let isAutoPageView: Bool
+            let mintedId: String?
+            let controller: UIViewController
+            let scene: UIWindowScene?
+        }
+        var emitted: [EmittedRestoredScreen] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedRestoredScreen(
+                    name: name,
+                    isAutoPageView: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home",
+            controller: home,
+            scene: window.windowScene
+        )
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "home claim commit")
+        XCTAssertTrue(emitted.isEmpty)
+
+        let sheet = SampleDismissableSheetController()
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overCurrentContext
+        #endif
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        home.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = home
+        tracker.handleViewDidAppear(sheet)
+        drainMainQueue(description: "sheet appear suspends presenter claim")
+        XCTAssertEqual(emitted.map(\.name), ["SampleDismissableSheetController"])
+
+        home.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "sheet dismiss restores presenter claim")
+
+        XCTAssertEqual(emitted.map(\.name), ["SampleDismissableSheetController", "Home"])
+        XCTAssertEqual(emitted.last?.isAutoPageView, false)
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === window.windowScene)
+        let restoredHomeId = emitted.last?.mintedId
+        XCTAssertNotNil(restoredHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), restoredHomeId)
+
+        if let scene = window.windowScene {
+            tracker.handleSceneDidActivate(
+                Notification(name: UIScene.didActivateNotification, object: scene)
+            )
+            drainMainQueue(description: "scene activation after restored claim")
+        }
+        tracker.handleWindowDidBecomeKey(
+            Notification(name: UIWindow.didBecomeKeyNotification, object: window)
+        )
+        drainMainQueue(description: "window key settle after restored claim")
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "repeat viewDidAppear after restored claim")
+
+        XCTAssertEqual(emitted.map(\.name), ["SampleDismissableSheetController", "Home"])
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), restoredHomeId)
     }
 }

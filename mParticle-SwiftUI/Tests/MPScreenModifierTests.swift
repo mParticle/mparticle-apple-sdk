@@ -84,6 +84,9 @@ private final class MPScreenTestModel: ObservableObject {
     @Published var step: Int = 1
     @Published var selectedTab: Int = 0
     @Published var showSheet: Bool = false
+    @Published var showInnerSheet: Bool = false
+    @Published var showFullScreenCover: Bool = false
+    @Published var showAlert: Bool = false
     @Published var navPath: [String] = []
     @Published var noTrackDisabled: Bool = true
     @Published var showNoTrackView: Bool = true
@@ -136,6 +139,140 @@ private struct MPSheetTestView: View {
             .sheet(isPresented: $model.showSheet) {
                 Text("Sheet")
                     .mpScreen("SheetScreen")
+            }
+    }
+}
+
+@available(iOS 16.0, tvOS 16.0, *)
+private struct MPNavStackSheetTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        NavigationStack(path: $model.navPath) {
+            Text("Home")
+                .mpScreen("SUIHome", attributes: ["section": "home"])
+                .sheet(isPresented: $model.showSheet) {
+                    Text("Sheet")
+                        .mpScreen("SUISheet")
+                }
+        }
+    }
+}
+
+@available(iOS 16.0, tvOS 16.0, *)
+private struct MPNavStackCoverTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        NavigationStack(path: $model.navPath) {
+            Text("Home")
+                .mpScreen("SUIHome", attributes: ["section": "home"])
+                .fullScreenCover(isPresented: $model.showFullScreenCover) {
+                    Text("Cover")
+                        .mpScreen("SUICover")
+                }
+        }
+    }
+}
+
+private struct MPFallbackSheetTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        Text("Home")
+            .mpScreen("SUIHome", attributes: ["section": "home"])
+            .sheet(isPresented: $model.showSheet) {
+                Text("Sheet")
+                    .mpScreen("SUISheet")
+            }
+    }
+}
+
+private struct MPFallbackCoverTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        Text("Home")
+            .mpScreen("SUIHome", attributes: ["section": "home"])
+            .fullScreenCover(isPresented: $model.showFullScreenCover) {
+                Text("Cover")
+                    .mpScreen("SUICover")
+            }
+    }
+}
+
+private struct MPNestedSheetTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        Text("Home")
+            .mpScreen("SUIHome", attributes: ["section": "home"])
+            .sheet(isPresented: $model.showSheet) {
+                Text("Outer")
+                    .mpScreen("SUISheetOuter", attributes: ["layer": "outer"])
+                    .sheet(isPresented: $model.showInnerSheet) {
+                        Text("Inner")
+                            .mpScreen("SUISheetInner", attributes: ["layer": "inner"])
+                    }
+            }
+    }
+}
+
+@available(iOS 16.0, tvOS 16.0, *)
+private struct MPNavStackPushedSheetTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        NavigationStack(path: $model.navPath) {
+            Text("Home")
+                .mpScreen("SUIHome", attributes: ["section": "home"])
+                .navigationDestination(for: String.self) { value in
+                    Text("Product \(value)")
+                        .mpScreen("SUIProduct", id: value, attributes: ["product": value])
+                        .sheet(isPresented: $model.showSheet) {
+                            Text("Sheet")
+                                .mpScreen("SUISheet")
+                        }
+                }
+        }
+    }
+}
+
+private struct MPIdChangeBehindSheetTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        Text("Home \(model.itemId)")
+            .mpScreen("SUIHome", id: model.itemId, attributes: ["item": model.itemId])
+            .sheet(isPresented: $model.showSheet) {
+                Text("Sheet")
+                    .mpScreen("SUISheet")
+            }
+    }
+}
+
+private struct MPAlertOverScreenTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        Text("Home")
+            .mpScreen("SUIHome", attributes: ["section": "home"])
+            .alert("Notice", isPresented: $model.showAlert) {
+                Button("OK", role: .cancel) {}
+            }
+    }
+}
+
+private struct MPOptedOutPresenterSheetTestView: View {
+    @ObservedObject var model: MPScreenTestModel
+
+    var body: some View {
+        Text("Home")
+            .mpScreen("SUIHome", attributes: ["section": "home"])
+            .mpNoTrack(true)
+            .sheet(isPresented: $model.showSheet) {
+                Text("Sheet")
+                    .mpScreen("SUISheet")
             }
     }
 }
@@ -256,6 +393,12 @@ final class MPScreenModifierTests: XCTestCase {
             where key.contains("mp_auto_screen_manual_latch_version") {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        if let stateMachine = MParticle.sharedInstance().value(forKey: "stateMachine") as? NSObject {
+            let selector = NSSelectorFromString("mp_resetManualScreenLoggingLatch")
+            if stateMachine.responds(to: selector) {
+                stateMachine.perform(selector)
+            }
+        }
     }
 
     private func enableCorePipeline(autoTracking: Bool) -> MPTestBackendRecorder {
@@ -311,6 +454,20 @@ final class MPScreenModifierTests: XCTestCase {
         return (window, controller)
     }
 
+    @discardableResult
+    private func hostInTabNav<V: View>(_ view: V) -> (UIWindow, UIHostingController<V>) {
+        let controller = UIHostingController(rootView: view)
+        let nav = UINavigationController(rootViewController: controller)
+        let tab = UITabBarController()
+        tab.viewControllers = [nav]
+        let window = makeTestWindow(rootViewController: tab)
+        tab.view.layoutIfNeeded()
+        nav.view.layoutIfNeeded()
+        controller.view.layoutIfNeeded()
+        pumpRunLoop()
+        return (window, controller)
+    }
+
     private var screenClaimNames: [String] {
         recordedClaims.map(\.name).filter { !$0.isEmpty }
     }
@@ -350,6 +507,15 @@ final class MPScreenModifierTests: XCTestCase {
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction, updates)
+    }
+
+    private func resolvePlacementScreenViewId() -> String? {
+        let selector = NSSelectorFromString("mp_resolvePlacementScreenViewIdWithCallerId:")
+        let instance = MParticle.sharedInstance()
+        guard instance.responds(to: selector) else {
+            return nil
+        }
+        return instance.perform(selector, with: nil)?.takeUnretainedValue() as? String
     }
 
     func testHiddenSelectorAvailableOnMParticle() {
@@ -485,6 +651,312 @@ final class MPScreenModifierTests: XCTestCase {
         XCTAssertNotNil(sheetClaim)
         XCTAssertNotNil(sheetClaim?.controller)
         XCTAssertFalse(sheetClaim?.controller === rootController)
+    }
+
+    func testSheetDismissalReemitsPresenterClaimAndMatchesPlacementId() {
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        let window: UIWindow
+        if #available(iOS 16.0, tvOS 16.0, *) {
+            (window, _) = hostInTabNav(MPNavStackSheetTestView(model: model))
+        } else {
+            (window, _) = hostInTabNav(MPFallbackSheetTestView(model: model))
+        }
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+        XCTAssertEqual(recorder.events.first?.isAutoPageView, false)
+        let firstHomeId = recorder.events.first?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstHomeId)
+
+        model.showSheet = true
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
+        let sheetId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(sheetId)
+        XCTAssertNotEqual(sheetId, firstHomeId)
+
+        model.showSheet = false
+        waitForEvents(recorder, count: 3, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome"])
+        XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
+        XCTAssertEqual(recorder.events.last?.attributes?["section"] as? String, "home")
+        let secondHomeId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(secondHomeId)
+        XCTAssertNotEqual(secondHomeId, firstHomeId)
+        XCTAssertNotEqual(secondHomeId, sheetId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), secondHomeId)
+
+        if let scene = window.windowScene {
+            NotificationCenter.default.post(name: UIScene.didActivateNotification, object: scene)
+        }
+        NotificationCenter.default.post(name: UIWindow.didBecomeKeyNotification, object: window)
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome"])
+        XCTAssertEqual(resolvePlacementScreenViewId(), secondHomeId)
+    }
+
+    func testFullScreenCoverDismissalReemitsPresenterClaimAndMatchesPlacementId() {
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        let window: UIWindow
+        if #available(iOS 16.0, tvOS 16.0, *) {
+            (window, _) = hostInTabNav(MPNavStackCoverTestView(model: model))
+        } else {
+            (window, _) = hostInTabNav(MPFallbackCoverTestView(model: model))
+        }
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+        XCTAssertEqual(recorder.events.first?.isAutoPageView, false)
+        let firstHomeId = recorder.events.first?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstHomeId)
+
+        model.showFullScreenCover = true
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUICover"])
+        let coverId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(coverId)
+        XCTAssertNotEqual(coverId, firstHomeId)
+
+        model.showFullScreenCover = false
+        waitForEvents(recorder, count: 3, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUICover", "SUIHome"])
+        XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
+        XCTAssertEqual(recorder.events.last?.attributes?["section"] as? String, "home")
+        let secondHomeId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(secondHomeId)
+        XCTAssertNotEqual(secondHomeId, firstHomeId)
+        XCTAssertNotEqual(secondHomeId, coverId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), secondHomeId)
+
+        if let scene = window.windowScene {
+            NotificationCenter.default.post(name: UIScene.didActivateNotification, object: scene)
+        }
+        NotificationCenter.default.post(name: UIWindow.didBecomeKeyNotification, object: window)
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUICover", "SUIHome"])
+        XCTAssertEqual(resolvePlacementScreenViewId(), secondHomeId)
+    }
+
+    func testSheetOverSheetDismissalRestoresOuterSheetAndThenPresenterClaim() {
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        _ = hostInTabNav(MPNestedSheetTestView(model: model))
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+        let firstHomeId = recorder.events.first?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstHomeId)
+
+        model.showSheet = true
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheetOuter"])
+        let firstOuterId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(firstOuterId)
+        XCTAssertNotEqual(firstOuterId, firstHomeId)
+
+        model.showInnerSheet = true
+        waitForEvents(recorder, count: 3, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheetOuter", "SUISheetInner"])
+        let innerId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(innerId)
+        XCTAssertNotEqual(innerId, firstOuterId)
+
+        model.showInnerSheet = false
+        waitForEvents(recorder, count: 4, timeout: 3.0)
+        XCTAssertEqual(
+            recorder.events.map(\.name),
+            ["SUIHome", "SUISheetOuter", "SUISheetInner", "SUISheetOuter"]
+        )
+        XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
+        XCTAssertEqual(recorder.events.last?.attributes?["layer"] as? String, "outer")
+        let restoredOuterId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(restoredOuterId)
+        XCTAssertNotEqual(restoredOuterId, firstOuterId)
+        XCTAssertNotEqual(restoredOuterId, innerId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), restoredOuterId)
+
+        pumpRunLoop(0.55)
+        XCTAssertEqual(
+            recorder.events.map(\.name),
+            ["SUIHome", "SUISheetOuter", "SUISheetInner", "SUISheetOuter"]
+        )
+
+        model.showSheet = false
+        waitForEvents(recorder, count: 5, timeout: 3.0)
+        XCTAssertEqual(
+            recorder.events.map(\.name),
+            ["SUIHome", "SUISheetOuter", "SUISheetInner", "SUISheetOuter", "SUIHome"]
+        )
+        XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
+        XCTAssertEqual(recorder.events.last?.attributes?["section"] as? String, "home")
+        let restoredHomeId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(restoredHomeId)
+        XCTAssertNotEqual(restoredHomeId, firstHomeId)
+        XCTAssertNotEqual(restoredHomeId, restoredOuterId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), restoredHomeId)
+
+        pumpRunLoop(0.55)
+        XCTAssertEqual(
+            recorder.events.map(\.name),
+            ["SUIHome", "SUISheetOuter", "SUISheetInner", "SUISheetOuter", "SUIHome"]
+        )
+    }
+
+    func testSheetFromPushedNavigationStackScreenReemitsPushedClaimAndMatchesPlacementId() throws {
+        guard #available(iOS 16.0, tvOS 16.0, *) else {
+            throw XCTSkip("NavigationStack requires iOS 16 / tvOS 16")
+        }
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        _ = hostInTabNav(MPNavStackPushedSheetTestView(model: model))
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+
+        model.navPath = ["sku-42"]
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUIProduct"])
+        let firstProductId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(firstProductId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstProductId)
+
+        model.showSheet = true
+        waitForEvents(recorder, count: 3, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUIProduct", "SUISheet"])
+        let sheetId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(sheetId)
+        XCTAssertNotEqual(sheetId, firstProductId)
+
+        model.showSheet = false
+        waitForEvents(recorder, count: 4, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUIProduct", "SUISheet", "SUIProduct"])
+        XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
+        XCTAssertEqual(recorder.events.last?.attributes?["product"] as? String, "sku-42")
+        let restoredProductId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(restoredProductId)
+        XCTAssertNotEqual(restoredProductId, firstProductId)
+        XCTAssertNotEqual(restoredProductId, sheetId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), restoredProductId)
+
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUIProduct", "SUISheet", "SUIProduct"])
+        XCTAssertEqual(resolvePlacementScreenViewId(), restoredProductId)
+    }
+
+    func testMpScreenIdChangeWhileSheetIsUpReemitsUpdatedClaimOnDismissal() {
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        model.itemId = "v1"
+        _ = hostInTabNav(MPIdChangeBehindSheetTestView(model: model))
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+        XCTAssertEqual(recorder.events.last?.attributes?["item"] as? String, "v1")
+        let firstHomeId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+
+        model.showSheet = true
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
+        let sheetId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(sheetId)
+
+        model.itemId = "v2"
+        waitForEvents(recorder, count: 3, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome"])
+        XCTAssertEqual(recorder.events.last?.attributes?["item"] as? String, "v2")
+        let midSheetHomeId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(midSheetHomeId)
+
+        model.showSheet = false
+        waitForEvents(recorder, count: 4, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome", "SUIHome"])
+        XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
+        XCTAssertEqual(recorder.events.last?.attributes?["item"] as? String, "v2")
+        let restoredHomeId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(restoredHomeId)
+        XCTAssertNotEqual(restoredHomeId, firstHomeId)
+        XCTAssertNotEqual(restoredHomeId, sheetId)
+        XCTAssertNotEqual(restoredHomeId, midSheetHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), restoredHomeId)
+
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome", "SUIHome"])
+        XCTAssertEqual(resolvePlacementScreenViewId(), restoredHomeId)
+    }
+
+    func testSwiftUIAlertPresentationAndDismissalDoesNotRelogPresenter() {
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        let (window, _) = hostInTabNav(MPAlertOverScreenTestView(model: model))
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+        let firstHomeId = recorder.events.first?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstHomeId)
+
+        model.showAlert = true
+        waitForCondition(timeout: 3.0) {
+            window.rootViewController?.presentedViewController is UIAlertController
+        }
+        XCTAssertTrue(window.rootViewController?.presentedViewController is UIAlertController)
+        pumpRunLoop(0.35)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+
+        model.showAlert = false
+        waitForCondition(timeout: 3.0) {
+            window.rootViewController?.presentedViewController == nil
+        }
+        XCTAssertNil(window.rootViewController?.presentedViewController)
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstHomeId)
+    }
+
+    func testOptedOutPresenterDoesNotReemitAfterSheetDismissal() {
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        #if !os(tvOS)
+        _ = hostInTabNav(MPOptedOutPresenterSheetTestView(model: model))
+        #else
+        let (_, hostController) = hostInTabNav(MPOptedOutPresenterSheetTestView(model: model))
+        #endif
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+
+        #if !os(tvOS)
+        model.showSheet = true
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
+
+        model.showSheet = false
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
+        #else
+        // tvOS .sheet is full-screen and fires SwiftUI onDisappear/onAppear on the presenter,
+        // which explicitly re-runs .mpScreen. Use .overFullScreen to keep the presenter mounted
+        // and verify the tracker's opt-out guard blocks suspended-claim restore.
+        let sheetController = UIHostingController(rootView: Text("Sheet").mpScreen("SUISheet"))
+        sheetController.modalPresentationStyle = .overFullScreen
+        let presentExp = expectation(description: "present overFullScreen sheet on tvOS")
+        hostController.present(sheetController, animated: false) {
+            presentExp.fulfill()
+        }
+        wait(for: [presentExp], timeout: 3.0)
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
+
+        let dismissExp = expectation(description: "dismiss overFullScreen sheet on tvOS")
+        sheetController.dismiss(animated: false) {
+            dismissExp.fulfill()
+        }
+        wait(for: [dismissExp], timeout: 3.0)
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
+        #endif
     }
 
     func testForegroundReactivationDoesNotEmitDuplicateVisit() {

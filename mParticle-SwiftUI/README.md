@@ -37,6 +37,10 @@ struct ProductDetailView: View {
 - Recomposition with the same `name` and `id` does not emit a duplicate screen view.
 - Changing `id` while the view remains visible emits a new screen visit.
 - Foreground reactivation alone does not emit another visit.
+- Re-emitting a presenter's `.mpScreen` claim after a `.sheet` or `.fullScreenCover` dismissal
+  runs only when automatic screen tracking (`AutoLogPageView`) is enabled. When it is off,
+  `.mpScreen` still logs on appearance and `id` changes, but dismissing a modal does not re-emit
+  the underlying claim or refresh its `screen_view_id`.
 - Use `.mpScreen` for `AnyView`-erased roots, state-only route changes within a single host,
   or custom screen names.
 
