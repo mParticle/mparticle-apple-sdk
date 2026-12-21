@@ -1,4 +1,5 @@
 import Foundation
+import ObjectiveC
 import UIKit
 
 internal struct MPScreenSnapshot {
@@ -445,30 +446,77 @@ internal final class MPScreenViewIdManager {
         return callerId
     }
 
-    static func isOverlayViewController(_ viewController: UIViewController) -> Bool {
-        let cls: AnyClass = type(of: viewController)
-        let reflected = String(reflecting: cls)
-        let dotted = "." + reflected
-        for mod in [".Rokt_Widget.", ".RoktUXHelper.", ".StripePaymentSheet."] where dotted.contains(mod) {
-            return true
+    static func isOverlayViewController(
+        _ viewController: UIViewController,
+        includeExpandedSDKInterstitials: Bool = true
+    ) -> Bool {
+        if !includeExpandedSDKInterstitials {
+            let cls: AnyClass = type(of: viewController)
+            let reflected = String(reflecting: cls)
+            let dotted = "." + reflected
+            for mod in [".Rokt_Widget.", ".RoktUXHelper.", ".StripePaymentSheet."] where dotted.contains(mod) {
+                return true
+            }
+            for raw in [reflected, String(describing: cls), NSStringFromClass(cls)] {
+                var slice = raw[...]
+                if let lt = slice.firstIndex(of: "<") {
+                    slice = slice[..<lt]
+                }
+                if let dot = slice.lastIndex(of: ".") {
+                    slice = slice[slice.index(after: dot)...]
+                }
+                for prefix in ["RoktModal", "RoktUX", "RoktOverlay"] where slice.hasPrefix(prefix) {
+                    return true
+                }
+                for key in [
+                    "SFSafariViewController", "SFAuthenticationViewController",
+                    "PayPal", "STPPayment", "PaymentSheet"
+                ] where slice.contains(key) {
+                    return true
+                }
+            }
+            return false
         }
-        for raw in [reflected, String(describing: cls), NSStringFromClass(cls)] {
-            var slice = raw[...]
-            if let lt = slice.firstIndex(of: "<") {
-                slice = slice[..<lt]
-            }
-            if let dot = slice.lastIndex(of: ".") {
-                slice = slice[slice.index(after: dot)...]
-            }
-            for prefix in ["RoktModal", "RoktUX", "RoktOverlay"] where slice.hasPrefix(prefix) {
+        let mods = [
+            ".Rokt_Widget.", ".RoktUXHelper.",
+            ".Stripe.", ".StripePayments.", ".StripePaymentsUI.", ".StripePaymentSheet.",
+            ".PayPalCheckout.", ".PayPalWebPayments.", ".PayPalNativePayments.", ".PayPalPayments.",
+            ".OTPublishersHeadlessSDK.", ".UsercentricsUI.", ".ConsentViewController.",
+            ".Didomi.", ".QuantcastChoice.", ".Auth0.",
+            ".BraintreeDropIn.", ".Adyen.", ".AdyenDropIn.", ".AdyenComponents.",
+            ".KlarnaMobileSDK."
+        ]
+        let exactClasses: Set<String> = [
+            "BTDropInController", "BTDropInBaseViewController",
+            "SFSafariViewController", "SFAuthenticationViewController",
+            "STDSChallengeResponseViewController", "STDSProgressViewController"
+        ]
+        let leafCls: AnyClass = type(of: viewController)
+        var cur: AnyClass? = leafCls
+        while let cls = cur, cls != UIViewController.self, cls != NSObject.self {
+            let reflected = String(reflecting: cls)
+            let dotted = "." + reflected
+            for mod in mods where dotted.contains(mod) {
                 return true
             }
-            for key in [
-                "SFSafariViewController", "SFAuthenticationViewController",
-                "PayPal", "STPPayment", "PaymentSheet"
-            ] where slice.contains(key) {
-                return true
+            for raw in [reflected, String(describing: cls), NSStringFromClass(cls)] {
+                var slice = raw[...]
+                if let lt = slice.firstIndex(of: "<") {
+                    slice = slice[..<lt]
+                }
+                if let dot = slice.lastIndex(of: ".") {
+                    slice = slice[slice.index(after: dot)...]
+                }
+                if exactClasses.contains(String(slice)) {
+                    return true
+                }
+                if cls == leafCls {
+                    for prefix in ["RoktModal", "RoktUX", "RoktOverlay"] where slice.hasPrefix(prefix) {
+                        return true
+                    }
+                }
             }
+            cur = class_getSuperclass(cls)
         }
         return false
     }
@@ -581,19 +629,19 @@ internal final class MPScreenViewIdManager {
         if autoTrackingEnabled, leaf is UIAlertController {
             return .unresolved
         }
-        if isOverlayViewController(leaf) {
+        if isOverlayViewController(leaf, includeExpandedSDKInterstitials: autoTrackingEnabled) {
             var presenter = leaf.presentingViewController
             var depth = 0
             while let candidate = presenter, depth < 16 {
                 depth += 1
-                if isOverlayViewController(candidate) {
+                if isOverlayViewController(candidate, includeExpandedSDKInterstitials: autoTrackingEnabled) {
                     presenter = candidate.presentingViewController
                     continue
                 }
                 guard let partnerLeaf = topVisibleLeaf(from: candidate, followPresented: false) else {
                     return .ambiguous
                 }
-                if isOverlayViewController(partnerLeaf) {
+                if isOverlayViewController(partnerLeaf, includeExpandedSDKInterstitials: autoTrackingEnabled) {
                     presenter = candidate.presentingViewController
                     continue
                 }
@@ -616,7 +664,10 @@ internal final class MPScreenViewIdManager {
         autoTrackingEnabled: Bool = false
     ) -> MPScreenSnapshot {
         let resolvedScene: UIScene? = scene ?? controller.viewIfLoaded?.window?.windowScene
-        let isOverlay = isOverlayViewController(controller)
+        let isOverlay = isOverlayViewController(
+            controller,
+            includeExpandedSDKInterstitials: autoTrackingEnabled
+        )
         if isOverlay {
             return MPScreenSnapshot(controller: controller, scene: resolvedScene, isOverlay: true)
         }

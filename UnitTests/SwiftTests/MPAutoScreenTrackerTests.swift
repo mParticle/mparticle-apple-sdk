@@ -81,7 +81,7 @@ private final class RoktUXSwiftUIViewController: UIViewController {}
 
 private final class RNSScreen: UIViewController {}
 
-private final class FlutterViewController: UIViewController {}
+private class FlutterViewController: UIViewController {}
 
 private final class _SamplePrivateChildViewController: UIViewController {}
 
@@ -97,6 +97,134 @@ private enum RoktUXHelper {
 private enum StripePaymentSheet {
     final class BottomSheetViewController: UIViewController {}
     final class LoadingViewController: UIViewController {}
+}
+
+private final class SPCartViewController: UIViewController {}
+private final class OTOrderSummaryViewController: UIViewController {}
+private final class QCSettingsViewController: UIViewController {}
+private final class BTCheckoutViewController: UIViewController {}
+private final class A0ProfileViewController: UIViewController {}
+private final class PayPalCheckoutViewController: UIViewController {}
+private final class OrderPaymentSheetViewController: UIViewController {}
+private final class STPPaymentStatusViewController: UIViewController {}
+
+private final class PageRenderer: UIViewController {}
+private final class NavigationRenderer: UIViewController {}
+private final class TabbedRenderer: UIViewController {}
+
+private class CDVViewController: UIViewController {}
+private class MainViewController: CDVViewController {}
+private final class ViewController: MainViewController {}
+
+private class CAPBridgeViewController: UIViewController {}
+private final class CustomCapacitorBridgeViewController: CAPBridgeViewController {}
+private final class CustomFlutterViewController: FlutterViewController {}
+
+private class RCTRootViewController: UIViewController {}
+private final class CustomRCTRootViewController: RCTRootViewController {}
+
+// swiftlint:disable:next type_name
+private class Microsoft_Maui_Platform_PageViewController: UIViewController {}
+private final class CustomMauiPageController: Microsoft_Maui_Platform_PageViewController {}
+
+// swiftlint:disable:next type_name
+private class Xamarin_Forms_Platform_iOS_PageRenderer: UIViewController {}
+private final class CustomXamarinPageController: Xamarin_Forms_Platform_iOS_PageRenderer {}
+
+private class RCTRootView: UIView {}
+private final class CustomRCTRootView: RCTRootView {}
+private final class WrapperViewHostController: UIViewController {
+    override func loadView() {
+        view = CustomRCTRootView()
+    }
+}
+
+private enum OTPublishersHeadlessSDK {
+    final class BannerViewController: UIViewController {
+        var stubbedIsBeingDismissed = false
+        weak var stubbedPresenting: UIViewController?
+        override var isBeingDismissed: Bool { stubbedIsBeingDismissed }
+        override var presentingViewController: UIViewController? {
+            stubbedPresenting ?? super.presentingViewController
+        }
+    }
+}
+
+private enum UsercentricsUI {
+    final class UsercentricsBannerViewController: UIViewController {}
+}
+
+private enum ConsentViewController {
+    final class SPMessageViewController: UIViewController {}
+}
+
+private enum Didomi {
+    final class ConsentNoticeViewController: UIViewController {}
+}
+
+private enum QuantcastChoice {
+    final class QCCMPViewController: UIViewController {}
+}
+
+private enum Auth0 {
+    final class WebAuthViewController: UIViewController {}
+}
+
+private enum BraintreeDropIn {
+    final class DropInSheetViewController: UIViewController {}
+}
+
+private final class BTDropInController: UIViewController {}
+private class BTDropInBaseViewController: UIViewController {}
+private final class CustomBTDropInChildController: BTDropInBaseViewController {}
+
+private enum Adyen {
+    final class DropInComponentViewController: UIViewController {}
+}
+
+private enum AdyenDropIn {
+    final class DropInViewController: UIViewController {}
+}
+
+private enum AdyenComponents {
+    final class CardComponentViewController: UIViewController {}
+}
+
+private enum KlarnaMobileSDK {
+    final class KlarnaCheckoutViewController: UIViewController {}
+}
+
+private enum Stripe {
+    final class STPPaymentOptionsViewController: UIViewController {}
+}
+
+private enum StripePayments {
+    final class STPBankSelectionViewController: UIViewController {}
+}
+
+private enum StripePaymentsUI {
+    final class STPAddCardViewController: UIViewController {}
+}
+
+private final class STDSChallengeResponseViewController: UIViewController {}
+private final class STDSProgressViewController: UIViewController {}
+private final class SFSafariViewController: UIViewController {}
+private final class SFAuthenticationViewController: UIViewController {}
+
+private enum PayPalCheckout {
+    final class NativeCheckoutViewController: UIViewController {}
+}
+
+private enum PayPalWebPayments {
+    final class PayPalWebCheckoutViewController: UIViewController {}
+}
+
+private enum PayPalNativePayments {
+    final class PayPalNativeCheckoutViewController: UIViewController {}
+}
+
+private enum PayPalPayments {
+    final class PayPalCheckoutViewController: UIViewController {}
 }
 
 private final class SamplePresentingViewController: UIViewController {
@@ -1612,43 +1740,299 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
     }
 
-    func testNoTrackAppliedAndRemovedOnAlreadyLoggedScreenDoesNotDuplicate() {
+    func testNoTrackAppliedAndRemovedOnAlreadyLoggedScreenLogsReturnWithFreshScreenViewId() {
         let tracker = MPAutoScreenTracker()
-        var emitted: [String] = []
-        tracker.configureCallbacks(emit: { name, _, completion in
-            emitted.append(name)
-            completion(true)
-        })
-        tracker.setEnabled(true, installSwizzles: false)
-
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         let home = SamplePartnerHomeViewController()
         window.rootViewController = home
         window.makeKeyAndVisible()
         _ = home.view
 
+        var currentController: UIViewController = home
+        let idManager = MPScreenViewIdManager(snapshotProvider: {
+            MPScreenSnapshot(controller: currentController, scene: window.windowScene, isOverlay: false)
+        })
+        var emitted: [(String, String?)] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+            emitted.append((name, mintedId))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
         // Screen is already logged automatically.
         tracker.evaluateVisibleScreenNow(root: home, scene: nil)
-        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+        XCTAssertEqual(emitted.map(\.0), ["SamplePartnerHomeViewController"])
+        let firstId = emitted.first?.1
+        XCTAssertNotNil(firstId)
 
-        // A transient .mpNoTrack view appears and disappears in the same host.
+        // Returning from a .mpNoTrack view in the same host logs a fresh view and screen_view_id.
         tracker.setNoTrack(true, for: home)
         tracker.handleViewDidAppear(home)
         tracker.setNoTrack(false, for: home)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+        XCTAssertEqual(emitted.map(\.0), ["SamplePartnerHomeViewController", "SamplePartnerHomeViewController"])
+        let secondId = emitted.last?.1
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(firstId, secondId)
 
-        // Same guarantee for a SwiftUI-claimed screen whose claim was already consumed.
+        // Same partner-exclusion return behavior for a SwiftUI-claimed screen in the same host:
+        // returning re-emits the claimed .mpScreen name with a fresh screen_view_id, not the raw UIKit class name.
         let detail = SamplePartnerDetailViewController()
+        currentController = detail
         window.rootViewController = detail
         _ = detail.view
         tracker.claimSwiftUIScreen(name: "CustomDetail", controller: detail, scene: nil)
         tracker.evaluateVisibleScreenNow(root: detail, scene: nil)
+        let beforeNoTrackId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         tracker.setNoTrack(true, for: detail)
         tracker.handleViewDidAppear(detail)
         tracker.setNoTrack(false, for: detail)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        XCTAssertEqual(emitted, ["SamplePartnerHomeViewController"])
+        XCTAssertEqual(
+            emitted.map(\.0),
+            ["SamplePartnerHomeViewController", "SamplePartnerHomeViewController", "CustomDetail"]
+        )
+        let returnClaimId = emitted.last?.1
+        XCTAssertNotNil(returnClaimId)
+        XCTAssertNotEqual(beforeNoTrackId, returnClaimId)
+    }
+
+    func testReturningFromSeparateSwiftUINoTrackScreenLogsFreshScreenViewId() {
+        for setNoTrackBeforeAppear in [true, false] {
+            let tracker = MPAutoScreenTracker()
+            let home = SamplePresentingViewController()
+            let window = makeTestWindow(rootViewController: home)
+            defer { teardownWindow(window) }
+            home.view.frame = window.bounds
+
+            let homeSnapshot = MPScreenSnapshot(controller: home, scene: window.windowScene, isOverlay: false)
+            let idManager = MPScreenViewIdManager(snapshotProvider: { homeSnapshot })
+            var emitted: [(String, String?)] = []
+            tracker.configureCallbacks(emit: { name, _, completion in
+                let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: homeSnapshot)
+                emitted.append((name, mintedId))
+                completion(true)
+            })
+            tracker.setEnabled(true, installSwizzles: false)
+
+            tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+            XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+            let firstId = emitted.first?.1
+            XCTAssertNotNil(firstId)
+
+            let excluded = SampleDismissableSheetController()
+            excluded.modalPresentationStyle = .fullScreen
+            excluded.view.frame = window.bounds
+            window.addSubview(excluded.view)
+            home.stubbedPresentedController = excluded
+            excluded.stubbedPresenting = home
+
+            if setNoTrackBeforeAppear {
+                tracker.setNoTrack(true, for: excluded)
+                tracker.handleViewDidAppear(excluded)
+            } else {
+                tracker.handleViewDidAppear(excluded)
+                tracker.setNoTrack(true, for: excluded)
+            }
+            drainMainQueue(description: "swiftui noTrack modal appear")
+            XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+
+            home.stubbedPresentedController = nil
+            excluded.stubbedPresenting = nil
+            excluded.view.removeFromSuperview()
+            excluded.stubbedIsBeingDismissed = true
+            tracker.handleViewDidDisappear(excluded)
+            tracker.setNoTrack(false, for: excluded)
+            tracker.handleViewDidAppear(home)
+            drainMainQueue(description: "return from swiftui noTrack modal")
+
+            XCTAssertEqual(
+                emitted.map(\.0),
+                ["SamplePresentingViewController", "SamplePresentingViewController"]
+            )
+            let secondId = emitted.last?.1
+            XCTAssertNotNil(secondId)
+            XCTAssertNotEqual(firstId, secondId)
+        }
+    }
+
+    func testSuperclassWalkSkipsWrapperSubclassesAndViewsAndCachesResult() {
+        let tracker = MPAutoScreenTracker()
+        let cordovaVC = ViewController()
+        let capacitorVC = CustomCapacitorBridgeViewController()
+        let flutterVC = CustomFlutterViewController()
+        let rctVC = CustomRCTRootViewController()
+        let mauiVC = Microsoft_Maui_Platform_PageViewController()
+        let mauiChildVC = CustomMauiPageController()
+        let xamarinVC = Xamarin_Forms_Platform_iOS_PageRenderer()
+        let xamarinChildVC = CustomXamarinPageController()
+        let wrapperViewHost = WrapperViewHostController()
+        _ = wrapperViewHost.view
+
+        let wrappers: [UIViewController] = [
+            cordovaVC, capacitorVC, flutterVC, rctVC,
+            mauiVC, mauiChildVC, xamarinVC, xamarinChildVC,
+            wrapperViewHost
+        ]
+        for vc in wrappers {
+            XCTAssertTrue(tracker.shouldSkipController(vc), "Expected wrapper \(type(of: vc)) to be skipped")
+            XCTAssertTrue(tracker.shouldSkipController(vc), "Expected cached wrapper \(type(of: vc)) to stay skipped")
+        }
+
+        // Bare renderer class names without MAUI/Xamarin prefixes remain tracked.
+        for partnerVC in [PageRenderer(), NavigationRenderer(), TabbedRenderer()] as [UIViewController] {
+            XCTAssertFalse(tracker.shouldSkipController(partnerVC), "Expected \(type(of: partnerVC)) to remain tracked")
+        }
+    }
+
+    func testWrapperHostWithFullBoundsNativeChildDoesNotEmitScreen() {
+        let hosts: [UIViewController] = [
+            CustomRCTRootViewController(),
+            CustomFlutterViewController(),
+            ViewController(),
+            Microsoft_Maui_Platform_PageViewController()
+        ]
+        for host in hosts {
+            let tracker = MPAutoScreenTracker()
+            var emitted: [String] = []
+            tracker.configureCallbacks(emit: { name, _, completion in
+                emitted.append(name)
+                completion(true)
+            })
+            tracker.setEnabled(true, installSwizzles: false)
+
+            let window = makeTestWindow(rootViewController: host)
+            defer { teardownWindow(window) }
+            host.view.frame = window.bounds
+
+            let nativeChild = SamplePartnerHomeViewController()
+            host.addChild(nativeChild)
+            nativeChild.view.frame = host.view.bounds
+            host.view.addSubview(nativeChild.view)
+            nativeChild.didMove(toParent: host)
+
+            tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+            XCTAssertEqual(
+                emitted,
+                [],
+                "Wrapper host \(type(of: host)) must end resolution with nil instead of descending into child"
+            )
+        }
+    }
+
+    func testPartnerClassesWithShortSDKPrefixesRemainTracked() {
+        let tracker = MPAutoScreenTracker()
+        let partnerControllers: [UIViewController] = [
+            SPCartViewController(),
+            OTOrderSummaryViewController(),
+            QCSettingsViewController(),
+            BTCheckoutViewController(),
+            A0ProfileViewController(),
+            PayPalCheckoutViewController(),
+            OrderPaymentSheetViewController(),
+            STPPaymentStatusViewController()
+        ]
+        for vc in partnerControllers {
+            XCTAssertFalse(
+                tracker.shouldSkipController(vc),
+                "Partner controller \(type(of: vc)) must not be skipped by short prefix or substring"
+            )
+            XCTAssertFalse(
+                MPScreenViewIdManager.isOverlayViewController(vc),
+                "Partner controller \(type(of: vc)) must not be classified as SDK overlay"
+            )
+        }
+    }
+
+    func testConsentSignInAndPaymentSDKInterstitialsPreservePriorScreenViewId() {
+        let tracker = MPAutoScreenTracker()
+        let interstitials: [UIViewController] = [
+            Stripe.STPPaymentOptionsViewController(),
+            StripePayments.STPBankSelectionViewController(),
+            StripePaymentsUI.STPAddCardViewController(),
+            STDSChallengeResponseViewController(),
+            STDSProgressViewController(),
+            SFSafariViewController(),
+            SFAuthenticationViewController(),
+            PayPalCheckout.NativeCheckoutViewController(),
+            PayPalWebPayments.PayPalWebCheckoutViewController(),
+            PayPalNativePayments.PayPalNativeCheckoutViewController(),
+            PayPalPayments.PayPalCheckoutViewController(),
+            OTPublishersHeadlessSDK.BannerViewController(),
+            UsercentricsUI.UsercentricsBannerViewController(),
+            ConsentViewController.SPMessageViewController(),
+            Didomi.ConsentNoticeViewController(),
+            QuantcastChoice.QCCMPViewController(),
+            Auth0.WebAuthViewController(),
+            BraintreeDropIn.DropInSheetViewController(),
+            BTDropInController(),
+            CustomBTDropInChildController(),
+            Adyen.DropInComponentViewController(),
+            AdyenDropIn.DropInViewController(),
+            AdyenComponents.CardComponentViewController(),
+            KlarnaMobileSDK.KlarnaCheckoutViewController()
+        ]
+        for vc in interstitials {
+            XCTAssertTrue(
+                MPScreenViewIdManager.isOverlayViewController(vc),
+                "Expected \(type(of: vc)) to be classified as SDK interstitial overlay"
+            )
+            XCTAssertTrue(
+                tracker.shouldSkipController(vc),
+                "Expected \(type(of: vc)) to be skipped"
+            )
+        }
+
+        // Presenting and dismissing a consent SDK interstitial preserves the prior screen and its screen_view_id.
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.view.frame = window.bounds
+
+        let homeSnapshot = MPScreenSnapshot(controller: home, scene: window.windowScene, isOverlay: false)
+        let idManager = MPScreenViewIdManager(snapshotProvider: { homeSnapshot })
+        var emitted: [(String, String?)] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: homeSnapshot)
+            emitted.append((name, mintedId))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+        let firstId = emitted.first?.1
+        XCTAssertNotNil(firstId)
+
+        let consentBanner = OTPublishersHeadlessSDK.BannerViewController()
+        consentBanner.modalPresentationStyle = .fullScreen
+        consentBanner.view.frame = window.bounds
+        window.addSubview(consentBanner.view)
+        home.stubbedPresentedController = consentBanner
+        consentBanner.stubbedPresenting = home
+        tracker.handleViewDidAppear(consentBanner)
+        drainMainQueue(description: "consent interstitial appear")
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+        let liveDuringInterstitial = MPScreenViewIdManager.resolveFromRoot(
+            home,
+            scene: window.windowScene,
+            autoTrackingEnabled: true
+        )
+        XCTAssertTrue(liveDuringInterstitial.isOverlay)
+        XCTAssertTrue(liveDuringInterstitial.controller === home)
+        XCTAssertEqual(idManager.currentScreenViewId(snapshot: liveDuringInterstitial), firstId)
+
+        home.stubbedPresentedController = nil
+        consentBanner.stubbedPresenting = nil
+        consentBanner.view.removeFromSuperview()
+        consentBanner.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(consentBanner)
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "return after consent interstitial dismiss")
+
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+        XCTAssertEqual(idManager.currentScreenViewId(snapshot: homeSnapshot), firstId)
     }
 
     func testNoTrackRootStillTracksPresentedModal() {
@@ -3587,5 +3971,762 @@ final class MPAutoScreenTrackerTests: XCTestCase {
 
         XCTAssertEqual(emitted.map(\.name), ["SampleDismissableSheetController", "Home"])
         XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), restoredHomeId)
+    }
+
+    private struct EmittedAutoScreenRecord {
+        let name: String
+        let isAuto: Bool
+        let mintedId: String?
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testClaimedHostWithTabViewDoesNotLogOnNoTrackTabAndRestoresOnSwitchAway() {
+        let tracker = MPAutoScreenTracker()
+        let outerHost = UIHostingController(rootView: AnyView(Text("Main")))
+        let tab1 = SamplePartnerHomeViewController()
+        let tab2 = SamplePartnerDetailViewController()
+        let tabBar = UITabBarController()
+        tabBar.viewControllers = [tab1, tab2]
+        tabBar.selectedIndex = 0
+        let window = makeTestWindow(rootViewController: outerHost)
+        defer { teardownWindow(window) }
+
+        outerHost.addChild(tabBar)
+        tabBar.view.frame = outerHost.view.bounds
+        outerHost.view.addSubview(tabBar.view)
+        tabBar.didMove(toParent: outerHost)
+        tabBar.view.layoutIfNeeded()
+        tab1.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    outerHost,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-main",
+            controller: outerHost,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+        let beforeNoTrackId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+
+        // Switch to tab 2 marked .mpNoTrack; nothing should log on that tab even across settles.
+        tabBar.selectedIndex = 1
+        tabBar.view.setNeedsLayout()
+        tabBar.view.layoutIfNeeded()
+        tab2.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.setNoTrack(true, for: tab2)
+        tracker.handleViewDidAppear(tab2)
+        drainMainQueue(description: "tab2 noTrack appear")
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        if let scene = window.windowScene {
+            tracker.handleSceneDidActivate(
+                Notification(name: UIScene.didActivateNotification, object: scene)
+            )
+            drainMainQueue(description: "scene activate on noTrack tab")
+        }
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Switching away from the .mpNoTrack tab restores the host's claimed name once with a fresh ID,
+        // even while the inactive tab keeps its opt-out mark.
+        tabBar.selectedIndex = 0
+        tabBar.view.setNeedsLayout()
+        tabBar.view.layoutIfNeeded()
+        if tab1.view.window == nil {
+            tab1.view.frame = tabBar.view.bounds
+            tabBar.view.addSubview(tab1.view)
+        }
+        tab1.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.handleViewDidAppear(tab1)
+        drainMainQueue(description: "switch back to tracked tab1")
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        let restoredId = emitted.last?.mintedId
+        XCTAssertNotNil(restoredId)
+        XCTAssertNotEqual(restoredId, beforeNoTrackId)
+
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        tracker.setNoTrack(false, for: tab2)
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testClaimedHostWithNavigationStackDoesNotLogOnNoTrackPageAndRestoresOnPop() {
+        let tracker = MPAutoScreenTracker()
+        let outerHost = UIHostingController(rootView: AnyView(Text("Main")))
+        let rootPage = SamplePartnerHomeViewController()
+        let noTrackPage = SamplePartnerDetailViewController()
+        let nav = UINavigationController(rootViewController: rootPage)
+        let window = makeTestWindow(rootViewController: outerHost)
+        defer { teardownWindow(window) }
+
+        outerHost.addChild(nav)
+        nav.view.frame = outerHost.view.bounds
+        outerHost.view.addSubview(nav.view)
+        nav.didMove(toParent: outerHost)
+        nav.view.layoutIfNeeded()
+        rootPage.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    outerHost,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-main-nav",
+            controller: outerHost,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+        let beforeNoTrackId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+
+        // Push a NavigationStack page already marked .mpNoTrack before it enters the window
+        // (exercising appearance-time claim suspension); nothing should log while it is on top.
+        tracker.setNoTrack(true, for: noTrackPage)
+        nav.pushViewController(noTrackPage, animated: false)
+        nav.view.layoutIfNeeded()
+        noTrackPage.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.handleViewDidAppear(noTrackPage)
+        drainMainQueue(description: "nav noTrack page push")
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        if let scene = window.windowScene {
+            tracker.handleSceneDidActivate(
+                Notification(name: UIScene.didActivateNotification, object: scene)
+            )
+            drainMainQueue(description: "scene activate on nav noTrack page")
+        }
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Popping the .mpNoTrack page restores the host's claimed name once with a fresh ID.
+        nav.popViewController(animated: false)
+        nav.view.layoutIfNeeded()
+        rootPage.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.setNoTrack(false, for: noTrackPage)
+        tracker.handleViewDidAppear(rootPage)
+        drainMainQueue(description: "nav pop back to rootPage")
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        let restoredId = emitted.last?.mintedId
+        XCTAssertNotNil(restoredId)
+        XCTAssertNotEqual(restoredId, beforeNoTrackId)
+
+        tracker.evaluateVisibleScreenNow(root: outerHost, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+    }
+
+    func testSiblingNoTrackPageDoesNotSaveOrRestoreCoveredPageClaim() {
+        let tracker = MPAutoScreenTracker()
+        let pageA = SamplePartnerHomeViewController()
+        let pageB = SamplePartnerDetailViewController()
+        let nav = UINavigationController(rootViewController: pageA)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+
+        nav.view.layoutIfNeeded()
+        pageA.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [(name: String, isAuto: Bool)] = []
+        tracker.configureCallbacks(emit: { name, attrs, completion in
+            emitted.append((name, (attrs["is_auto_page_view"] as? String) == "true"))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "PageA",
+            claimId: "claim-page-a",
+            controller: pageA,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Push a sibling page marked .mpNoTrack; it must clear active state without suspending PageA's claim.
+        nav.pushViewController(pageB, animated: false)
+        nav.view.layoutIfNeeded()
+        pageB.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.setNoTrack(true, for: pageB)
+        tracker.handleViewDidAppear(pageB)
+        drainMainQueue(description: "sibling noTrack page push")
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Returning to pageA must not restore a saved "PageA" claim from the sibling push.
+        nav.popViewController(animated: false)
+        nav.view.layoutIfNeeded()
+        pageA.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.setNoTrack(false, for: pageB)
+        tracker.handleViewDidAppear(pageA)
+        drainMainQueue(description: "pop sibling noTrack page back to pageA")
+        XCTAssertEqual(emitted.map(\.name), ["SamplePartnerHomeViewController"])
+        XCTAssertEqual(emitted.last?.isAuto, true)
+    }
+
+    func testSuspendedClaimUnderOpaqueFullScreenSDKOverlayWaitsForDismissAndLogsOnce() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Cart",
+            claimId: "claim-cart-opaque",
+            controller: home,
+            scene: window.windowScene
+        )
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "cart claim commit")
+        XCTAssertTrue(emitted.isEmpty)
+        let beforeSuspendId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+
+        // Suspend claim, then cover the host with an opaque .overFullScreen SDK overlay.
+        tracker.setNoTrack(true, for: home)
+        let overlay = OTPublishersHeadlessSDK.BannerViewController()
+        overlay.modalPresentationStyle = .overFullScreen
+        overlay.view.frame = window.bounds
+        overlay.view.backgroundColor = .white
+        window.addSubview(overlay.view)
+        home.stubbedPresentedController = overlay
+        overlay.stubbedPresenting = home
+
+        // Removing .mpNoTrack while the opaque SDK overlay covers the host must not log anything.
+        tracker.setNoTrack(false, for: home)
+        drainMainQueue(description: "noTrack removed under opaque overlay")
+        tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Dismiss the opaque overlay: the claimed name restores once and subsequent settles dedupe.
+        home.stubbedPresentedController = nil
+        overlay.stubbedPresenting = nil
+        overlay.view.removeFromSuperview()
+        overlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(overlay)
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "opaque overlay dismissed")
+        XCTAssertEqual(emitted.map(\.name), ["Cart"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        let restoredId = emitted.last?.mintedId
+        XCTAssertNotNil(restoredId)
+        XCTAssertNotEqual(restoredId, beforeSuspendId)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "post-dismiss follow-up settle")
+        XCTAssertEqual(emitted.map(\.name), ["Cart"])
+    }
+
+    func testSuspendedClaimUnderTranslucentSDKOverlaySheetRestoresClaimedNameOnce() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Cart",
+            claimId: "claim-cart-translucent",
+            controller: home,
+            scene: window.windowScene
+        )
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "cart claim commit")
+        XCTAssertTrue(emitted.isEmpty)
+        let beforeSuspendId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+
+        // Suspend claim, then present a translucent SDK overlay sheet over the host.
+        tracker.setNoTrack(true, for: home)
+        let overlaySheet = OTPublishersHeadlessSDK.BannerViewController()
+        #if !os(tvOS)
+        overlaySheet.modalPresentationStyle = .pageSheet
+        #else
+        overlaySheet.modalPresentationStyle = .overFullScreen
+        #endif
+        overlaySheet.view.frame = window.bounds
+        overlaySheet.view.backgroundColor = .clear
+        window.addSubview(overlaySheet.view)
+        home.stubbedPresentedController = overlaySheet
+        overlaySheet.stubbedPresenting = home
+
+        // Removing .mpNoTrack while the translucent overlay sheet is up restores the claimed name once.
+        tracker.setNoTrack(false, for: home)
+        drainMainQueue(description: "noTrack removed under translucent overlay sheet")
+        XCTAssertEqual(emitted.map(\.name), ["Cart"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        let restoredId = emitted.last?.mintedId
+        XCTAssertNotNil(restoredId)
+        XCTAssertNotEqual(restoredId, beforeSuspendId)
+
+        // Follow-up settle while open and after dismissal must not log a second time.
+        tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+        home.stubbedPresentedController = nil
+        overlaySheet.stubbedPresenting = nil
+        overlaySheet.view.removeFromSuperview()
+        overlaySheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(overlaySheet)
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "translucent overlay sheet dismissed")
+        XCTAssertEqual(emitted.map(\.name), ["Cart"])
+    }
+
+    func testNoTrackAddedAndRemovedOnClaimHostRestoresClaimedNameOnceWithFreshId() {
+        let tracker = MPAutoScreenTracker()
+        let detail = SamplePartnerDetailViewController()
+        let window = makeTestWindow(rootViewController: detail)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    detail,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "CustomDetail",
+            claimId: "claim-custom-detail",
+            controller: detail,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: detail, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+        let beforeNoTrackId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+
+        tracker.setNoTrack(true, for: detail)
+        tracker.handleViewDidAppear(detail)
+        tracker.evaluateVisibleScreenNow(root: detail, scene: window.windowScene)
+        drainMainQueue(description: "claim host opted out")
+        XCTAssertTrue(emitted.isEmpty)
+
+        tracker.setNoTrack(false, for: detail)
+        drainMainQueue(description: "claim host opt-out removed")
+        XCTAssertEqual(emitted.map(\.name), ["CustomDetail"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        let restoredId = emitted.last?.mintedId
+        XCTAssertNotNil(restoredId)
+        XCTAssertNotEqual(restoredId, beforeNoTrackId)
+
+        tracker.evaluateVisibleScreenNow(root: detail, scene: window.windowScene)
+        tracker.handleViewDidAppear(detail)
+        drainMainQueue(description: "claim host follow-up settle")
+        XCTAssertEqual(emitted.map(\.name), ["CustomDetail"])
+    }
+
+    func testSuspendedClaimRestoresWithNarrowOptedOutSplitColumn() {
+        final class UncollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { false }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let split = UncollapsedSplitViewController()
+        let sidebar = SamplePartnerHomeViewController()
+        let detail = SamplePartnerDetailViewController()
+        split.viewControllers = [sidebar, detail]
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(split)
+        split.view.frame = host.view.bounds
+        host.view.addSubview(split.view)
+        split.didMove(toParent: host)
+        split.view.layoutIfNeeded()
+        let splitSize = split.view.bounds.size
+        if sidebar.parent == nil { split.addChild(sidebar) }
+        if detail.parent == nil { split.addChild(detail) }
+        sidebar.view.frame = CGRect(x: 0, y: 0, width: splitSize.width * 0.3, height: splitSize.height)
+        detail.view.frame = CGRect(
+            x: splitSize.width * 0.3,
+            y: 0,
+            width: splitSize.width * 0.7,
+            height: splitSize.height
+        )
+        if sidebar.view.window == nil { split.view.addSubview(sidebar.view) }
+        if detail.view.window == nil { split.view.addSubview(detail.view) }
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.setNoTrack(true, for: sidebar)
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-split-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        host.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-split-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+
+        host.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "split sheet dismissed")
+
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        tracker.setNoTrack(false, for: sidebar)
+    }
+
+    #if !os(tvOS)
+    func testSuspendedClaimRestoresWithSingleOptedOutPageInTwoPageSpread() {
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let pageVC = UIPageViewController(
+            transitionStyle: .pageCurl,
+            navigationOrientation: .horizontal,
+            options: [.spineLocation: UIPageViewController.SpineLocation.mid.rawValue]
+        )
+        pageVC.isDoubleSided = true
+        let leftPage = SamplePartnerHomeViewController()
+        let rightPage = SamplePartnerDetailViewController()
+        pageVC.setViewControllers([leftPage, rightPage], direction: .forward, animated: false)
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(pageVC)
+        pageVC.view.frame = host.view.bounds
+        host.view.addSubview(pageVC.view)
+        pageVC.didMove(toParent: host)
+        pageVC.view.layoutIfNeeded()
+        let pageSize = pageVC.view.bounds.size
+        leftPage.view.frame = CGRect(x: 0, y: 0, width: pageSize.width * 0.5, height: pageSize.height)
+        rightPage.view.frame = CGRect(
+            x: pageSize.width * 0.5,
+            y: 0,
+            width: pageSize.width * 0.5,
+            height: pageSize.height
+        )
+        if leftPage.view.window == nil { pageVC.view.addSubview(leftPage.view) }
+        if rightPage.view.window == nil { pageVC.view.addSubview(rightPage.view) }
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.setNoTrack(true, for: leftPage)
+        tracker.claimSwiftUIScreen(
+            name: "Reader",
+            claimId: "claim-page-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        host.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-page-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+
+        host.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "page spread sheet dismissed")
+
+        XCTAssertEqual(emitted.map(\.name), ["Reader"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        tracker.setNoTrack(false, for: leftPage)
+    }
+    #endif
+
+    func testOptOutAddedAndRemovedOnNavigationHostLogsFreshVisitForLoggedChild() {
+        let tracker = MPAutoScreenTracker()
+        let rootPage = SamplePartnerHomeViewController()
+        let nav = UINavigationController(rootViewController: rootPage)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+
+        nav.view.layoutIfNeeded()
+        rootPage.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    nav,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.name), ["SamplePartnerHomeViewController"])
+        let firstId = emitted.last?.mintedId
+        XCTAssertNotNil(firstId)
+
+        // Opting out the navigation host clears its logged child so removing opt-out logs a fresh visit.
+        tracker.setNoTrack(true, for: nav)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted.count, 1)
+
+        tracker.setNoTrack(false, for: nav)
+        drainMainQueue(description: "nav host opt-out removed")
+        XCTAssertEqual(
+            emitted.map(\.name),
+            ["SamplePartnerHomeViewController", "SamplePartnerHomeViewController"]
+        )
+        let secondId = emitted.last?.mintedId
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(secondId, firstId)
+    }
+
+    func testManualScreenEventOnExpandedSDKControllerMintsAndCorrelatesIdWhenAutoTrackingDisabled() {
+        let didomiVC = Didomi.ConsentNoticeViewController()
+        let window = makeTestWindow(rootViewController: didomiVC)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    didomiVC,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: false
+                )
+            }
+        )
+
+        let manualSnapshot = MPScreenViewIdManager.snapshot(
+            for: didomiVC,
+            scene: window.windowScene,
+            autoTrackingEnabled: false
+        )
+        XCTAssertFalse(manualSnapshot.isOverlay)
+
+        let mintedId = idManager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: manualSnapshot
+        )
+        XCTAssertNotNil(mintedId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), mintedId)
     }
 }

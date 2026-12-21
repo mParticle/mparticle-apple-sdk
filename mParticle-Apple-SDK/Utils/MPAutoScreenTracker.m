@@ -44,6 +44,11 @@ static const char *const kWrapperControllersCSV =
 static const char *const kWrapperViewsCSV =
     ",RCTRootView,RCTSurfaceHostingProxyRootView,RCTSurfaceHostingView,FlutterView,";
 
+static const char *const kOverlayExactClassesCSV =
+    ",BTDropInController,BTDropInBaseViewController,"
+    "SFSafariViewController,SFAuthenticationViewController,"
+    "STDSChallengeResponseViewController,STDSProgressViewController,";
+
 static const char *const kUnnamedHostingRootsCSV =
     ",AnyView,EmptyView,TupleView,_ConditionalContent,Group,_VariadicView,"
     "NavigationStack,NavigationSplitView,TabView,ModifiedContent,Optional,";
@@ -106,6 +111,8 @@ static const char *const kUnnamedHostingRootsCSV =
     uint64_t _emissionSequence;
     MPAutoScreenSceneState * _Nullable _headState;
     NSMapTable<UIViewController *, NSNumber *> *_noTrackCounts;
+    NSMapTable<Class, NSNumber *> *_wrapperControllerClassCache;
+    NSMapTable<Class, NSNumber *> *_wrapperViewClassCache;
 
     __weak MPStateMachine_PRIVATE *_stateMachine;
     BOOL _hasStateMachine;
@@ -376,24 +383,39 @@ static BOOL MPIsViewInFront(__unsafe_unretained UIView *candidate, __unsafe_unre
 
 static BOOL MPIsOverlayOrAlert(__unsafe_unretained UIViewController *vc) {
     if ([vc isKindOfClass:[UIAlertController class]]) return YES;
-    Class cls = [vc class];
-    NSString *reflected = [MPStateMachine_PRIVATE mp_className:cls reflected:YES];
-    const char *r = reflected.UTF8String;
-    if (r) {
-        static const char *const kMods[3] = { "Rokt_Widget.", "RoktUXHelper.", "StripePaymentSheet." };
-        for (int i = 0; i < 3; i++) {
-            for (const char *p = r; (p = strstr(p, kMods[i])) != NULL; p++) {
-                if (p == r || p[-1] == '.') return YES;
+    static const char *const kMods[] = {
+        "Rokt_Widget.", "RoktUXHelper.",
+        "Stripe.", "StripePayments.", "StripePaymentsUI.", "StripePaymentSheet.",
+        "PayPalCheckout.", "PayPalWebPayments.", "PayPalNativePayments.", "PayPalPayments.",
+        "OTPublishersHeadlessSDK.", "UsercentricsUI.", "ConsentViewController.",
+        "Didomi.", "QuantcastChoice.", "Auth0.",
+        "BraintreeDropIn.", "Adyen.", "AdyenDropIn.", "AdyenComponents.",
+        "KlarnaMobileSDK."
+    };
+    const size_t kModsCount = sizeof(kMods) / sizeof(kMods[0]);
+    Class leafCls = [vc class];
+    Class rootStop = [UIViewController class];
+    Class nsObjectClass = [NSObject class];
+    for (Class cur = leafCls; cur && cur != rootStop && cur != nsObjectClass; cur = class_getSuperclass(cur)) {
+        NSString *reflected = [MPStateMachine_PRIVATE mp_className:cur reflected:YES];
+        const char *r = reflected.UTF8String;
+        if (r) {
+            for (size_t i = 0; i < kModsCount; i++) {
+                for (const char *p = r; (p = strstr(p, kMods[i])) != NULL; p++) {
+                    if (p == r || p[-1] == '.') return YES;
+                }
             }
         }
-    }
-    NSString *names[3] = { reflected, [MPStateMachine_PRIVATE mp_className:cls reflected:NO], NSStringFromClass(cls) };
-    for (int i = 0; i < 3; i++) {
-        const char *u = MPShortClassName(names[i]).UTF8String;
-        if (!u) continue;
-        if (strncmp(u, "RoktModal", 9) == 0 || strncmp(u, "RoktUX", 6) == 0 || strncmp(u, "RoktOverlay", 11) == 0 ||
-            strstr(u, "SFSafariViewController") || strstr(u, "SFAuthenticationViewController") ||
-            strstr(u, "PayPal") || strstr(u, "STPPayment") || strstr(u, "PaymentSheet")) return YES;
+        NSString *names[3] = { reflected, [MPStateMachine_PRIVATE mp_className:cur reflected:NO], NSStringFromClass(cur) };
+        for (int i = 0; i < 3; i++) {
+            NSString *shortName = MPShortClassName(names[i]);
+            if (MPContainsCSV(shortName, kOverlayExactClassesCSV)) return YES;
+            if (cur == leafCls) {
+                const char *u = shortName.UTF8String;
+                if (!u) continue;
+                if (strncmp(u, "RoktModal", 9) == 0 || strncmp(u, "RoktUX", 6) == 0 || strncmp(u, "RoktOverlay", 11) == 0) return YES;
+            }
+        }
     }
     return NO;
 }
@@ -464,6 +486,72 @@ static UIViewController * _Nullable MPFullBoundsChild(__unsafe_unretained UIView
     return bestChild;
 }
 
+static BOOL MPIsWrapperControllerName(__unsafe_unretained NSString *shortName) {
+    if (MPContainsCSV(shortName, kWrapperControllersCSV)) return YES;
+    const char *u = shortName.UTF8String;
+    return u != NULL && (strncmp(u, "RNSScreen", 9) == 0 ||
+                         strncmp(u, "Microsoft_Maui_", 15) == 0 ||
+                         strncmp(u, "Xamarin_Forms_", 14) == 0);
+}
+
+static BOOL MPIsWrapperControllerClass(__unsafe_unretained MPAutoScreenTracker *t, Class cls) {
+    if (!cls) return NO;
+    [t->_lock lock];
+    NSNumber *cached = [t->_wrapperControllerClassCache objectForKey:cls];
+    [t->_lock unlock];
+    if (cached != nil) return cached.boolValue;
+
+    BOOL matched = NO;
+    Class rootStop = [UIViewController class];
+    Class nsObjectClass = [NSObject class];
+    for (Class cur = cls; cur && cur != rootStop && cur != nsObjectClass; cur = class_getSuperclass(cur)) {
+        NSString *shortName = MPShortClassName([MPStateMachine_PRIVATE mp_className:cur reflected:NO]);
+        if (MPIsWrapperControllerName(shortName)) {
+            matched = YES;
+            break;
+        }
+        NSString *objcShort = MPShortClassName(NSStringFromClass(cur));
+        if (MPIsWrapperControllerName(objcShort)) {
+            matched = YES;
+            break;
+        }
+    }
+
+    [t->_lock lock];
+    [t->_wrapperControllerClassCache setObject:@(matched) forKey:cls];
+    [t->_lock unlock];
+    return matched;
+}
+
+static BOOL MPIsWrapperViewClass(__unsafe_unretained MPAutoScreenTracker *t, Class cls) {
+    if (!cls) return NO;
+    [t->_lock lock];
+    NSNumber *cached = [t->_wrapperViewClassCache objectForKey:cls];
+    [t->_lock unlock];
+    if (cached != nil) return cached.boolValue;
+
+    BOOL matched = NO;
+    Class rootStop = [UIView class];
+    Class nsObjectClass = [NSObject class];
+    for (Class cur = cls; cur && cur != rootStop && cur != nsObjectClass; cur = class_getSuperclass(cur)) {
+        NSString *viewShort = MPShortClassName([MPStateMachine_PRIVATE mp_className:cur reflected:NO]);
+        if (MPContainsCSV(viewShort, kWrapperViewsCSV)) {
+            matched = YES;
+            break;
+        }
+        NSString *objcShort = MPShortClassName(NSStringFromClass(cur));
+        if (MPContainsCSV(objcShort, kWrapperViewsCSV)) {
+            matched = YES;
+            break;
+        }
+    }
+
+    [t->_lock lock];
+    [t->_wrapperViewClassCache setObject:@(matched) forKey:cls];
+    [t->_lock unlock];
+    return matched;
+}
+
 // 0: trackable, 1: opt-out, 2: overlay/alert, 3: wrapper, 4: container,
 // 5: system bundle, 6: erased hosting / private '_', 7: bare UIKit, 8: explicit system skip
 static NSInteger MPClassifyController(__unsafe_unretained MPAutoScreenTracker *t, __unsafe_unretained UIViewController *vc) {
@@ -473,12 +561,8 @@ static NSInteger MPClassifyController(__unsafe_unretained MPAutoScreenTracker *t
     NSString *described = [MPStateMachine_PRIVATE mp_className:cls reflected:NO];
     NSString *shortName = MPShortClassName(described);
     if (MPContainsCSV(shortName, kExplicitSystemCSV)) return 8;
-    const char *shortU = shortName.UTF8String;
-    if (MPContainsCSV(shortName, kWrapperControllersCSV) || (shortU && strncmp(shortU, "RNSScreen", 9) == 0)) return 3;
-    if (vc.isViewLoaded && vc.view) {
-        NSString *viewShort = MPShortClassName([MPStateMachine_PRIVATE mp_className:[vc.view class] reflected:NO]);
-        if (MPContainsCSV(viewShort, kWrapperViewsCSV)) return 3;
-    }
+    if (MPIsWrapperControllerClass(t, cls)) return 3;
+    if (vc.isViewLoaded && vc.view && MPIsWrapperViewClass(t, [vc.view class])) return 3;
     if (MPIsStandardContainer(vc)) return 4;
     NSString *reflected = [MPStateMachine_PRIVATE mp_className:cls reflected:YES];
     if (MPHasHostingName(reflected) || MPHasHostingName(described)) {
@@ -487,6 +571,7 @@ static NSInteger MPClassifyController(__unsafe_unretained MPAutoScreenTracker *t
     if (MPContainsCSV(shortName, kBareUIKitCSV)) return 7;
     const char *bundlePath = [NSBundle bundleForClass:cls].bundlePath.UTF8String;
     if (bundlePath && (strstr(bundlePath, "/System/Library/") != NULL || strncmp(bundlePath, "/Library/", 9) == 0)) return 5;
+    const char *shortU = shortName.UTF8String;
     if (shortU && shortU[0] == '_') return 6;
     return 0;
 }
@@ -641,13 +726,98 @@ static BOOL MPIsControllerVisiblyPresentedAbove(__unsafe_unretained UIViewContro
     return MPIsControllerPresentedAbove(candidate, leaf);
 }
 
-static BOOL MPIsAnyModalPresentedAbove(__unsafe_unretained UIViewController *vc) {
+static BOOL MPIsAnyModalPresentedAbove(__unsafe_unretained MPAutoScreenTracker *t,
+                                       __unsafe_unretained UIViewController *vc) {
     UIViewController *anchor = vc;
     for (NSInteger depth = 0; anchor && depth < 32; anchor = anchor.parentViewController, depth++) {
         UIViewController *presented = anchor.presentedViewController;
-        if (presented && !presented.isBeingDismissed && ![presented isKindOfClass:[UIAlertController class]]) {
+        if (presented && !presented.isBeingDismissed &&
+            (!MPIsOverlayOrAlert(presented) || MPIsOpaqueFullScreen(presented) || MPHasNoTrack(t, presented))) {
             return YES;
         }
+    }
+    return NO;
+}
+
+static BOOL MPChildCoversContainer(__unsafe_unretained UIViewController *child,
+                                   __unsafe_unretained UIViewController *container) {
+    if (!child.isViewLoaded || !container.isViewLoaded) return NO;
+    UIView *cv = child.view;
+    UIView *pv = container.view;
+    if (!cv || !pv || !cv.window || !MPIsViewVisible(cv, pv)) return NO;
+    CGSize size = pv.bounds.size;
+    if (size.width <= 0 || size.height <= 0) return NO;
+    return MPCoversSize(MPClippedRect(cv, pv), size, 0.8);
+}
+
+static BOOL MPHasNoTrackOnVisiblePath(__unsafe_unretained MPAutoScreenTracker *t,
+                                      __unsafe_unretained UIViewController *vc,
+                                      NSInteger depth) {
+    if (depth >= 32) return YES;
+    if (MPHasNoTrack(t, vc)) return YES;
+    if (depth > 0) {
+        UIViewController *presented = vc.presentedViewController;
+        if (presented && !presented.isBeingDismissed &&
+            (!MPIsOverlayOrAlert(presented) || MPIsOpaqueFullScreen(presented) || MPHasNoTrack(t, presented))) {
+            return YES;
+        }
+    }
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UIViewController *child = ((UINavigationController *)vc).topViewController;
+        if (child && child != vc) {
+            return MPHasNoTrackOnVisiblePath(t, child, depth + 1);
+        }
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        UIViewController *selected = ((UITabBarController *)vc).selectedViewController;
+        if (selected && selected != vc) {
+            return MPHasNoTrackOnVisiblePath(t, selected, depth + 1);
+        }
+    }
+    if ([vc isKindOfClass:[UISplitViewController class]]) {
+        UISplitViewController *split = (UISplitViewController *)vc;
+        NSArray<UIViewController *> *vcs = split.viewControllers;
+        BOOL sawVisible = NO;
+        BOOL allVisibleOptedOut = YES;
+        for (NSUInteger i = vcs.count; i > 0; ) {
+            UIViewController *child = vcs[--i];
+            if (child != vc && MPIsControllerVisible(child)) {
+                sawVisible = YES;
+                BOOL childOptedOut = MPHasNoTrackOnVisiblePath(t, child, depth + 1);
+                if (childOptedOut && MPChildCoversContainer(child, split)) {
+                    return YES;
+                }
+                if (!childOptedOut) {
+                    allVisibleOptedOut = NO;
+                }
+            }
+        }
+        return sawVisible && allVisibleOptedOut;
+    }
+#if !TARGET_OS_TV
+    if ([vc isKindOfClass:[UIPageViewController class]]) {
+        UIPageViewController *pageVC = (UIPageViewController *)vc;
+        NSArray<UIViewController *> *pages = pageVC.viewControllers;
+        BOOL sawVisible = NO;
+        BOOL allVisibleOptedOut = YES;
+        for (UIViewController *page in pages) {
+            if (page != vc && MPIsControllerVisible(page)) {
+                sawVisible = YES;
+                BOOL pageOptedOut = MPHasNoTrackOnVisiblePath(t, page, depth + 1);
+                if (pageOptedOut && MPChildCoversContainer(page, pageVC)) {
+                    return YES;
+                }
+                if (!pageOptedOut) {
+                    allVisibleOptedOut = NO;
+                }
+            }
+        }
+        return sawVisible && allVisibleOptedOut;
+    }
+#endif
+    UIViewController *fullChild = MPFullBoundsChild(vc);
+    if (fullChild && fullChild != vc) {
+        return MPHasNoTrackOnVisiblePath(t, fullChild, depth + 1);
     }
     return NO;
 }
@@ -1006,6 +1176,8 @@ static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t, BOOL 
     t->_hasLoggedInitialScreenInSession = NO;
     if (!preserveClaims) {
         t->_headState = nil;
+        [t->_wrapperControllerClassCache removeAllObjects];
+        [t->_wrapperViewClassCache removeAllObjects];
         return;
     }
     MPAutoScreenSceneState *keptHead = nil;
@@ -1332,6 +1504,10 @@ static void MPInstallHooksOnce(void) {
     if ((self = [super init])) {
         _lock = [[NSLock alloc] init];
         _noTrackCounts = [NSMapTable weakToStrongObjectsMapTable];
+        _wrapperControllerClassCache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality)
+                                                             valueOptions:NSPointerFunctionsStrongMemory];
+        _wrapperViewClassCache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality)
+                                                       valueOptions:NSPointerFunctionsStrongMemory];
     }
     return self;
 }
@@ -1737,10 +1913,51 @@ static void MPInstallHooksOnce(void) {
 
 - (void)setNoTrack:(BOOL)disabled forController:(UIViewController *)viewController {
     BOOL shouldReschedule = NO;
+    UIWindow *window = viewController.viewIfLoaded.window;
+    UIWindowScene *scene = window.windowScene;
+    uintptr_t key = MPSceneKey(scene);
+
     [_lock lock];
     NSInteger current = [_noTrackCounts objectForKey:viewController].integerValue;
+    UIViewController *active = nil;
+    MPAutoScreenClaimRecord *stClaim = nil;
     if (disabled) {
         [_noTrackCounts setObject:@(current + 1) forKey:viewController];
+        MPAutoScreenSceneState *s = (scene || window) ? MPFindStateLocked(self, key) : nil;
+        if (!s && !scene && !window) {
+            for (MPAutoScreenSceneState *cur = _headState; cur; cur = cur->_next) {
+                if (MPStateOwnsControllerLocked(cur, viewController)) {
+                    s = cur;
+                    break;
+                }
+            }
+        }
+        if (s) {
+            active = s->_activeController;
+            stClaim = s->_committedClaim ?: s->_activeClaim;
+            BOOL ownsActiveOrClaim =
+                (s->_activeController == viewController) ||
+                (s->_committedClaim && s->_committedClaim->_controller == viewController) ||
+                (s->_activeClaim && (s->_activeClaim->_controller == viewController ||
+                                     s->_activeClaim->_suppressionController == viewController));
+            if (ownsActiveOrClaim) {
+                if (stClaim != nil && stClaim->_name.length > 0 && stClaim->_controller != nil) {
+                    MPSaveSuspendedClaimLocked(s, stClaim);
+                }
+                if (active) {
+                    for (NSUInteger i = 0, n = s->_presentedClaims.count; i < n; i++) {
+                        MPAutoScreenClaimRecord *rec = s->_presentedClaims[i];
+                        if (rec->_suppressionController == active) rec->_suppressionController = nil;
+                    }
+                }
+                MPStateClear(s, YES);
+            }
+            for (NSInteger i = (NSInteger)s->_presentedClaims.count - 1; i >= 0; i--) {
+                if (s->_presentedClaims[(NSUInteger)i]->_controller == viewController) {
+                    [s->_presentedClaims removeObjectAtIndex:(NSUInteger)i];
+                }
+            }
+        }
     } else {
         NSInteger next = MAX((NSInteger)0, current - 1);
         if (next == 0) {
@@ -1751,6 +1968,30 @@ static void MPInstallHooksOnce(void) {
         }
     }
     [_lock unlock];
+
+    if (disabled && active && active != viewController &&
+        (MPIsSameOrParentDescendant(active, viewController) ||
+         MPShouldClearActive(self, viewController, active))) {
+        UIViewController *stClaimOwner = stClaim ? stClaim->_controller : nil;
+        BOOL suspendsClaim = (stClaim != nil &&
+                              stClaim->_name.length > 0 && stClaimOwner != nil &&
+                              (MPIsControllerPresentedAbove(viewController, stClaimOwner) ||
+                               MPIsSameOrParentDescendant(viewController, stClaimOwner) ||
+                               MPIsSameOrParentDescendant(stClaimOwner, viewController)));
+        [_lock lock];
+        MPAutoScreenSceneState *cur = MPFindStateLocked(self, key);
+        if (cur && cur->_activeController == active) {
+            if (suspendsClaim && (cur->_committedClaim == stClaim || cur->_activeClaim == stClaim)) {
+                MPSaveSuspendedClaimLocked(cur, stClaim);
+            }
+            for (NSUInteger i = 0, n = cur->_presentedClaims.count; i < n; i++) {
+                MPAutoScreenClaimRecord *rec = cur->_presentedClaims[i];
+                if (rec->_suppressionController == active) rec->_suppressionController = nil;
+            }
+            MPStateClear(cur, YES);
+        }
+        [_lock unlock];
+    }
 
     if (shouldReschedule) {
         MPScheduleSettleForWindow(self, viewController.viewIfLoaded.window, nil, viewController);
@@ -1771,17 +2012,20 @@ static void MPInstallHooksOnce(void) {
         MPAutoScreenClaimRecord *stClaim = st ? (st->_committedClaim ?: st->_activeClaim) : nil;
         [_lock unlock];
         if (MPShouldClearActive(self, viewController, active)) {
-            BOOL uikitOptedOut = MPHasUIKitNoTrack(viewController);
+            BOOL optedOut = MPHasNoTrack(self, viewController);
             UIViewController *stClaimOwner = stClaim ? stClaim->_controller : nil;
-            BOOL suspendsClaim = (!uikitOptedOut && stClaim != nil &&
+            BOOL suspendsClaim = (stClaim != nil &&
                                   stClaim->_name.length > 0 && stClaimOwner != nil &&
-                                  stClaimOwner != viewController &&
-                                  MPIsControllerPresentedAbove(viewController, stClaimOwner));
+                                  ((stClaimOwner != viewController &&
+                                    MPIsControllerPresentedAbove(viewController, stClaimOwner)) ||
+                                   (optedOut &&
+                                    (MPIsSameOrParentDescendant(viewController, stClaimOwner) ||
+                                     MPIsSameOrParentDescendant(stClaimOwner, viewController)))));
             [_lock lock];
             MPAutoScreenSceneState *cur = MPFindStateLocked(self, key);
             if (cur && cur->_activeController == active) {
                 UIViewController *claimOwner = cur->_committedClaim ? cur->_committedClaim->_controller : nil;
-                if (uikitOptedOut ||
+                if (optedOut ||
                     (cur->_activeController != viewController && claimOwner != viewController)) {
                     if (suspendsClaim && (cur->_committedClaim == stClaim || cur->_activeClaim == stClaim)) {
                         MPSaveSuspendedClaimLocked(cur, stClaim);
@@ -1794,13 +2038,13 @@ static void MPInstallHooksOnce(void) {
                     }
                     MPStateClear(cur, NO);
                 }
-                if (uikitOptedOut ||
+                if (optedOut ||
                     (cur->_activeClaim &&
                      cur->_activeClaim->_controller != viewController &&
                      cur->_activeClaim->_suppressionController != viewController)) {
                     cur->_activeClaim = nil;
                 }
-                if (uikitOptedOut && cur->_presentedClaims.count > 0) {
+                if (optedOut && cur->_presentedClaims.count > 0) {
                     for (NSInteger i = (NSInteger)cur->_presentedClaims.count - 1; i >= 0; i--) {
                         if (cur->_presentedClaims[(NSUInteger)i]->_controller == viewController) {
                             [cur->_presentedClaims removeObjectAtIndex:(NSUInteger)i];
@@ -1981,9 +2225,17 @@ static void MPInstallHooksOnce(void) {
             if (anc == root) break;
         }
         if (ancestorOptedOut) continue;
-        UIViewController *claimFullChild = MPFullBoundsChild(claimVC);
-        if (claimFullChild && MPHasNoTrack(self, claimFullChild)) continue;
-        if (!MPIsInRootHierarchy(claimVC, root) || MPIsAnyModalPresentedAbove(claimVC)) continue;
+        if (MPHasNoTrackOnVisiblePath(self, claimVC, 0)) continue;
+        UIViewController *claimSup = rec->_suppressionController;
+        if (claimSup && claimSup != claimVC) {
+            BOOL supOptedOut = MPHasNoTrack(self, claimSup);
+            for (UIViewController *anc = claimSup.parentViewController; !supOptedOut && anc; anc = anc.parentViewController) {
+                if (MPHasNoTrack(self, anc)) supOptedOut = YES;
+                if (anc == claimVC || anc == root) break;
+            }
+            if (supOptedOut) continue;
+        }
+        if (!MPIsInRootHierarchy(claimVC, root) || MPIsAnyModalPresentedAbove(self, claimVC)) continue;
         BOOL coveredByPresented = NO;
         for (NSUInteger pi = 0; pi < snapCount; pi++) {
             if (flags[pi].flags & 1) continue;
@@ -1995,7 +2247,6 @@ static void MPInstallHooksOnce(void) {
         }
         if (coveredByPresented) continue;
         if (hasTrackableLeaf) {
-            UIViewController *claimSup = rec->_suppressionController;
             BOOL matchesLeaf = (leaf == claimVC) ||
                 (claimSup != nil && leaf == claimSup) ||
                 (MPFullBoundsFallbackParentHost(self, claimVC) == leaf) ||
