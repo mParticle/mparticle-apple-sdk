@@ -241,6 +241,13 @@ jobs:
             exit 0
           fi
 
+          # Kits without an Xcode project are archived from Package.swift.
+          if ! compgen -G "$LOCAL_PATH"/*.xcodeproj > /dev/null; then
+            chmod +x ./Scripts/build_kit_xcframework.sh
+            OUTPUT_DIR="$PWD/xcframeworks" ./Scripts/build_kit_xcframework.sh "${{ matrix.kit.name }}"
+            exit 0
+          fi
+
           MODULES=$(echo "$SCHEMES_JSON" | jq -r '.[].module' | sort -u)
 
           for MODULE in $MODULES; do
@@ -252,10 +259,8 @@ jobs:
 
               if [ -d "$LOCAL_PATH/$SCHEME.xcodeproj" ]; then
                 PROJECT="$LOCAL_PATH/$SCHEME.xcodeproj"
-              elif compgen -G "$LOCAL_PATH"/*.xcodeproj > /dev/null; then
-                PROJECT="$(ls -d "$LOCAL_PATH"/*.xcodeproj | head -1)"
               else
-                PROJECT=""
+                PROJECT="$(ls -d "$LOCAL_PATH"/*.xcodeproj | head -1)"
               fi
 
               ARCHIVE_DEVICE="archives/${MODULE}-${DEST}"
@@ -276,19 +281,10 @@ jobs:
                   ;;
               esac
 
-              REPO_ROOT="$PWD"
-              if [ -n "$PROJECT" ]; then
-                xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" \
-                  -destination "$PLATFORM_DEVICE" -archivePath "$ARCHIVE_DEVICE" $BUILD_SETTINGS
-                xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" \
-                  -destination "$PLATFORM_SIM" -archivePath "$ARCHIVE_SIM" $BUILD_SETTINGS
-              else
-                # Package.swift only: archive from package root; archive paths stay under repo $REPO_ROOT.
-                (cd "$LOCAL_PATH" && xcodebuild archive -scheme "$SCHEME" \
-                  -destination "$PLATFORM_DEVICE" -archivePath "$REPO_ROOT/$ARCHIVE_DEVICE" $BUILD_SETTINGS)
-                (cd "$LOCAL_PATH" && xcodebuild archive -scheme "$SCHEME" \
-                  -destination "$PLATFORM_SIM" -archivePath "$REPO_ROOT/$ARCHIVE_SIM" $BUILD_SETTINGS)
-              fi
+              xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" \
+                -destination "$PLATFORM_DEVICE" -archivePath "$ARCHIVE_DEVICE" $BUILD_SETTINGS
+              xcodebuild archive -project "$PROJECT" -scheme "$SCHEME" \
+                -destination "$PLATFORM_SIM" -archivePath "$ARCHIVE_SIM" $BUILD_SETTINGS
 
               XCFRAMEWORK_ARGS+=" -archive ${ARCHIVE_DEVICE}.xcarchive -framework ${MODULE}.framework"
               XCFRAMEWORK_ARGS+=" -archive ${ARCHIVE_SIM}.xcarchive -framework ${MODULE}.framework"

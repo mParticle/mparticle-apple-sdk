@@ -107,6 +107,9 @@
     "local_path": "Kits/braze/braze-12",
     "podspec": "Kits/braze/braze-12/mParticle-Braze-12.podspec",
     "dest_repo": "mparticle-apple-integration-braze-12",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Braze",
@@ -114,7 +117,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Braze-tvOS",
+        "scheme": "mParticle-Braze",
         "module": "mParticle_Braze",
         "destination": "tvOS"
       }
@@ -125,6 +128,9 @@
     "local_path": "Kits/braze/braze-13",
     "podspec": "Kits/braze/braze-13/mParticle-Braze-13.podspec",
     "dest_repo": "mparticle-apple-integration-braze-13",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Braze",
@@ -132,7 +138,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Braze-tvOS",
+        "scheme": "mParticle-Braze",
         "module": "mParticle_Braze",
         "destination": "tvOS"
       }
@@ -143,6 +149,9 @@
     "local_path": "Kits/braze/braze-14",
     "podspec": "Kits/braze/braze-14/mParticle-Braze-14.podspec",
     "dest_repo": "mparticle-apple-integration-braze-14",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Braze",
@@ -150,7 +159,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Braze-tvOS",
+        "scheme": "mParticle-Braze",
         "module": "mParticle_Braze",
         "destination": "tvOS"
       }
@@ -161,6 +170,9 @@
     "local_path": "Kits/braze/braze-17",
     "podspec": "Kits/braze/braze-17/mParticle-Braze-17.podspec",
     "dest_repo": "mparticle-apple-integration-braze-17",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Braze",
@@ -168,7 +180,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Braze-tvOS",
+        "scheme": "mParticle-Braze",
         "module": "mParticle_Braze",
         "destination": "tvOS"
       }
@@ -179,6 +191,9 @@
     "local_path": "Kits/braze/braze-18",
     "podspec": "Kits/braze/braze-18/mParticle-Braze-18.podspec",
     "dest_repo": "mparticle-apple-integration-braze-18",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Braze",
@@ -186,7 +201,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Braze-tvOS",
+        "scheme": "mParticle-Braze",
         "module": "mParticle_Braze",
         "destination": "tvOS"
       }
@@ -197,6 +212,9 @@
     "local_path": "Kits/braze/braze-19",
     "podspec": "Kits/braze/braze-19/mParticle-Braze-19.podspec",
     "dest_repo": "mparticle-apple-integration-braze-19",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Braze",
@@ -204,7 +222,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Braze-tvOS",
+        "scheme": "mParticle-Braze",
         "module": "mParticle_Braze",
         "destination": "tvOS"
       }
@@ -214,6 +232,9 @@
     "name": "braze-20",
     "local_path": "Kits/braze/braze-20",
     "dest_repo": "mparticle-apple-integration-braze-20",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Braze",
@@ -221,7 +242,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Braze-tvOS",
+        "scheme": "mParticle-Braze",
         "module": "mParticle_Braze",
         "destination": "tvOS"
       }
@@ -252,7 +273,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-ComScore-tvOS",
+        "scheme": "mParticle-ComScore",
         "module": "mParticle_ComScore",
         "destination": "tvOS"
       }
@@ -308,7 +329,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-FirebaseGA4-tvOS",
+        "scheme": "mParticle-FirebaseGA4",
         "module": "mParticle_FirebaseGA4",
         "destination": "tvOS"
       }
@@ -326,7 +347,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-FirebaseGA4-tvOS",
+        "scheme": "mParticle-FirebaseGA4",
         "module": "mParticle_FirebaseGA4",
         "destination": "tvOS"
       }
@@ -343,7 +364,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-FirebaseGA4-tvOS",
+        "scheme": "mParticle-FirebaseGA4",
         "module": "mParticle_FirebaseGA4",
         "destination": "tvOS"
       }
@@ -366,6 +387,9 @@
     "name": "kochava-9",
     "local_path": "Kits/kochava/kochava-9",
     "dest_repo": "mparticle-apple-integration-kochava-9",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Kochava",
@@ -373,7 +397,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Kochava-tvOS",
+        "scheme": "mParticle-Kochava",
         "module": "mParticle_Kochava",
         "destination": "tvOS"
       }
@@ -383,6 +407,9 @@
     "name": "kochava-no-tracking-9",
     "local_path": "Kits/kochava/kochava-no-tracking-9",
     "dest_repo": "mparticle-apple-integration-kochava-no-tracking-9",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Kochava",
@@ -390,7 +417,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Kochava-tvOS",
+        "scheme": "mParticle-Kochava",
         "module": "mParticle_Kochava",
         "destination": "tvOS"
       }
@@ -400,6 +427,9 @@
     "name": "kochava-11",
     "local_path": "Kits/kochava/kochava-11",
     "dest_repo": "mparticle-apple-integration-kochava-11",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Kochava",
@@ -407,7 +437,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Kochava-tvOS",
+        "scheme": "mParticle-Kochava",
         "module": "mParticle_Kochava",
         "destination": "tvOS"
       }
@@ -417,6 +447,9 @@
     "name": "kochava-no-tracking-11",
     "local_path": "Kits/kochava/kochava-no-tracking-11",
     "dest_repo": "mparticle-apple-integration-kochava-no-tracking-11",
+    "xcframework_build_settings": {
+      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+    },
     "schemes": [
       {
         "scheme": "mParticle-Kochava",
@@ -424,7 +457,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Kochava-tvOS",
+        "scheme": "mParticle-Kochava",
         "module": "mParticle_Kochava",
         "destination": "tvOS"
       }
@@ -481,7 +514,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-OneTrust-tvOS",
+        "scheme": "mParticle-OneTrust",
         "module": "mParticle_OneTrust",
         "destination": "tvOS"
       }
@@ -499,7 +532,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Optimizely-tvOS",
+        "scheme": "mParticle-Optimizely",
         "module": "mParticle_Optimizely",
         "destination": "tvOS"
       }
@@ -517,7 +550,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Optimizely-tvOS",
+        "scheme": "mParticle-Optimizely",
         "module": "mParticle_Optimizely",
         "destination": "tvOS"
       }
@@ -535,7 +568,7 @@
         "destination": "iOS"
       },
       {
-        "scheme": "mParticle-Optimizely-tvOS",
+        "scheme": "mParticle-Optimizely",
         "module": "mParticle_Optimizely",
         "destination": "tvOS"
       }

@@ -2,14 +2,21 @@
 #
 # build_kit_xcframework.sh
 #
-# Builds a distributable kit xcframework that links its dependencies dynamically.
+# Builds a distributable kit xcframework, in one of two ways:
 #
-# Kits that archive the SPM scheme absorb static partner SDKs (and the core SDK)
-# into the kit binary. An app that also links those frameworks then gets two
-# copies of every class and crashes at launch. This script archives a Dynamic
-# scheme that links those frameworks at runtime instead.
+# - A kit with `dynamic_xcframework` in Kits/matrix.json links its dependencies
+#   dynamically. Kits that archive the SPM scheme absorb static partner SDKs (and
+#   the core SDK) into the kit binary. An app that also links those frameworks
+#   then gets two copies of every class and crashes at launch. This script
+#   archives a Dynamic scheme that links those frameworks at runtime instead.
+# - Any other kit is archived from its Package.swift, built against the core SDK
+#   in this checkout, for each platform its matrix schemes name. The framework
+#   holds what the kit's Xcode project used to build into it: the same binary
+#   name, install name, bundle identifier and version symbols, the public
+#   headers, the module map and the privacy manifest. Like those projects, it
+#   links the core SDK and the partner SDK statically.
 #
-# Kit configuration lives in Kits/matrix.json under `dynamic_xcframework`:
+# Dynamic kit configuration lives in Kits/matrix.json under `dynamic_xcframework`:
 #
 #   "dynamic_xcframework": {
 #     "scheme": "mParticle-AppsFlyer-Dynamic",
@@ -27,6 +34,12 @@
 # `{version}` in `url` is replaced with `version`. The download must match
 # `sha256` or the build fails before the zip is unpacked, so bump `version` and
 # `sha256` together, taking the new hash from `shasum -a 256` on the new zip.
+#
+# A kit archived from Package.swift may list extra xcodebuild settings per
+# platform under `xcframework_build_settings`, for what its Xcode project set on
+# that platform's framework target, such as
+# {"tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]}. They apply to every target the
+# archive builds, so use them for link settings only.
 #
 # Usage:
 #   Scripts/build_kit_xcframework.sh <kit-name>
@@ -64,7 +77,7 @@ CONFIG_JSON="${BUILD_DIR}/config.json"
 load_kit_config() {
 	mkdir -p "${BUILD_DIR}"
 	python3 - "${MATRIX_JSON}" "${KIT_NAME}" "${CONFIG_JSON}" <<'PY'
-import json, sys
+import json, re, sys
 
 matrix_path, kit_name, out_path = sys.argv[1:]
 matrix = json.load(open(matrix_path))
@@ -73,24 +86,56 @@ if kit is None:
     raise SystemExit(f"::error::Kit '{kit_name}' not found in {matrix_path}")
 
 config = kit.get("dynamic_xcframework")
-if not config:
-    raise SystemExit(
-        f"::error::Kit '{kit_name}' is missing dynamic_xcframework in {matrix_path}"
-    )
+if config:
+    for required in ("scheme", "module"):
+        if required not in config:
+            raise SystemExit(
+                f"::error::Kit '{kit_name}' dynamic_xcframework is missing '{required}'"
+            )
 
-for required in ("scheme", "module"):
-    if required not in config:
+    payload = {
+        "name": kit_name,
+        "local_path": kit["local_path"],
+        "scheme": config["scheme"],
+        "module": config["module"],
+        "dependencies": config.get("dependencies", []),
+        "dynamic": "yes",
+    }
+else:
+    schemes = kit.get("schemes") or []
+    modules = {entry.get("module") for entry in schemes}
+    if len(modules) != 1 or None in modules:
         raise SystemExit(
-            f"::error::Kit '{kit_name}' dynamic_xcframework is missing '{required}'"
+            f"::error::Kit '{kit_name}' needs one module across its schemes, found {sorted(map(str, modules))}"
+        )
+    platforms = list(dict.fromkeys(entry.get("destination") for entry in schemes))
+    unknown = [p for p in platforms if p not in ("iOS", "tvOS")]
+    if unknown:
+        raise SystemExit(f"::error::Kit '{kit_name}' has unknown destinations {unknown}")
+
+    settings = kit.get("xcframework_build_settings", {})
+    if not (
+        isinstance(settings, dict)
+        and set(settings) <= set(platforms)
+        and all(
+            isinstance(values, list)
+            and all(isinstance(s, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*=[^\n]*", s) for s in values)
+            for values in settings.values()
+        )
+    ):
+        raise SystemExit(
+            f"::error::Kit '{kit_name}' xcframework_build_settings must map its destinations to NAME=value lists"
         )
 
-payload = {
-    "name": kit_name,
-    "local_path": kit["local_path"],
-    "scheme": config["scheme"],
-    "module": config["module"],
-    "dependencies": config.get("dependencies", []),
-}
+    payload = {
+        "name": kit_name,
+        "local_path": kit["local_path"],
+        "module": modules.pop(),
+        "platforms": ",".join(platforms),
+        "build_settings_iOS": "\n".join(settings.get("iOS", [])),
+        "build_settings_tvOS": "\n".join(settings.get("tvOS", [])),
+        "dynamic": "no",
+    }
 json.dump(payload, open(out_path, "w"), indent=2)
 print(json.dumps(payload))
 PY
@@ -279,11 +324,208 @@ archive_slice() {
 	ARCHIVE_PATH="${archive_path}.xcarchive"
 }
 
-main() {
+# Copies the kit's package to STAGE_DIR and edits the copy's manifest: the
+# library product becomes a dynamic framework named after the module, the core
+# SDK dependency points at this checkout, and the privacy manifest is left out of
+# SwiftPM's resource bundle so complete_framework() can put it in the framework.
+# Sets PACKAGE_NAME, TARGET_DIR and HEADERS_DIR (relative to STAGE_DIR) and
+# PRIVACY_MANIFEST.
+stage_package() {
+	local local_path info fields
+
+	local_path="$(kit_field local_path)"
+	STAGE_DIR="${BUILD_DIR}/package/$(basename "${local_path}")"
+	rm -rf "${STAGE_DIR}"
+	mkdir -p "${BUILD_DIR}/package"
+	cp -R "${ROOT}/${local_path}" "${STAGE_DIR}"
+	rm -rf "${STAGE_DIR}/Example" "${STAGE_DIR}/.build" "${STAGE_DIR}/.swiftpm"
+
+	python3 - "${STAGE_DIR}/Package.swift" "${ROOT}" "${MODULE}" <<'PY'
+import re, sys
+
+path, root, module = sys.argv[1:]
+text = open(path).read()
+edits = (
+    (r'\.package\((?:name:\s*"[^"]*",\s*)?path:\s*"\.\./\.\./\.\./"\)',
+     f'.package(name: "mparticle-apple-sdk", path: "{root}")'),
+    (r'\.library\(\s*name:\s*"[^"]+"', f'.library(name: "{module}", type: .dynamic'),
+    # The argument and its comma, whether it sits before other arguments or last.
+    (r'resources:\s*\[\s*\.process\("PrivacyInfo\.xcprivacy"\)\s*\],\s*'
+     r'|,\s*resources:\s*\[\s*\.process\("PrivacyInfo\.xcprivacy"\)\s*\](?=\s*\))', ""),
+)
+for pattern, replacement in edits:
+    text, count = re.subn(pattern, lambda _: replacement, text)
+    if count != 1:
+        raise SystemExit(f"::error::{path}: expected one match of {pattern}, found {count}")
+# A project framework target's Release build compiles NSAssert out (ENABLE_NS_ASSERTIONS=NO); a package target
+# keeps it, and the setting on the command line would reach the core and partner targets too.
+text += """
+for case let library as Product.Library in package.products {
+    for target in package.targets where library.targets.contains(target.name) {
+        target.cSettings = (target.cSettings ?? []) + [.define("NS_BLOCK_ASSERTIONS", to: "1")]
+    }
+}
+"""
+open(path, "w").write(text)
+PY
+
+	info="$(cd "${STAGE_DIR}" && USE_LOCAL_VERSION=1 swift package dump-package)"
+	fields="$(python3 -c '
+import json, os, sys
+
+package = json.loads(sys.argv[1])
+libraries = [p for p in package["products"] if "library" in p["type"]]
+if len(libraries) != 1 or len(libraries[0]["targets"]) != 1:
+    raise SystemExit("::error::expected one library product with one target")
+name = libraries[0]["targets"][0]
+target = next(t for t in package["targets"] if t["name"] == name)
+if "NS_BLOCK_ASSERTIONS=1" not in json.dumps(target.get("settings", [])):
+    raise SystemExit("::error::the kit target does not block NSAssert")
+if target.get("resources"):
+    raise SystemExit("::error::resources other than PrivacyInfo.xcprivacy would not reach the framework")
+target_dir = target.get("path") or "Sources/" + name
+print(package["name"])
+print(target_dir)
+print(os.path.normpath(os.path.join(target_dir, target.get("publicHeadersPath") or "include")))
+' "${info}")"
+	{
+		read -r PACKAGE_NAME
+		read -r TARGET_DIR
+		read -r HEADERS_DIR
+	} <<<"${fields}"
+
+	# Xcode still bundles an undeclared privacy manifest that sits in the public
+	# headers folder, so move it out of the staged target.
+	PRIVACY_MANIFEST="${BUILD_DIR}/PrivacyInfo.xcprivacy"
+	rm -f "${PRIVACY_MANIFEST}"
+	if [[ -f "${STAGE_DIR}/${TARGET_DIR}/PrivacyInfo.xcprivacy" ]]; then
+		mv "${STAGE_DIR}/${TARGET_DIR}/PrivacyInfo.xcprivacy" "${PRIVACY_MANIFEST}"
+	fi
+}
+
+# The <module>VersionNumber and VersionString symbols Xcode generates for a
+# project framework target (VERSIONING_SYSTEM=apple-generic), for kits whose
+# umbrella header declares a version number (some under an older name), as their
+# projects versioned them. Setting that on the command line would also version
+# every package target, giving the kit's object file a duplicate.
+write_version_source() {
+	if ! grep -qs "VersionNumber;" "${STAGE_DIR}/${HEADERS_DIR}/${MODULE}.h"; then
+		return 0
+	fi
+	cat >"${STAGE_DIR}/${TARGET_DIR}/${MODULE}_vers.c" <<EOF
+ extern const unsigned char ${MODULE}VersionString[];
+ extern const double ${MODULE}VersionNumber;
+
+ const unsigned char ${MODULE}VersionString[] __attribute__ ((used)) = "@(#)PROGRAM:${MODULE}  PROJECT:${PACKAGE_NAME}-1" "\n";
+ const double ${MODULE}VersionNumber __attribute__ ((used)) = (double)1.;
+EOF
+}
+
+# Adds what a package archive leaves out of the framework: the public headers,
+# the module map Xcode generates for them, the privacy manifest and the
+# CFBundleSignature the kits' Info.plist files set.
+complete_framework() {
+	local framework="$1"
+
+	if [[ ! -f "${framework}/${MODULE}" ]]; then
+		echo "::error::The archive has no ${MODULE}.framework" >&2
+		exit 1
+	fi
+	if [[ ! -f "${STAGE_DIR}/${HEADERS_DIR}/${MODULE}.h" ]]; then
+		echo "::error::No umbrella header ${HEADERS_DIR}/${MODULE}.h" >&2
+		exit 1
+	fi
+	mkdir -p "${framework}/Headers" "${framework}/Modules"
+	cp "${STAGE_DIR}/${HEADERS_DIR}"/*.h "${framework}/Headers/"
+	cat >"${framework}/Modules/module.modulemap" <<EOF
+framework module ${MODULE} {
+  umbrella header "${MODULE}.h"
+  export *
+
+  module * { export * }
+}
+EOF
+	if [[ -f ${PRIVACY_MANIFEST} ]]; then
+		cp "${PRIVACY_MANIFEST}" "${framework}/"
+	fi
+	/usr/libexec/PlistBuddy -c "Add :CFBundleSignature string ????" "${framework}/Info.plist"
+}
+
+# Archives the device and simulator slices for one platform and adds them to
+# XCFRAMEWORK_ARGS. The settings after BUILD_SETTINGS match the kits' Xcode
+# projects: their bundle identifiers, dylib version 1, and clang as the linker
+# driver, since swiftc records the deployment target as the SDK version.
+archive_package_slices() {
+	local platform="$1" variant destination archive_path bundle_id settings setting
+	local kit_settings=()
+
+	settings="$(kit_field "build_settings_${platform}")"
+	while IFS= read -r setting; do
+		if [[ -n ${setting} ]]; then
+			kit_settings+=("${setting}")
+		fi
+	done <<<"${settings}"
+
+	bundle_id="com.mparticle.${PACKAGE_NAME}"
+	if [[ ${platform} == "tvOS" ]]; then
+		bundle_id+="-tvOS"
+	fi
+
+	for variant in device simulator; do
+		destination="generic/platform=${platform}"
+		archive_path="${ARCHIVE_DIR}/${MODULE}-${platform}"
+		if [[ ${variant} == "simulator" ]]; then
+			destination+=" Simulator"
+			archive_path+="_Simulator"
+		fi
+
+		echo "🏗️  Archiving ${MODULE} for ${destination}"
+		# shellcheck disable=SC2016 # $(LOCAL_LIBRARY_DIR) is an Xcode build setting
+		(cd "${STAGE_DIR}" && USE_LOCAL_VERSION=1 xcodebuild archive \
+			-scheme "${PACKAGE_NAME}" \
+			-destination "${destination}" \
+			-archivePath "${archive_path}" \
+			-derivedDataPath "${BUILD_DIR}/DerivedData" \
+			"${BUILD_SETTINGS[@]}" \
+			${kit_settings[@]+"${kit_settings[@]}"} \
+			'INSTALL_PATH=$(LOCAL_LIBRARY_DIR)/Frameworks' \
+			PRODUCT_BUNDLE_IDENTIFIER="${bundle_id}" \
+			DYLIB_COMPATIBILITY_VERSION=1 \
+			DYLIB_CURRENT_VERSION=1 \
+			LINKER_DRIVER=clang)
+
+		complete_framework "${archive_path}.xcarchive/Products/Library/Frameworks/${MODULE}.framework"
+		XCFRAMEWORK_ARGS+=(-archive "${archive_path}.xcarchive" -framework "${MODULE}.framework")
+	done
+}
+
+build_package() {
+	local platform_list platforms platform
+
+	MODULE="$(kit_field module)"
+	mkdir -p "${BUILD_DIR}" "${OUTPUT_DIR}"
+	stage_package
+	echo "📌 Building ${KIT_NAME} (${MODULE}) from ${PACKAGE_NAME}/Package.swift"
+	write_version_source
+
+	rm -rf "${ARCHIVE_DIR}" "${OUTPUT_DIR:?}/${MODULE}.xcframework"
+	mkdir -p "${ARCHIVE_DIR}"
+
+	XCFRAMEWORK_ARGS=()
+	platform_list="$(kit_field platforms)"
+	IFS=',' read -ra platforms <<<"${platform_list}"
+	for platform in "${platforms[@]}"; do
+		archive_package_slices "${platform}"
+	done
+
+	xcodebuild -create-xcframework "${XCFRAMEWORK_ARGS[@]}" -output "${OUTPUT_DIR}/${MODULE}.xcframework"
+	rm -rf "${ARCHIVE_DIR}"
+}
+
+build_dynamic() {
 	local local_path count index device_archive simulator_archive
 	local verify_args=()
 
-	load_kit_config >/dev/null
 	local_path="$(kit_field local_path)"
 	KIT_SCHEME="$(kit_field scheme)"
 	MODULE="$(kit_field module)"
@@ -327,6 +569,18 @@ main() {
 		verify_args+=("${DEPENDENCY_PATHS[@]}")
 	fi
 	"${ROOT}/Scripts/verify_kit_xcframework_symbols.sh" "${verify_args[@]}"
+}
+
+main() {
+	local dynamic
+
+	load_kit_config >/dev/null
+	dynamic="$(kit_field dynamic)"
+	if [[ ${dynamic} == "yes" ]]; then
+		build_dynamic
+	else
+		build_package
+	fi
 
 	(cd "${OUTPUT_DIR}" && rm -f "${MODULE}.xcframework.zip" && zip -qr "${MODULE}.xcframework.zip" "${MODULE}.xcframework")
 	echo "✅ ${OUTPUT_DIR}/${MODULE}.xcframework.zip"

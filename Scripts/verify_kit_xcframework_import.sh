@@ -10,6 +10,9 @@
 #   2. Kit public headers compile against the core SDK xcframework module
 #      (mParticle_Apple_SDK), not only the SPM/CocoaPods ObjC module name.
 #
+# It also builds the Kochava kit (iOS and tvOS) from its Package.swift, as every
+# kit without an Xcode project is built, and imports its module the same way.
+#
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +26,9 @@ SMOKE_SOURCE="${ROOT}/Tests/XCFrameworkImportSmoke/smoke.m"
 # prebuilt one.
 CORE_XCFRAMEWORK="${ROOT}/build/kit-xcframework/${KIT_NAME}/${CORE_MODULE}.xcframework"
 KIT_XCFRAMEWORK="${BUILD_DIR}/${KIT_MODULE}.xcframework"
+PACKAGE_KIT_NAME="kochava-11"
+PACKAGE_KIT_XCFRAMEWORK="${BUILD_DIR}/mParticle_Kochava.xcframework"
+PACKAGE_SMOKE_SOURCE="${ROOT}/Tests/XCFrameworkImportSmoke/package_kit_smoke.m"
 
 framework_search_path() {
 	local xcf="$1"
@@ -34,14 +40,19 @@ build_xcframeworks() {
 	chmod +x "${ROOT}/Scripts/build_kit_xcframework.sh"
 	rm -rf "${KIT_XCFRAMEWORK}"
 	OUTPUT_DIR="${BUILD_DIR}" "${ROOT}/Scripts/build_kit_xcframework.sh" "${KIT_NAME}"
+
+	echo "🏗️  Building ${PACKAGE_KIT_NAME} kit xcframework from its Swift package..."
+	rm -rf "${PACKAGE_KIT_XCFRAMEWORK}"
+	OUTPUT_DIR="${BUILD_DIR}" "${ROOT}/Scripts/build_kit_xcframework.sh" "${PACKAGE_KIT_NAME}"
 }
 
 compile_smoke_test() {
-	echo "🧪 Compiling ObjC smoke test against xcframework modules..."
+	local kit_xcframework="$1" smoke_source="$2"
+	echo "🧪 Compiling $(basename "${smoke_source}") against xcframework modules..."
 	local core_fw_path kit_fw_path sdk_path
 
 	core_fw_path="$(framework_search_path "${CORE_XCFRAMEWORK}")"
-	kit_fw_path="$(framework_search_path "${KIT_XCFRAMEWORK}")"
+	kit_fw_path="$(framework_search_path "${kit_xcframework}")"
 	sdk_path="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 
 	if [[ -z ${core_fw_path} || -z ${kit_fw_path} ]]; then
@@ -53,11 +64,12 @@ compile_smoke_test() {
 		-isysroot "${sdk_path}" \
 		-iframework "${core_fw_path}" \
 		-iframework "${kit_fw_path}" \
-		"${SMOKE_SOURCE}"
+		"${smoke_source}"
 
 	echo "✅ Kit xcframework import smoke test passed"
 }
 
 mkdir -p "${BUILD_DIR}"
 build_xcframeworks
-compile_smoke_test
+compile_smoke_test "${KIT_XCFRAMEWORK}" "${SMOKE_SOURCE}"
+compile_smoke_test "${PACKAGE_KIT_XCFRAMEWORK}" "${PACKAGE_SMOKE_SOURCE}"
