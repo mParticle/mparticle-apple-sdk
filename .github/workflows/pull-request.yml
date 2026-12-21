@@ -53,7 +53,7 @@ jobs:
           persist-credentials: false
 
       - name: Test release publish helper scripts
-        run: python3 -m unittest discover -s Scripts -p 'test_release_publish_helpers.py' -v
+        run: python3 -m unittest discover -s Scripts -p 'test_*.py' -v
 
   build-and-lint:
     uses: ./.github/workflows/build-and-lint.yml # zizmor: ignore[self-repository]

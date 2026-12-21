@@ -42,6 +42,12 @@ jobs:
         working-directory: ./RNExample
         run: npm ci
 
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "3.2"
+          working-directory: ./RNExample
+
       - name: Install Ruby dependencies
         working-directory: ./RNExample
         run: bundle install
