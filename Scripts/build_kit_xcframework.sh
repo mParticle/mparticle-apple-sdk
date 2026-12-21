@@ -167,6 +167,174 @@ find_kit_project() {
 	echo "${project}"
 }
 
+# Stages a copy of the kit under BUILD_DIR and strips SwiftPM package
+# references from its project when every target archived by KIT_SCHEME has no
+# SwiftPM or target dependencies. Otherwise leaves KIT_PROJECT unchanged.
+#
+# Xcode resolves project-level packageReferences even when the archived scheme's
+# target has no packageProductDependencies (for example, mParticle-AppsFlyer-Dynamic
+# shares mParticle-AppsFlyer.xcodeproj with the static SPM target). Stripping
+# those references in a staged copy avoids unnecessary package checkouts and
+# Resolve Package Graph hangs.
+prepare_kit_project() {
+	local local_path="$1" kit_dir_name project_name stage_dir staged_project action
+
+	kit_dir_name="$(basename "${local_path}")"
+	project_name="$(basename "${KIT_PROJECT}")"
+	stage_dir="${BUILD_DIR}/project/${kit_dir_name}"
+	staged_project="${stage_dir}/${project_name}"
+
+	action="$(
+		python3 - "${KIT_PROJECT}" "${KIT_SCHEME}" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+project_dir = Path(sys.argv[1])
+scheme_name = sys.argv[2]
+scheme_path = project_dir / "xcshareddata" / "xcschemes" / f"{scheme_name}.xcscheme"
+pbxproj_path = project_dir / "project.pbxproj"
+
+if not scheme_path.is_file() or not pbxproj_path.is_file():
+    print("keep")
+    sys.exit(0)
+
+pbxproj = pbxproj_path.read_text(encoding="utf-8")
+pkg_refs_match = re.search(r"packageReferences\s*=\s*\(([^;]*?)\)\s*;", pbxproj, re.S)
+if not pkg_refs_match or not pkg_refs_match.group(1).strip():
+    print("keep")
+    sys.exit(0)
+
+root = ET.parse(scheme_path).getroot()
+target_ids = []
+for entry in root.findall(".//BuildActionEntries/BuildActionEntry"):
+    if entry.get("buildForArchiving") != "YES":
+        continue
+    ref = entry.find("BuildableReference")
+    if ref is None:
+        print("keep")
+        sys.exit(0)
+    if ref.get("ReferencedContainer", "") != f"container:{project_dir.name}":
+        print("keep")
+        sys.exit(0)
+    blueprint_id = ref.get("BlueprintIdentifier")
+    if not blueprint_id:
+        print("keep")
+        sys.exit(0)
+    target_ids.append(blueprint_id)
+
+if not target_ids:
+    print("keep")
+    sys.exit(0)
+
+for target_id in target_ids:
+    block_match = re.search(
+        rf"^\t\t{re.escape(target_id)}\b[^\n]*=\s*\{{\n\t\t\tisa = PBXNativeTarget;(.*?)\n\t\t\}};",
+        pbxproj,
+        re.S | re.M,
+    )
+    if not block_match:
+        print("keep")
+        sys.exit(0)
+    block = block_match.group(1)
+    for field in ("packageProductDependencies", "dependencies"):
+        field_match = re.search(rf"\b{field}\s*=\s*\(([^;]*?)\)\s*;", block, re.S)
+        if field_match and field_match.group(1).strip():
+            print("keep")
+            sys.exit(0)
+
+print("strip")
+PY
+	)"
+
+	if [[ ${action} == "keep" ]]; then
+		return 0
+	fi
+	if [[ ${action} != "strip" ]]; then
+		echo "::error::Unexpected project inspection result: ${action}" >&2
+		exit 1
+	fi
+
+	echo "🧹 Staging ${project_name} without unused SwiftPM package references"
+	rm -rf "${stage_dir}"
+	mkdir -p "${BUILD_DIR}/project"
+	cp -R "${ROOT}/${local_path}" "${stage_dir}"
+	rm -rf "${stage_dir}/Example" "${stage_dir}/.build" "${stage_dir}/.swiftpm"
+
+	python3 - "${staged_project}/project.pbxproj" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+pbxproj_path = Path(sys.argv[1])
+text = pbxproj_path.read_text(encoding="utf-8")
+
+product_build_file_ids = set()
+
+
+def strip_product_build_file(match: re.Match) -> str:
+    product_build_file_ids.add(match.group(1))
+    return ""
+
+
+text = re.sub(
+    r"^\t\t([0-9A-Fa-f]+)\b[^\n]*\{isa = PBXBuildFile;[^\n]*\bproductRef = [^\n]*\};\n",
+    strip_product_build_file,
+    text,
+    flags=re.M,
+)
+
+for build_file_id in product_build_file_ids:
+    text = re.sub(
+        rf"^\t+{re.escape(build_file_id)}\b[^\n]*\n",
+        "",
+        text,
+        flags=re.M,
+    )
+
+text = re.sub(
+    r"packageReferences\s*=\s*\([^;]*?\)\s*;",
+    "packageReferences = (\n\t\t\t);",
+    text,
+    flags=re.S,
+)
+text = re.sub(
+    r"packageProductDependencies\s*=\s*\([^;]*?\)\s*;",
+    "packageProductDependencies = (\n\t\t\t);",
+    text,
+    flags=re.S,
+)
+
+for section in (
+    "XCLocalSwiftPackageReference",
+    "XCRemoteSwiftPackageReference",
+    "XCSwiftPackageProductDependency",
+):
+    text = re.sub(
+        rf"\n/\* Begin {section} section \*/\n.*?/\* End {section} section \*/\n",
+        "\n",
+        text,
+        flags=re.S,
+    )
+
+for forbidden in (
+    "XCLocalSwiftPackageReference",
+    "XCRemoteSwiftPackageReference",
+    "XCSwiftPackageProductDependency",
+    "productRef =",
+):
+    if forbidden in text:
+        raise SystemExit(
+            f"::error::{pbxproj_path}: SwiftPM reference '{forbidden}' remained after stripping"
+        )
+
+pbxproj_path.write_text(text, encoding="utf-8")
+PY
+
+	KIT_PROJECT="${staged_project}"
+}
+
 # Exits unless the file's SHA-256 is the expected digest. A missing or malformed
 # digest exits too, so an unpinned dependency is never unpacked.
 verify_sha256() {
@@ -532,6 +700,7 @@ build_dynamic() {
 	KIT_PROJECT="$(find_kit_project "${local_path}")"
 
 	mkdir -p "${BUILD_DIR}" "${OUTPUT_DIR}"
+	prepare_kit_project "${local_path}"
 	echo "📌 Building ${KIT_NAME} (${MODULE}) via ${KIT_SCHEME}"
 
 	build_core_xcframework
