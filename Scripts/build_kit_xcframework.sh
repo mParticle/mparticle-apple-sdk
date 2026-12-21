@@ -51,10 +51,11 @@
 #
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_MODULE="mParticle_Apple_SDK"
 MATRIX_JSON="${MATRIX_JSON:-${ROOT}/Kits/matrix.json}"
 OUTPUT_DIR="${OUTPUT_DIR:-${ROOT}/xcframeworks}"
+PLIST_BUDDY="${PLIST_BUDDY:-/usr/libexec/PlistBuddy}"
 
 BUILD_SETTINGS=(
 	CODE_SIGN_IDENTITY=""
@@ -64,15 +65,12 @@ BUILD_SETTINGS=(
 	BUILD_LIBRARY_FOR_DISTRIBUTION=YES
 )
 
-if [[ $# -lt 1 ]]; then
-	echo "usage: $(basename "$0") <kit-name>" >&2
-	exit 2
-fi
-
-KIT_NAME="$1"
-BUILD_DIR="${ROOT}/build/kit-xcframework/${KIT_NAME}"
-ARCHIVE_DIR="${BUILD_DIR}/archives"
-CONFIG_JSON="${BUILD_DIR}/config.json"
+init_kit_paths() {
+	KIT_NAME="$1"
+	BUILD_DIR="${ROOT}/build/kit-xcframework/${KIT_NAME}"
+	ARCHIVE_DIR="${BUILD_DIR}/archives"
+	CONFIG_JSON="${BUILD_DIR}/config.json"
+}
 
 load_kit_config() {
 	mkdir -p "${BUILD_DIR}"
@@ -86,7 +84,11 @@ if kit is None:
     raise SystemExit(f"::error::Kit '{kit_name}' not found in {matrix_path}")
 
 config = kit.get("dynamic_xcframework")
-if config:
+if config is not None:
+    if not isinstance(config, dict):
+        raise SystemExit(
+            f"::error::Kit '{kit_name}' dynamic_xcframework must be an object"
+        )
     for required in ("scheme", "module"):
         if required not in config:
             raise SystemExit(
@@ -566,9 +568,11 @@ print(os.path.normpath(os.path.join(target_dir, target.get("publicHeadersPath") 
 	# headers folder, so move it out of the staged target.
 	PRIVACY_MANIFEST="${BUILD_DIR}/PrivacyInfo.xcprivacy"
 	rm -f "${PRIVACY_MANIFEST}"
-	if [[ -f "${STAGE_DIR}/${TARGET_DIR}/PrivacyInfo.xcprivacy" ]]; then
-		mv "${STAGE_DIR}/${TARGET_DIR}/PrivacyInfo.xcprivacy" "${PRIVACY_MANIFEST}"
+	if [[ ! -f "${STAGE_DIR}/${TARGET_DIR}/PrivacyInfo.xcprivacy" ]]; then
+		echo "::error::Missing privacy manifest ${TARGET_DIR}/PrivacyInfo.xcprivacy" >&2
+		exit 1
 	fi
+	mv "${STAGE_DIR}/${TARGET_DIR}/PrivacyInfo.xcprivacy" "${PRIVACY_MANIFEST}"
 }
 
 # The <module>VersionNumber and VersionString symbols Xcode generates for a
@@ -613,10 +617,14 @@ framework module ${MODULE} {
   module * { export * }
 }
 EOF
-	if [[ -f ${PRIVACY_MANIFEST} ]]; then
-		cp "${PRIVACY_MANIFEST}" "${framework}/"
+	if [[ ! -f ${PRIVACY_MANIFEST} ]]; then
+		echo "::error::Missing staged privacy manifest ${PRIVACY_MANIFEST}" >&2
+		exit 1
 	fi
-	/usr/libexec/PlistBuddy -c "Add :CFBundleSignature string ????" "${framework}/Info.plist"
+	cp "${PRIVACY_MANIFEST}" "${framework}/"
+	if ! "${PLIST_BUDDY}" -c "Set :CFBundleSignature ????" "${framework}/Info.plist" 2>/dev/null; then
+		"${PLIST_BUDDY}" -c "Add :CFBundleSignature string ????" "${framework}/Info.plist"
+	fi
 }
 
 # Archives the device and simulator slices for one platform and adds them to
@@ -743,6 +751,12 @@ build_dynamic() {
 main() {
 	local dynamic
 
+	if [[ $# -lt 1 ]]; then
+		echo "usage: $(basename "$0") <kit-name>" >&2
+		exit 2
+	fi
+	init_kit_paths "$1"
+
 	load_kit_config >/dev/null
 	dynamic="$(kit_field dynamic)"
 	if [[ ${dynamic} == "yes" ]]; then
@@ -755,4 +769,6 @@ main() {
 	echo "✅ ${OUTPUT_DIR}/${MODULE}.xcframework.zip"
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+	main "$@"
+fi

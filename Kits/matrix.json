@@ -108,7 +108,7 @@
     "podspec": "Kits/braze/braze-12/mParticle-Braze-12.podspec",
     "dest_repo": "mparticle-apple-integration-braze-12",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -129,7 +129,7 @@
     "podspec": "Kits/braze/braze-13/mParticle-Braze-13.podspec",
     "dest_repo": "mparticle-apple-integration-braze-13",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -150,7 +150,7 @@
     "podspec": "Kits/braze/braze-14/mParticle-Braze-14.podspec",
     "dest_repo": "mparticle-apple-integration-braze-14",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -171,7 +171,7 @@
     "podspec": "Kits/braze/braze-17/mParticle-Braze-17.podspec",
     "dest_repo": "mparticle-apple-integration-braze-17",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -192,7 +192,7 @@
     "podspec": "Kits/braze/braze-18/mParticle-Braze-18.podspec",
     "dest_repo": "mparticle-apple-integration-braze-18",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -213,7 +213,7 @@
     "podspec": "Kits/braze/braze-19/mParticle-Braze-19.podspec",
     "dest_repo": "mparticle-apple-integration-braze-19",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -233,7 +233,7 @@
     "local_path": "Kits/braze/braze-20",
     "dest_repo": "mparticle-apple-integration-braze-20",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -388,7 +388,7 @@
     "local_path": "Kits/kochava/kochava-9",
     "dest_repo": "mparticle-apple-integration-kochava-9",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -408,7 +408,7 @@
     "local_path": "Kits/kochava/kochava-no-tracking-9",
     "dest_repo": "mparticle-apple-integration-kochava-no-tracking-9",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -428,7 +428,7 @@
     "local_path": "Kits/kochava/kochava-11",
     "dest_repo": "mparticle-apple-integration-kochava-11",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {
@@ -448,7 +448,7 @@
     "local_path": "Kits/kochava/kochava-no-tracking-11",
     "dest_repo": "mparticle-apple-integration-kochava-no-tracking-11",
     "xcframework_build_settings": {
-      "tvOS": ["OTHER_LDFLAGS=-ObjC -all_load"]
+      "tvOS": ["OTHER_LDFLAGS=$(inherited) -ObjC -all_load"]
     },
     "schemes": [
       {

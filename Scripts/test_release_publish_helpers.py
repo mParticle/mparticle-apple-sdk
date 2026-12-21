@@ -717,5 +717,254 @@ class ReleasePublishSummaryTests(unittest.TestCase):
         self.assertNotIn("Preflight-only run passed", failed_md)
 
 
+class KitXCFrameworkScriptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.build_script = SCRIPTS_DIR / "build_kit_xcframework.sh"
+        self.import_script = SCRIPTS_DIR / "verify_kit_xcframework_import.sh"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_bash(self, body: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", body],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _write_matrix(self, entries: list[dict]) -> Path:
+        path = self.root / "matrix.json"
+        path.write_text(json.dumps(entries), encoding="utf-8")
+        return path
+
+    def test_load_kit_config_rejects_malformed_dynamic_xcframework(self) -> None:
+        cases = [
+            ("false", False, "must be an object"),
+            ("list", [], "must be an object"),
+            ("string", "bad", "must be an object"),
+            ("empty-dict", {}, "missing 'scheme'"),
+            ("missing-module", {"scheme": "Kit-Dynamic"}, "missing 'module'"),
+        ]
+        for label, bad_value, expected in cases:
+            with self.subTest(label=label):
+                matrix = self._write_matrix(
+                    [
+                        {
+                            "name": "kit-a",
+                            "local_path": "Kits/a",
+                            "dynamic_xcframework": bad_value,
+                            "schemes": [{"module": "mParticle_KitA", "destination": "iOS"}],
+                        }
+                    ]
+                )
+                proc = self._run_bash(
+                    f'source "{self.build_script}"\n'
+                    f'ROOT="{self.root}"\n'
+                    f'MATRIX_JSON="{matrix}"\n'
+                    f'init_kit_paths "kit-a"\n'
+                    f"load_kit_config\n"
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(expected, proc.stderr)
+
+    def test_load_kit_config_accepts_absent_or_null_dynamic_as_package_mode(self) -> None:
+        for label, entry in [
+            ("absent", {"name": "kit-a", "local_path": "Kits/a", "schemes": [{"module": "mParticle_KitA", "destination": "iOS"}]}),
+            ("null", {"name": "kit-a", "local_path": "Kits/a", "dynamic_xcframework": None, "schemes": [{"module": "mParticle_KitA", "destination": "iOS"}]}),
+        ]:
+            with self.subTest(label=label):
+                matrix = self._write_matrix([entry])
+                proc = self._run_bash(
+                    f'source "{self.build_script}"\n'
+                    f'ROOT="{self.root}"\n'
+                    f'MATRIX_JSON="{matrix}"\n'
+                    f'init_kit_paths "kit-a"\n'
+                    f"load_kit_config >/dev/null\n"
+                    f'kit_field dynamic\n'
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "no")
+
+    def test_stage_package_fails_fast_when_privacy_manifest_missing(self) -> None:
+        kit_dir = self.root / "Kits" / "demo"
+        (kit_dir / "Sources" / "DemoKit" / "include").mkdir(parents=True)
+        (kit_dir / "Package.swift").write_text(
+            'let package = Package(\n'
+            '  name: "DemoKit",\n'
+            '  products: [.library(name: "DemoKit", targets: ["DemoKit"])],\n'
+            '  dependencies: [.package(path: "../../../")],\n'
+            '  targets: [.target(name: "DemoKit", resources: [.process("PrivacyInfo.xcprivacy")])]\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        matrix = self._write_matrix(
+            [
+                {
+                    "name": "demo",
+                    "local_path": "Kits/demo",
+                    "schemes": [{"module": "mParticle_Demo", "destination": "iOS"}],
+                }
+            ]
+        )
+        dump_json = json.dumps(
+            {
+                "name": "DemoKit",
+                "products": [{"type": {"library": ["dynamic"]}, "targets": ["DemoKit"]}],
+                "targets": [{"name": "DemoKit", "settings": [{"kind": {"define": "NS_BLOCK_ASSERTIONS=1"}}]}],
+            }
+        )
+        proc = self._run_bash(
+            f'source "{self.build_script}"\n'
+            f'ROOT="{self.root}"\n'
+            f'MATRIX_JSON="{matrix}"\n'
+            f'init_kit_paths "demo"\n'
+            f"load_kit_config >/dev/null\n"
+            f'MODULE="$(kit_field module)"\n'
+            f"swift() {{ printf '%s\\n' '{dump_json}'; }}\n"
+            f"stage_package\n"
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Missing privacy manifest", proc.stderr)
+
+    def test_complete_framework_handles_existing_and_missing_plist_signature(self) -> None:
+        for label, set_rc, expected_calls in [
+            ("preexisting-key", 0, ["Set :CFBundleSignature ????"]),
+            ("missing-key", 1, ["Set :CFBundleSignature ????", "Add :CFBundleSignature string ????"]),
+        ]:
+            with self.subTest(label=label):
+                case_dir = self.root / label
+                stage_headers = case_dir / "stage" / "include"
+                framework = case_dir / "mParticle_Demo.framework"
+                stage_headers.mkdir(parents=True)
+                framework.mkdir(parents=True)
+                (stage_headers / "mParticle_Demo.h").write_text("// header\n", encoding="utf-8")
+                (framework / "mParticle_Demo").write_bytes(b"bin")
+                (framework / "Info.plist").write_text("<plist/>\n", encoding="utf-8")
+                manifest = case_dir / "PrivacyInfo.xcprivacy"
+                manifest.write_text("<plist/>\n", encoding="utf-8")
+                log_file = case_dir / "plistbuddy.log"
+
+                proc = self._run_bash(
+                    f'source "{self.build_script}"\n'
+                    f'MODULE="mParticle_Demo"\n'
+                    f'STAGE_DIR="{case_dir}/stage"\n'
+                    f'HEADERS_DIR="include"\n'
+                    f'PRIVACY_MANIFEST="{manifest}"\n'
+                    f'PLIST_BUDDY="fake_plist_buddy"\n'
+                    f'fake_plist_buddy() {{\n'
+                    f'  echo "$2" >> "{log_file}"\n'
+                    f'  if [[ "$2" == Set* ]]; then return {set_rc}; fi\n'
+                    f'  return 0\n'
+                    f'}}\n'
+                    f'complete_framework "{framework}"\n'
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue((framework / "PrivacyInfo.xcprivacy").is_file())
+                self.assertEqual(log_file.read_text(encoding="utf-8").splitlines(), expected_calls)
+
+    def test_complete_framework_fails_fast_when_staged_manifest_missing(self) -> None:
+        case_dir = self.root / "missing-staged"
+        stage_headers = case_dir / "stage" / "include"
+        framework = case_dir / "mParticle_Demo.framework"
+        stage_headers.mkdir(parents=True)
+        framework.mkdir(parents=True)
+        (stage_headers / "mParticle_Demo.h").write_text("// header\n", encoding="utf-8")
+        (framework / "mParticle_Demo").write_bytes(b"bin")
+
+        proc = self._run_bash(
+            f'source "{self.build_script}"\n'
+            f'MODULE="mParticle_Demo"\n'
+            f'STAGE_DIR="{case_dir}/stage"\n'
+            f'HEADERS_DIR="include"\n'
+            f'PRIVACY_MANIFEST="{case_dir}/absent.xcprivacy"\n'
+            f'complete_framework "{framework}"\n'
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Missing staged privacy manifest", proc.stderr)
+
+    def _make_fake_xcframework(self, name: str, slices: list[str], module: str = "mParticle_Demo") -> Path:
+        xcf = self.root / f"{name}.xcframework"
+        for slice_name in slices:
+            fw = xcf / slice_name / f"{module}.framework"
+            fw.mkdir(parents=True)
+            (fw / module).write_bytes(b"macho")
+        return xcf
+
+    def test_verify_version_symbol_checks_every_arch_of_device_and_simulator_slices(self) -> None:
+        xcf = self._make_fake_xcframework("ok", ["ios-arm64", "ios-arm64_x86_64-simulator"])
+        proc = self._run_bash(
+            f'source "{self.import_script}"\n'
+            f'xcrun() {{\n'
+            f'  if [[ "$1" == "lipo" ]]; then\n'
+            f'    if [[ "$3" == *simulator* ]]; then echo "x86_64 arm64"; else echo "arm64"; fi\n'
+            f'    return 0\n'
+            f'  fi\n'
+            f'  if [[ "$1" == "nm" ]]; then\n'
+            f'    echo "0000000000000000 S _mParticle_DemoVersionNumber"\n'
+            f'    return 0\n'
+            f'  fi\n'
+            f'  return 1\n'
+            f'}}\n'
+            f'verify_version_symbol "{xcf}" "mParticle_Demo" "ios"\n'
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("(ios-arm64, arm64)", proc.stdout)
+        self.assertIn("(ios-arm64_x86_64-simulator, x86_64)", proc.stdout)
+        self.assertIn("(ios-arm64_x86_64-simulator, arm64)", proc.stdout)
+
+    def test_verify_version_symbol_fails_when_one_arch_missing_export(self) -> None:
+        xcf = self._make_fake_xcframework("bad-arch", ["ios-arm64", "ios-arm64_x86_64-simulator"])
+        proc = self._run_bash(
+            f'source "{self.import_script}"\n'
+            f'xcrun() {{\n'
+            f'  if [[ "$1" == "lipo" ]]; then\n'
+            f'    if [[ "$3" == *simulator* ]]; then echo "x86_64 arm64"; else echo "arm64"; fi\n'
+            f'    return 0\n'
+            f'  fi\n'
+            f'  if [[ "$1" == "nm" ]]; then\n'
+            f'    if [[ "$3" == "x86_64" ]]; then echo ""; else echo "0000 S _mParticle_DemoVersionNumber"; fi\n'
+            f'    return 0\n'
+            f'  fi\n'
+            f'  return 1\n'
+            f'}}\n'
+            f'verify_version_symbol "{xcf}" "mParticle_Demo" "ios"\n'
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("(ios-arm64_x86_64-simulator, x86_64) does not export", proc.stderr)
+
+    def test_verify_version_symbol_fails_when_device_slice_missing_export_or_absent(self) -> None:
+        xcf_missing_sym = self._make_fake_xcframework("bad-dev", ["tvos-arm64", "tvos-arm64_x86_64-simulator"])
+        proc = self._run_bash(
+            f'source "{self.import_script}"\n'
+            f'xcrun() {{\n'
+            f'  if [[ "$1" == "lipo" ]]; then echo "arm64"; return 0; fi\n'
+            f'  if [[ "$1" == "nm" ]]; then\n'
+            f'    if [[ "$5" == *simulator* ]]; then echo "0000 S _mParticle_DemoVersionNumber"; else echo ""; fi\n'
+            f'    return 0\n'
+            f'  fi\n'
+            f'  return 1\n'
+            f'}}\n'
+            f'verify_version_symbol "{xcf_missing_sym}" "mParticle_Demo" "tvos"\n'
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("(tvos-arm64, arm64) does not export", proc.stderr)
+
+        xcf_no_device = self._make_fake_xcframework("no-dev", ["tvos-arm64_x86_64-simulator"])
+        proc2 = self._run_bash(
+            f'source "{self.import_script}"\n'
+            f'xcrun() {{\n'
+            f'  if [[ "$1" == "lipo" ]]; then echo "arm64"; return 0; fi\n'
+            f'  if [[ "$1" == "nm" ]]; then echo "0000 S _mParticle_DemoVersionNumber"; return 0; fi\n'
+            f'  return 1\n'
+            f'}}\n'
+            f'verify_version_symbol "{xcf_no_device}" "mParticle_Demo" "tvos"\n'
+        )
+        self.assertNotEqual(proc2.returncode, 0)
+        self.assertIn("Expected both tvos device and simulator slices", proc2.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
