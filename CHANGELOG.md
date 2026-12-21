@@ -20,6 +20,40 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.10.0] - 2026-12-21
+
+### Core
+
+#### Added
+
+- Add server-controlled automatic UIKit screen tracking
+- Add optional SwiftUI screen-tracking module
+
+#### Fixed
+
+- Harden kit queueing, product attributes, and withheld fields
+- Buffer pre-unlock writes, retry migration, verify root signatures
+- Keep upload settings app-local and discard untrusted queued records
+- Re-log screen after dismissing tracked sheet
+
+#### Changed
+
+- Prepare kit configurations off the main thread
+
+### Kits
+
+#### Apptimize
+
+##### Fixed
+
+- Fix Apptimize experiment flag and Localytics user switch
+
+#### Rokt-sdk-plus
+
+##### Fixed
+
+- Use deferred attributes in MPRoktLayout
+
 ## [9.9.1] - 2026-12-17
 
 ### Kits
@@ -3102,7 +3136,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.1...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.10.0...HEAD
+[9.10.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.1...v9.10.0
 [9.9.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.0...v9.9.1
 [9.9.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.2...v9.9.0
 [9.8.2]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.8.1...v9.8.2
