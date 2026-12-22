@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
     s.name             = "mParticle-SwiftUI"
-    s.version          = "9.10.0"
+    s.version          = "9.10.1"
     s.summary          = "Optional SwiftUI screen-tracking modifiers for the mParticle Apple SDK."
 
     s.description      = <<-DESC

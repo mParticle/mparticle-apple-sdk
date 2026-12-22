@@ -148,7 +148,7 @@ private final class DefaultMPRoktSDKClient: MPRoktSDKClient {
 public final class MPRoktKitImplementation: NSObject {
     private enum Constants {
         static let kitCode = 181
-        static let kitVersion = "9.10.0"
+        static let kitVersion = "9.10.1"
         static let sandbox = "sandbox"
         static let noFunctional = "noFunctional"
         static let noTargeting = "noTargeting"
