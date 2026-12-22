@@ -144,8 +144,7 @@ jobs:
     needs: load-matrix
     runs-on: ubuntu-latest
     environment: release
-    # PREFLIGHT_TIMEOUT_MINUTES in the verify step below must match this value. The org tokens
-    # minted below are never refreshed and expire after 60 minutes, so stay under that.
+    # PREFLIGHT_TIMEOUT_MINUTES in the verify step below must match this value.
     timeout-minutes: 55
     permissions:
       contents: read
@@ -156,31 +155,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Generate rokt-releases token (mparticle-integrations)
-        id: token-mparticle-integrations
-        continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
-          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
-          owner: mparticle-integrations
-          permission-contents: read
-
-      - name: Generate rokt-releases token (ROKT)
-        id: token-rokt
-        continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
-          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
-          owner: ROKT
-          repositories: rokt-sdk-plus-ios
-          permission-contents: read
-
       - name: Verify destination repos and rokt-releases access
         env:
-          TOKEN_MPARTICLE_INTEGRATIONS: ${{ steps.token-mparticle-integrations.outputs.token }}
-          TOKEN_ROKT: ${{ steps.token-rokt.outputs.token }}
           SDK_RELEASE_GITHUB_CLIENT_ID: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
           SDK_RELEASE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
           GITHUB_TOKEN: ${{ github.token }}

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
@@ -34,8 +35,8 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 class _FakeHTTPResponse:
-    def __init__(self, payload: dict, status: int = 200) -> None:
-        self._data = json.dumps(payload).encode("utf-8")
+    def __init__(self, payload: dict | None, status: int = 200) -> None:
+        self._data = b"" if payload is None else json.dumps(payload).encode("utf-8")
         self.status = status
 
     def read(self) -> bytes:
@@ -61,52 +62,269 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         base = {
             "name": "example-1",
             "local_path": "Kits/example/example-1",
-            "dest_org": "example-org",
+            "dest_org": "mparticle-integrations",
             "dest_repo": "example-kit-1",
         }
         base.update(overrides)
         return base
 
-    def _installed(self, full_name: str = "example-org/example-kit-1", push: bool = False):
-        return {
-            "example-org": {
-                full_name.lower(): {"full_name": full_name, "permissions": {"pull": True, "push": push}},
-            }
-        }
-
-    def _installation_req(self, contents: str | None = "write", status: int = 200):
-        def fake_req(method, url, token, _body=None, **_kw):
-            if method == "GET" and url.endswith("/repos/example-org/example-kit-1/installation"):
+    def _installation_req(
+        self,
+        contents: str | None = "write",
+        status: int = 200,
+        inst_id: object = 123,
+        token_status: int = 201,
+        repo_token: str = "ghs_repo_read",
+        dest_org: str = "mparticle-integrations",
+        dest_repo: str = "example-kit-1",
+        delete_status: int = 204,
+        calls: list[tuple[str, str, str]] | None = None,
+    ):
+        def fake_req(method, url, token, body=None, **_kw):
+            if calls is not None:
+                calls.append((method, url, token))
+            if method == "GET" and url.endswith(f"/repos/{dest_org}/{dest_repo}/installation"):
                 self.assertEqual(token, "jwt_test")
                 if status != 200:
                     return status, {"message": "error"}, "error"
                 perms = {} if contents is None else {"contents": contents}
-                return 200, {"id": 123, "permissions": perms}, ""
+                return 200, {"id": inst_id, "permissions": perms}, ""
+            if method == "POST" and url.endswith(f"/app/installations/{inst_id}/access_tokens"):
+                self.assertEqual(token, "jwt_test")
+                self.assertEqual(
+                    body,
+                    {"repositories": [dest_repo], "permissions": {"contents": "read"}},
+                )
+                if token_status != 201:
+                    return token_status, {"message": "token error"}, "token error"
+                return 201, {"token": repo_token}, ""
+            if method == "DELETE" and url.endswith("/installation/token"):
+                self.assertEqual(token, repo_token)
+                if delete_status != 204:
+                    return delete_status, {"message": f"revoke failed for {repo_token}"}, f"revoke failed for {repo_token}"
+                return 204, None, ""
             raise AssertionError(f"unexpected call: {method} {url}")
 
         return fake_req
 
     def test_empty_destination_repo_passes_without_force_push(self) -> None:
+        seen_tokens: list[str] = []
+        calls: list[tuple[str, str, str]] = []
+
+        def fake_ls(_o, _r, tok):
+            seen_tokens.append(tok)
+            return ({}, {}, [])
+
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos=self._installed(),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
-            request_fn=self._installation_req(),
-            ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+            request_fn=self._installation_req(calls=calls),
+            ls_remote_fn=fake_ls,
         )
         self.assertTrue(res.ok)
         self.assertEqual(res.status, "empty-ready")
+        self.assertEqual(seen_tokens, ["ghs_repo_read"])
+        delete_calls = [c for c in calls if c[0] == "DELETE"]
+        self.assertEqual(
+            delete_calls,
+            [("DELETE", "https://api.github.com/installation/token", "ghs_repo_read")],
+        )
+
+    def test_failed_git_read_still_revokes_issued_token(self) -> None:
+        calls: list[tuple[str, str, str]] = []
+
+        def failing_ls(_o, _r, _t):
+            raise RuntimeError("ls-remote failed")
+
+        res = preflight.check_kit(
+            self._kit(),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_test",
+            repo_root=self.root,
+            request_fn=self._installation_req(calls=calls),
+            ls_remote_fn=failing_ls,
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "git-error")
+        delete_calls = [c for c in calls if c[0] == "DELETE"]
+        self.assertEqual(
+            delete_calls,
+            [("DELETE", "https://api.github.com/installation/token", "ghs_repo_read")],
+        )
+
+        ancestor_calls: list[tuple[str, str, str]] = []
+
+        def failing_ancestor(*_a, **_kw):
+            raise RuntimeError("merge-base failed")
+
+        res2 = preflight.check_kit(
+            self._kit(),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_test",
+            repo_root=self.root,
+            request_fn=self._installation_req(calls=ancestor_calls),
+            ls_remote_fn=lambda _o, _r, _t: (
+                {"refs/heads/main": "1111111111111111111111111111111111111111"},
+                {"refs/tags/v1.0.0": "1111111111111111111111111111111111111111"},
+                ["refs/heads/main", "refs/tags/v1.0.0"],
+            ),
+            ancestor_fn=failing_ancestor,
+        )
+        self.assertFalse(res2.ok)
+        self.assertEqual(res2.status, "git-error")
+        delete_calls2 = [c for c in ancestor_calls if c[0] == "DELETE"]
+        self.assertEqual(
+            delete_calls2,
+            [("DELETE", "https://api.github.com/installation/token", "ghs_repo_read")],
+        )
+
+    def test_disallowed_second_rokt_repo_rejected_before_installation_lookup_and_minting(self) -> None:
+        calls: list[tuple[str, str, str]] = []
+        res = preflight.check_kit(
+            self._kit(dest_org="ROKT", dest_repo="other-rokt-repo"),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_test",
+            repo_root=self.root,
+            request_fn=self._installation_req(
+                dest_org="ROKT",
+                dest_repo="other-rokt-repo",
+                contents="write",
+                calls=calls,
+            ),
+            ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "disallowed-destination")
+        self.assertEqual(calls, [])
+
+        other_org_calls: list[tuple[str, str, str]] = []
+        res_other_org = preflight.check_kit(
+            self._kit(dest_org="other-org", dest_repo="example-kit-1"),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_test",
+            repo_root=self.root,
+            request_fn=self._installation_req(
+                dest_org="other-org",
+                dest_repo="example-kit-1",
+                contents="write",
+                calls=other_org_calls,
+            ),
+            ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+        )
+        self.assertFalse(res_other_org.ok)
+        self.assertEqual(res_other_org.status, "disallowed-destination")
+        self.assertEqual(other_org_calls, [])
+
+        allowed_calls: list[tuple[str, str, str]] = []
+        res_allowed = preflight.check_kit(
+            self._kit(dest_org="ROKT", dest_repo="rokt-sdk-plus-ios"),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_test",
+            repo_root=self.root,
+            request_fn=self._installation_req(
+                dest_org="ROKT",
+                dest_repo="rokt-sdk-plus-ios",
+                contents="write",
+                calls=allowed_calls,
+            ),
+            ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+        )
+        self.assertTrue(res_allowed.ok)
+        self.assertEqual(res_allowed.status, "empty-ready")
+        self.assertEqual(len([c for c in allowed_calls if c[0] == "DELETE"]), 1)
+
+    def test_token_revocation_failure_reports_kit_failure_without_leaking_token(self) -> None:
+        secret_tok = "ghs_secret_do_not_log"
+        res = preflight.check_kit(
+            self._kit(),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_test",
+            repo_root=self.root,
+            request_fn=self._installation_req(repo_token=secret_tok, delete_status=503),
+            ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "token-revoke-error")
+        self.assertIn("503", res.detail)
+        self.assertNotIn(secret_tok, res.detail)
+
+    def test_token_revocation_retries_transient_503_and_succeeds(self) -> None:
+        delete_attempts = {"n": 0}
+
+        def fake_urlopen(req, timeout=30):
+            if req.get_method() == "DELETE":
+                delete_attempts["n"] += 1
+                if delete_attempts["n"] == 1:
+                    raise urllib.error.HTTPError(
+                        req.full_url,
+                        503,
+                        "Service Unavailable",
+                        {},
+                        io.BytesIO(b'{"message":"temporary error"}'),
+                    )
+                return _FakeHTTPResponse({}, status=204)
+            raise AssertionError(f"unexpected {req.get_method()} {req.full_url}")
+
+        with mock.patch("time.sleep"):
+            preflight.revoke_installation_token(
+                "https://api.github.com",
+                "ghs_retry_tok",
+                request_fn=lambda *a, **kw: preflight.github_request(
+                    *a, backoff_seconds=0.0, urlopen_fn=fake_urlopen, **kw
+                ),
+            )
+        self.assertEqual(delete_attempts["n"], 2)
+
+    def test_check_kit_refreshes_jwt_once_on_401_during_mint(self) -> None:
+        mint_tokens: list[str] = []
+        delete_calls: list[tuple[str, str, str]] = []
+
+        def fake_req(method, url, token, body=None, **_kw):
+            if method == "GET" and url.endswith("/repos/mparticle-integrations/example-kit-1/installation"):
+                self.assertEqual(token, "jwt_stale")
+                return 200, {"id": 123, "permissions": {"contents": "write"}}, ""
+            if method == "POST" and url.endswith("/app/installations/123/access_tokens"):
+                mint_tokens.append(token)
+                if token == "jwt_stale":
+                    return 401, {"message": "Bad credentials"}, "Bad credentials"
+                self.assertEqual(token, "jwt_fresh")
+                return 201, {"token": "ghs_after_refresh"}, ""
+            if method == "DELETE" and url.endswith("/installation/token"):
+                delete_calls.append((method, url, token))
+                return 204, None, ""
+            raise AssertionError(f"unexpected call: {method} {url}")
+
+        res = preflight.check_kit(
+            self._kit(),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_stale",
+            repo_root=self.root,
+            request_fn=fake_req,
+            ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+            refresh_jwt_fn=lambda: "jwt_fresh",
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, "empty-ready")
+        self.assertEqual(mint_tokens, ["jwt_stale", "jwt_fresh"])
+        self.assertEqual(
+            delete_calls,
+            [("DELETE", "https://api.github.com/installation/token", "ghs_after_refresh")],
+        )
 
     def test_read_scoped_token_with_write_installation_passes(self) -> None:
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_read_only"},
-            org_installed_repos=self._installed(push=False),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -121,8 +339,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
             res = preflight.check_kit(
                 self._kit(),
                 api_url="https://api.github.com",
-                org_tokens={"example-org": "ghs_read_only"},
-                org_installed_repos=self._installed(push=False),
                 github_token="ght",
                 app_jwt="jwt_test",
                 repo_root=self.root,
@@ -137,8 +353,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_read_only"},
-            org_installed_repos=self._installed(push=False),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -147,6 +361,35 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         )
         self.assertFalse(res.ok)
         self.assertEqual(res.status, "api-error")
+
+    def test_token_mint_failure_fails_closed_as_api_error(self) -> None:
+        res = preflight.check_kit(
+            self._kit(),
+            api_url="https://api.github.com",
+            github_token="ght",
+            app_jwt="jwt_test",
+            repo_root=self.root,
+            request_fn=self._installation_req(token_status=422),
+            ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.status, "api-error")
+        self.assertIn("422", res.detail)
+
+    def test_missing_installation_id_fails_closed_as_api_error(self) -> None:
+        for bad_id in (None, 0, True, "123"):
+            res = preflight.check_kit(
+                self._kit(),
+                api_url="https://api.github.com",
+                github_token="ght",
+                app_jwt="jwt_test",
+                repo_root=self.root,
+                request_fn=self._installation_req(inst_id=bad_id),
+                ls_remote_fn=lambda _o, _r, _t: ({}, {}, []),
+            )
+            self.assertFalse(res.ok)
+            self.assertEqual(res.status, "api-error")
+            self.assertIn("installation id", res.detail)
 
     def test_create_app_jwt_generates_valid_rs256_jwt(self) -> None:
         gen = subprocess.run(
@@ -171,16 +414,18 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         )
 
     def test_missing_destination_repo_fails_clearly(self) -> None:
-        def fake_req(method, url, _token, _body=None, **_kw):
-            if url.endswith("/repos/example-org/example-kit-1"):
+        def fake_req(method, url, token, _body=None, **_kw):
+            if method == "GET" and url.endswith("/repos/mparticle-integrations/example-kit-1/installation"):
+                self.assertEqual(token, "jwt_test")
+                return 404, {"message": "Not Found"}, "Not Found"
+            if method == "GET" and url.endswith("/repos/mparticle-integrations/example-kit-1"):
+                self.assertEqual(token, "ght")
                 return 404, {"message": "Not Found"}, "Not Found"
             raise AssertionError(f"unexpected call: {method} {url}")
 
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos={"example-org": {}},
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -188,19 +433,22 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         )
         self.assertFalse(res.ok)
         self.assertEqual(res.status, "missing-repo")
-        self.assertIn("missing", res.detail.lower())
+        self.assertIn("missing or inaccessible", res.detail.lower())
+        self.assertIn("visibility", res.detail.lower())
 
     def test_repo_exists_without_rokt_releases_fails_clearly(self) -> None:
-        def fake_req(method, url, _token, _body=None, **_kw):
-            if url.endswith("/repos/example-org/example-kit-1"):
+        def fake_req(method, url, token, _body=None, **_kw):
+            if method == "GET" and url.endswith("/repos/mparticle-integrations/example-kit-1/installation"):
+                self.assertEqual(token, "jwt_test")
+                return 404, {"message": "Not Found"}, "Not Found"
+            if method == "GET" and url.endswith("/repos/mparticle-integrations/example-kit-1"):
+                self.assertEqual(token, "ght")
                 return 200, {"id": 999}, ""
             raise AssertionError(f"unexpected call: {method} {url}")
 
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos={"example-org": {}},
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -214,8 +462,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos=self._installed(),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -234,8 +480,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos=self._installed(),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -249,8 +493,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos=self._installed(),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -268,8 +510,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos=self._installed(),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -288,8 +528,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         res = preflight.check_kit(
             self._kit(),
             api_url="https://api.github.com",
-            org_tokens={"example-org": "ghs_org"},
-            org_installed_repos=self._installed(),
             github_token="ght",
             app_jwt="jwt_test",
             repo_root=self.root,
@@ -308,8 +546,6 @@ class PreflightKitMirrorsTests(unittest.TestCase):
             res = preflight.check_kit(
                 self._kit(mirror_force_push_main=val),
                 api_url="https://api.github.com",
-                org_tokens={"example-org": "ghs_org"},
-                org_installed_repos=self._installed(),
                 github_token="ght",
                 app_jwt="jwt_test",
                 repo_root=self.root,
@@ -397,22 +633,60 @@ class PreflightKitMirrorsTests(unittest.TestCase):
             )
         )
 
-    def test_fetch_installation_repos_paginates_and_detects_incomplete_listing(self) -> None:
-        def fake_req(_method, url, _token, _body=None, **_kw):
-            if "&page=1" in url:
-                return 200, {"total_count": 2, "repositories": [{"full_name": "org/repo-1"}]}, ""
-            if "&page=2" in url:
-                return 200, {"total_count": 2, "repositories": [{"full_name": "org/repo-2"}]}, ""
-            raise AssertionError(f"unexpected url: {url}")
+    def test_create_repo_read_token_scopes_to_single_repo_and_masks_in_ci(self) -> None:
+        def fake_req(method, url, token, body=None, **_kw):
+            self.assertEqual(method, "POST")
+            self.assertEqual(url, "https://api.github.com/app/installations/456/access_tokens")
+            self.assertEqual(token, "jwt_test")
+            self.assertEqual(
+                body,
+                {"repositories": ["example-kit-1"], "permissions": {"contents": "read"}},
+            )
+            return 201, {"token": "ghs_scoped_read"}, ""
 
-        repos = preflight.fetch_installation_repos("https://api.github.com", "tok", request_fn=fake_req)
-        self.assertEqual(set(repos.keys()), {"org/repo-1", "org/repo-2"})
-
-        def incomplete_req(_method, _url, _token, _body=None, **_kw):
-            return 200, {"total_count": 5, "repositories": []}, ""
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+            mock.patch("sys.stdout", buf),
+        ):
+            tok = preflight.create_repo_read_token(
+                "https://api.github.com",
+                456,
+                "example-kit-1",
+                "jwt_test",
+                request_fn=fake_req,
+            )
+        self.assertEqual(tok, "ghs_scoped_read")
+        self.assertIn("::add-mask::ghs_scoped_read\n", buf.getvalue())
 
         with self.assertRaises(RuntimeError):
-            preflight.fetch_installation_repos("https://api.github.com", "tok", request_fn=incomplete_req)
+            preflight.create_repo_read_token(
+                "https://api.github.com",
+                456,
+                "example-kit-1",
+                "jwt_test",
+                request_fn=lambda *_a, **_kw: (201, {"token": ""}, ""),
+            )
+
+    def test_create_repo_read_token_does_not_replay_post_after_timeout(self) -> None:
+        issued_posts: list[str] = []
+
+        def fake_urlopen(req, timeout=30):
+            self.assertEqual(req.get_method(), "POST")
+            issued_posts.append(req.full_url)
+            raise TimeoutError("timed out after server issued token")
+
+        with mock.patch("time.sleep"), self.assertRaises(RuntimeError):
+            preflight.create_repo_read_token(
+                "https://api.github.com",
+                456,
+                "example-kit-1",
+                "jwt_test",
+                request_fn=lambda *a, **kw: preflight.github_request(
+                    *a, backoff_seconds=0.0, urlopen_fn=fake_urlopen, **kw
+                ),
+            )
+        self.assertEqual(len(issued_posts), 1)
 
     def test_github_request_retries_403_with_retry_after_header(self) -> None:
         calls = {"n": 0}
@@ -485,6 +759,111 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         self.assertEqual(observed_env_in_check, [False])
         self.assertIn("25m", summary_path.read_text(encoding="utf-8"))
 
+    def _run_main_with_truncated_delete_503(self, *, fail_all_attempts: bool):
+        (self.root / "Kits" / "example" / "example-2").mkdir(parents=True)
+        matrix_path = self.root / "matrix.json"
+        matrix_path.write_text(
+            json.dumps(
+                [
+                    self._kit(name="example-1", dest_repo="example-kit-1"),
+                    self._kit(
+                        name="example-2",
+                        local_path="Kits/example/example-2",
+                        dest_repo="example-kit-2",
+                    ),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        summary_path = self.root / "summary.md"
+        tokens_by_repo = {
+            "example-kit-1": "ghs_secret_kit_1",
+            "example-kit-2": "ghs_secret_kit_2",
+        }
+        delete_attempts: dict[str, int] = {"ghs_secret_kit_1": 0, "ghs_secret_kit_2": 0}
+        ls_remote_repos: list[str] = []
+
+        class _TruncatedStream:
+            def read(self) -> bytes:
+                raise http.client.IncompleteRead(b'{"message":"trun', expected=32)
+
+            def close(self) -> None:
+                return None
+
+        def fake_urlopen(req, timeout=30):
+            method = req.get_method()
+            url = req.full_url
+            auth = req.headers.get("Authorization", "")
+            if method == "GET" and url.endswith("/installation"):
+                inst_id = 101 if "example-kit-1" in url else 102
+                return _FakeHTTPResponse({"id": inst_id, "permissions": {"contents": "write"}})
+            if method == "POST" and url.endswith("/access_tokens"):
+                repo = json.loads(req.data.decode("utf-8"))["repositories"][0]
+                return _FakeHTTPResponse({"token": tokens_by_repo[repo]}, status=201)
+            if method == "DELETE" and url.endswith("/installation/token"):
+                tok = auth.removeprefix("Bearer ")
+                delete_attempts[tok] += 1
+                if tok == "ghs_secret_kit_1" and (fail_all_attempts or delete_attempts[tok] == 1):
+                    raise urllib.error.HTTPError(
+                        url, 503, "Service Unavailable", {}, _TruncatedStream()
+                    )
+                return _FakeHTTPResponse(None, status=204)
+            raise AssertionError(f"unexpected request: {method} {url}")
+
+        def fake_ls_remote(_org: str, repo: str, _token: str):
+            ls_remote_repos.append(repo)
+            return {}, {}, []
+
+        orig_check_kit = preflight.check_kit
+
+        def check_kit_with_fake_git(*args, **kwargs):
+            kwargs.setdefault("ls_remote_fn", fake_ls_remote)
+            return orig_check_kit(*args, **kwargs)
+
+        env = {
+            "MATRIX_PATH": str(matrix_path),
+            "GITHUB_TOKEN": "ghs_workflow",
+            "SDK_RELEASE_GITHUB_CLIENT_ID": "Iv1.testclient",
+            "SDK_RELEASE_GITHUB_APP_PRIVATE_KEY": "synthetic-test-key-value",
+            "GITHUB_STEP_SUMMARY": str(summary_path),
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("time.sleep"),
+            mock.patch.object(preflight, "create_app_jwt", return_value="jwt_test"),
+            mock.patch.object(preflight._SAFE_OPENER, "open", side_effect=fake_urlopen),
+            mock.patch.object(preflight, "check_kit", side_effect=check_kit_with_fake_git),
+            mock.patch.object(preflight.Path, "cwd", return_value=self.root),
+        ):
+            rc = preflight.main([])
+        return rc, delete_attempts, ls_remote_repos, summary_path.read_text(encoding="utf-8")
+
+    def test_main_retries_truncated_503_on_delete_and_runs_next_kit(self) -> None:
+        rc, delete_attempts, ls_remote_repos, summary_md = self._run_main_with_truncated_delete_503(
+            fail_all_attempts=False
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(delete_attempts["ghs_secret_kit_1"], 2)
+        self.assertEqual(delete_attempts["ghs_secret_kit_2"], 1)
+        self.assertEqual(ls_remote_repos, ["example-kit-1", "example-kit-2"])
+        self.assertIn("`example-1`", summary_md)
+        self.assertIn("`example-2`", summary_md)
+        self.assertNotIn("token-revoke-error", summary_md)
+
+    def test_main_records_repeated_truncated_503_on_delete_and_runs_next_kit(self) -> None:
+        rc, delete_attempts, ls_remote_repos, summary_md = self._run_main_with_truncated_delete_503(
+            fail_all_attempts=True
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(delete_attempts["ghs_secret_kit_1"], preflight.MAX_HTTP_ATTEMPTS)
+        self.assertEqual(delete_attempts["ghs_secret_kit_2"], 1)
+        self.assertEqual(ls_remote_repos, ["example-kit-1", "example-kit-2"])
+        self.assertIn("`example-1`", summary_md)
+        self.assertIn("`example-2`", summary_md)
+        self.assertIn("token-revoke-error", summary_md)
+        self.assertIn("HTTP 503", summary_md)
+        self.assertNotIn("ghs_secret_kit_1", summary_md)
+
     def test_render_summary_reports_timing_headroom_and_timeout_warning(self) -> None:
         results = [
             preflight.CheckResult(
@@ -511,7 +890,7 @@ class PreflightKitMirrorsTests(unittest.TestCase):
         md = preflight.render_summary(results, total_elapsed_s=1250.0, timeout_minutes=25)
         self.assertIn("Elapsed: **20m 50.0s**", md)
         self.assertIn("subtree splits: **20m 10.0s** across 2/2 kits", md)
-        self.assertIn("script headroom, excluding checkout and token steps: **4m 10.0s**", md)
+        self.assertIn("script headroom, excluding checkout: **4m 10.0s**", md)
         self.assertIn("WARNING: Preflight runtime used 83% of the 25m timeout", md)
         self.assertIn("10m 20.0s (split 10m 00.0s)", md)
 
@@ -576,6 +955,14 @@ class PreflightTimeoutSyncTests(unittest.TestCase):
         minutes = preflight.DEFAULT_TIMEOUT_MINUTES
         self.assertIn(f"    timeout-minutes: {minutes}\n", job)
         self.assertIn(f'PREFLIGHT_TIMEOUT_MINUTES: "{minutes}"', job)
+
+    @unittest.skipUnless(RELEASE_PUBLISH_WORKFLOW.parent.is_dir(), "workflows folder is not in this checkout")
+    def test_preflight_job_has_no_unscoped_github_app_token_step(self) -> None:
+        workflow = RELEASE_PUBLISH_WORKFLOW.read_text(encoding="utf-8")
+        job = workflow.split("  preflight-kit-mirrors:\n", 1)[1].split("\n  build-kits:\n", 1)[0]
+        self.assertNotIn("actions/create-github-app-token", job)
+        self.assertNotIn("TOKEN_MPARTICLE_INTEGRATIONS", job)
+        self.assertNotIn("TOKEN_ROKT", job)
 
 
 class ReleasePublishSummaryTests(unittest.TestCase):

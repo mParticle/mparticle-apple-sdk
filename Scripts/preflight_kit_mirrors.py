@@ -5,7 +5,8 @@ Verifies every track in Kits/matrix.json has:
   1. An existing destination repository on GitHub.
   2. The rokt-releases GitHub App installed with contents:write permission
      (verified via GET /repos/{owner}/{repo}/installation using an App JWT,
-     while read-only installation tokens handle repository listing and git reads).
+     then minting a single-repository contents:read installation token per kit
+     for git reads).
   3. Either an empty repository (clean first publish), a legacy tagged mirror
      without refs/heads/main, a fast-forwardable refs/heads/main that is an
      ancestor of the kit's subtree split, or mirror_force_push_main=true.
@@ -14,6 +15,7 @@ Verifies every track in Kits/matrix.json has:
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -24,11 +26,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 DEFAULT_DEST_ORG = "mparticle-integrations"
+ALLOWED_DEST_ORGS: frozenset[str] = frozenset({DEFAULT_DEST_ORG.lower()})
+ALLOWED_DEST_REPOS: frozenset[tuple[str, str]] = frozenset({("rokt", "rokt-sdk-plus-ios")})
 DEFAULT_API_URL = "https://api.github.com"
 TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
 MAX_HTTP_ATTEMPTS = 3
@@ -181,7 +186,7 @@ def _read_http_error_body(exc: urllib.error.HTTPError) -> tuple[dict[str, Any] |
         return None, ""
     try:
         raw = exc.read().decode("utf-8", errors="replace")
-    except (TimeoutError, OSError):
+    except (http.client.HTTPException, TimeoutError, OSError):
         return None, ""
     parsed = None
     try:
@@ -219,7 +224,12 @@ def github_request(
         try:
             with urlopen_fn(req, timeout=30) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw) if raw.strip() else None
+                if not raw.strip():
+                    return resp.status, None, ""
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError:
+                    return resp.status, None, "invalid JSON response"
                 return resp.status, parsed, ""
         except urllib.error.HTTPError as exc:
             parsed, msg = _read_http_error_body(exc)
@@ -227,7 +237,7 @@ def github_request(
                 time.sleep(_retry_delay_seconds(attempt, backoff_seconds, exc.headers))
                 continue
             return exc.code, parsed, msg
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             last_err = str(exc.reason) if isinstance(exc, urllib.error.URLError) else str(exc)
             if attempt < max_attempts:
                 time.sleep(backoff_seconds * attempt)
@@ -236,33 +246,79 @@ def github_request(
     return 0, None, f"network error: {last_err}"
 
 
-def fetch_installation_repos(
+class _TokenMintAuthError(RuntimeError):
+    """Raised when GitHub explicitly rejects the App JWT with HTTP 401 during token minting."""
+
+
+def is_allowed_destination(
+    dest_org: str,
+    dest_repo: str,
+    *,
+    allowed_orgs: frozenset[str] = ALLOWED_DEST_ORGS,
+    allowed_repos: frozenset[tuple[str, str]] = ALLOWED_DEST_REPOS,
+) -> bool:
+    """Return True if dest_org/dest_repo is within the allowed mirror publish destinations."""
+    org_key = dest_org.lower()
+    if org_key in allowed_orgs:
+        return True
+    return (org_key, dest_repo.lower()) in allowed_repos
+
+
+def create_repo_read_token(
+    api_url: str,
+    installation_id: int,
+    dest_repo: str,
+    app_jwt: str,
+    *,
+    request_fn=github_request,
+) -> str:
+    """Mint a single-repository contents:read installation token for git reads."""
+    url = f"{api_url}/app/installations/{installation_id}/access_tokens"
+    payload = {
+        "repositories": [dest_repo],
+        "permissions": {"contents": "read"},
+    }
+    # Never replay POST after an ambiguous outcome (timeout/network/5xx) to avoid leaking unrevoked tokens.
+    status, parsed, msg = request_fn("POST", url, app_jwt, payload, max_attempts=1)
+    if status == 401:
+        raise _TokenMintAuthError(
+            f"Failed to mint read-only installation token for {dest_repo} (HTTP {status}: {msg})"
+        )
+    if status != 201 or not isinstance(parsed, dict):
+        raise RuntimeError(
+            f"Failed to mint read-only installation token for {dest_repo} (HTTP {status}: {msg})"
+        )
+    token = parsed.get("token")
+    if not isinstance(token, str) or not token.strip():
+        raise RuntimeError(f"GitHub returned an empty installation token for {dest_repo}.")
+    token = token.strip()
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::add-mask::{token}", flush=True)
+    return token
+
+
+def revoke_installation_token(
     api_url: str,
     token: str,
     *,
     request_fn=github_request,
-) -> dict[str, dict[str, Any]]:
-    """Return full_name.lower() -> repo metadata for every repository accessible to token."""
-    repos: dict[str, dict[str, Any]] = {}
-    page = 1
-    while True:
-        url = f"{api_url}/installation/repositories?per_page=100&page={page}"
-        status, parsed, msg = request_fn("GET", url, token)
-        if status != 200 or not isinstance(parsed, dict) or not isinstance(parsed.get("repositories"), list):
-            raise RuntimeError(f"Failed to list installation repositories (page {page}, HTTP {status}: {msg})")
-        page_repos = parsed["repositories"]
-        for repo in page_repos:
-            if isinstance(repo, dict) and repo.get("full_name"):
-                repos[str(repo["full_name"]).lower()] = repo
-        total_count = int(parsed.get("total_count", len(repos)))
-        if len(repos) >= total_count:
-            break
-        if not page_repos:
-            raise RuntimeError(
-                f"Incomplete installation repository listing: read {len(repos)} of {total_count} repositories."
-            )
-        page += 1
-    return repos
+    max_attempts: int = MAX_HTTP_ATTEMPTS,
+) -> None:
+    """Revoke a short-lived installation token after git reads finish, failing on unresolved errors."""
+    try:
+        status, _parsed, msg = request_fn(
+            "DELETE",
+            f"{api_url}/installation/token",
+            token,
+            max_attempts=max_attempts,
+        )
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise RuntimeError("Failed to revoke read-only installation token (network error).") from exc
+    if status != 204:
+        safe_msg = str(msg).replace(token, "[REDACTED]") if token else str(msg)
+        raise RuntimeError(
+            f"Failed to revoke read-only installation token (HTTP {status}: {safe_msg})"
+        )
 
 
 def _git_auth_env(token: str) -> dict[str, str]:
@@ -453,14 +509,15 @@ def check_kit(
     kit: dict[str, Any],
     *,
     api_url: str,
-    org_tokens: dict[str, str],
-    org_installed_repos: dict[str, dict[str, dict[str, Any]]],
     github_token: str,
     app_jwt: str,
     repo_root: Path,
     request_fn=github_request,
     ls_remote_fn=ls_remote_refs,
     ancestor_fn=is_remote_main_ancestor_of_subtree,
+    refresh_jwt_fn: Callable[[], str] | None = None,
+    allowed_orgs: frozenset[str] = ALLOWED_DEST_ORGS,
+    allowed_repos: frozenset[tuple[str, str]] = ALLOWED_DEST_REPOS,
 ) -> CheckResult:
     kit_name = str(kit["name"])
     local_path = str(kit["local_path"])
@@ -478,38 +535,31 @@ def check_kit(
             detail=f"Local kit path '{local_path}' does not exist in checkout.",
         )
 
-    repo_url = (
-        f"{api_url}/repos/{urllib.parse.quote(dest_org, safe='')}/{urllib.parse.quote(dest_repo, safe='')}"
-    )
-    org_token = org_tokens.get(dest_org, "")
-    installed_map = org_installed_repos.get(dest_org)
-
-    if not org_token or installed_map is None:
-        repo_status, _, _ = request_fn("GET", repo_url, github_token)
-        if repo_status == 404:
-            return CheckResult(
-                kit_name=kit_name,
-                dest_org=dest_org,
-                dest_repo=dest_repo,
-                ok=False,
-                status="missing-repo",
-                detail=(
-                    f"Destination repository {dest_org}/{dest_repo} is missing (HTTP 404). "
-                    "Create it empty (no README, .gitignore, or license) and install rokt-releases."
-                ),
-            )
+    if not is_allowed_destination(
+        dest_org,
+        dest_repo,
+        allowed_orgs=allowed_orgs,
+        allowed_repos=allowed_repos,
+    ):
         return CheckResult(
             kit_name=kit_name,
             dest_org=dest_org,
             dest_repo=dest_repo,
             ok=False,
-            status="app-not-installed",
-            detail=f"No rokt-releases installation token available for organization '{dest_org}'.",
+            status="disallowed-destination",
+            detail=f"Destination repository {dest_org}/{dest_repo} is not an allowed mirror destination.",
         )
 
-    full_name_key = f"{dest_org}/{dest_repo}".lower()
-    repo_meta = installed_map.get(full_name_key)
-    if repo_meta is None:
+    repo_url = (
+        f"{api_url}/repos/{urllib.parse.quote(dest_org, safe='')}/{urllib.parse.quote(dest_repo, safe='')}"
+    )
+    current_jwt = app_jwt
+    inst_url = f"{repo_url}/installation"
+    inst_status, inst_body, inst_msg = request_fn("GET", inst_url, current_jwt)
+    if inst_status == 401 and refresh_jwt_fn is not None:
+        current_jwt = refresh_jwt_fn()
+        inst_status, inst_body, inst_msg = request_fn("GET", inst_url, current_jwt)
+    if inst_status == 404:
         repo_status, _, repo_msg = request_fn("GET", repo_url, github_token)
         if repo_status == 404:
             return CheckResult(
@@ -519,8 +569,9 @@ def check_kit(
                 ok=False,
                 status="missing-repo",
                 detail=(
-                    f"Destination repository {dest_org}/{dest_repo} is missing (HTTP 404). "
-                    "Create it empty (no README, .gitignore, or license) and install rokt-releases."
+                    f"Destination repository {dest_org}/{dest_repo} is missing or inaccessible (HTTP 404). "
+                    "Verify repository visibility and rokt-releases App installation; if it does not exist, "
+                    "create it empty (no README, .gitignore, or license) and install rokt-releases."
                 ),
             )
         if repo_status == 200:
@@ -542,23 +593,8 @@ def check_kit(
             ok=False,
             status="api-error",
             detail=(
-                f"Could not verify {dest_org}/{dest_repo}: not in rokt-releases installation list "
-                f"and repo lookup returned HTTP {repo_status} ({repo_msg})."
-            ),
-        )
-
-    inst_url = f"{repo_url}/installation"
-    inst_status, inst_body, inst_msg = request_fn("GET", inst_url, app_jwt)
-    if inst_status == 404:
-        return CheckResult(
-            kit_name=kit_name,
-            dest_org=dest_org,
-            dest_repo=dest_repo,
-            ok=False,
-            status="app-not-installed",
-            detail=(
-                f"Destination repository {dest_org}/{dest_repo} exists, but rokt-releases is not "
-                "installed on it. Install rokt-releases and have an org owner approve it."
+                f"Could not verify {dest_org}/{dest_repo}: rokt-releases installation lookup returned "
+                f"HTTP 404 and repo lookup returned HTTP {repo_status} ({repo_msg})."
             ),
         )
     if inst_status != 200 or not isinstance(inst_body, dict):
@@ -587,131 +623,220 @@ def check_kit(
                 f"contents:write (permissions.contents={contents_perm!r})."
             ),
         )
-
-    try:
-        heads, tags, all_refs = ls_remote_fn(dest_org, dest_repo, org_token)
-    except Exception as exc:
+    inst_id = inst_body.get("id")
+    if not isinstance(inst_id, int) or isinstance(inst_id, bool) or inst_id <= 0:
         return CheckResult(
             kit_name=kit_name,
             dest_org=dest_org,
             dest_repo=dest_repo,
             ok=False,
-            status="git-error",
-            detail=str(exc),
+            status="api-error",
+            detail=(
+                f"rokt-releases installation response for {dest_org}/{dest_repo} "
+                "did not include a valid installation id."
+            ),
         )
 
-    if not all_refs:
-        return CheckResult(
-            kit_name=kit_name,
-            dest_org=dest_org,
-            dest_repo=dest_repo,
-            ok=True,
-            status="empty-ready",
-            detail="Destination repo is empty and ready for initial push.",
+    try:
+        repo_token = create_repo_read_token(
+            api_url,
+            inst_id,
+            dest_repo,
+            current_jwt,
+            request_fn=request_fn,
         )
-
-    if force_push:
-        return CheckResult(
-            kit_name=kit_name,
-            dest_org=dest_org,
-            dest_repo=dest_repo,
-            ok=True,
-            status="force-push-enabled",
-            detail="mirror_force_push_main=true is set for this track.",
-        )
-
-    remote_main_sha = heads.get("refs/heads/main")
-    if remote_main_sha is None:
-        if _has_release_tag(tags):
+    except _TokenMintAuthError as exc:
+        if refresh_jwt_fn is None:
             return CheckResult(
                 kit_name=kit_name,
                 dest_org=dest_org,
                 dest_repo=dest_repo,
-                ok=True,
-                status="existing-legacy-branch",
-                detail="Existing tagged mirror has no refs/heads/main; initial push will create main without force.",
+                ok=False,
+                status="api-error",
+                detail=str(exc),
             )
-        sample = ", ".join(sorted(all_refs)[:5])
-        return CheckResult(
-            kit_name=kit_name,
-            dest_org=dest_org,
-            dest_repo=dest_repo,
-            ok=False,
-            status="not-empty",
-            detail=(
-                f"Destination repository {dest_org}/{dest_repo} is not empty (found refs without "
-                f"refs/heads/main or v* release tags: {sample}). Recreate it empty (no README, "
-                ".gitignore, or license) and reinstall rokt-releases."
-            ),
-        )
-
-    split_timings: list[float] = []
-    try:
-        ancestor_kwargs: dict[str, Any] = {"repo_root": repo_root}
-        if ancestor_fn is is_remote_main_ancestor_of_subtree:
-            ancestor_kwargs["split_timing_out"] = split_timings
-        is_ancestor = ancestor_fn(
-            kit_name,
-            local_path,
-            dest_org,
-            dest_repo,
-            remote_main_sha,
-            org_token,
-            **ancestor_kwargs,
-        )
+        current_jwt = refresh_jwt_fn()
+        try:
+            repo_token = create_repo_read_token(
+                api_url,
+                inst_id,
+                dest_repo,
+                current_jwt,
+                request_fn=request_fn,
+            )
+        except Exception as retry_exc:
+            return CheckResult(
+                kit_name=kit_name,
+                dest_org=dest_org,
+                dest_repo=dest_repo,
+                ok=False,
+                status="api-error",
+                detail=str(retry_exc),
+            )
     except Exception as exc:
         return CheckResult(
             kit_name=kit_name,
             dest_org=dest_org,
             dest_repo=dest_repo,
             ok=False,
-            status="git-error",
+            status="api-error",
             detail=str(exc),
-            split_elapsed_s=split_timings[0] if split_timings else None,
         )
 
-    split_elapsed_s = split_timings[0] if split_timings else None
+    result: CheckResult | None = None
+    revoke_error: str | None = None
+    try:
+        try:
+            heads, tags, all_refs = ls_remote_fn(dest_org, dest_repo, repo_token)
+        except Exception as exc:
+            result = CheckResult(
+                kit_name=kit_name,
+                dest_org=dest_org,
+                dest_repo=dest_repo,
+                ok=False,
+                status="git-error",
+                detail=str(exc),
+            )
+        else:
+            if not all_refs:
+                result = CheckResult(
+                    kit_name=kit_name,
+                    dest_org=dest_org,
+                    dest_repo=dest_repo,
+                    ok=True,
+                    status="empty-ready",
+                    detail="Destination repo is empty and ready for initial push.",
+                )
+            elif force_push:
+                result = CheckResult(
+                    kit_name=kit_name,
+                    dest_org=dest_org,
+                    dest_repo=dest_repo,
+                    ok=True,
+                    status="force-push-enabled",
+                    detail="mirror_force_push_main=true is set for this track.",
+                )
+            else:
+                remote_main_sha = heads.get("refs/heads/main")
+                if remote_main_sha is None:
+                    if _has_release_tag(tags):
+                        result = CheckResult(
+                            kit_name=kit_name,
+                            dest_org=dest_org,
+                            dest_repo=dest_repo,
+                            ok=True,
+                            status="existing-legacy-branch",
+                            detail="Existing tagged mirror has no refs/heads/main; initial push will create main without force.",
+                        )
+                    else:
+                        sample = ", ".join(sorted(all_refs)[:5])
+                        result = CheckResult(
+                            kit_name=kit_name,
+                            dest_org=dest_org,
+                            dest_repo=dest_repo,
+                            ok=False,
+                            status="not-empty",
+                            detail=(
+                                f"Destination repository {dest_org}/{dest_repo} is not empty (found refs without "
+                                f"refs/heads/main or v* release tags: {sample}). Recreate it empty (no README, "
+                                ".gitignore, or license) and reinstall rokt-releases."
+                            ),
+                        )
+                else:
+                    split_timings: list[float] = []
+                    try:
+                        ancestor_kwargs: dict[str, Any] = {"repo_root": repo_root}
+                        if ancestor_fn is is_remote_main_ancestor_of_subtree:
+                            ancestor_kwargs["split_timing_out"] = split_timings
+                        is_ancestor = ancestor_fn(
+                            kit_name,
+                            local_path,
+                            dest_org,
+                            dest_repo,
+                            remote_main_sha,
+                            repo_token,
+                            **ancestor_kwargs,
+                        )
+                    except Exception as exc:
+                        result = CheckResult(
+                            kit_name=kit_name,
+                            dest_org=dest_org,
+                            dest_repo=dest_repo,
+                            ok=False,
+                            status="git-error",
+                            detail=str(exc),
+                            split_elapsed_s=split_timings[0] if split_timings else None,
+                        )
+                    else:
+                        split_elapsed_s = split_timings[0] if split_timings else None
+                        if is_ancestor:
+                            status_label = "existing-track" if _has_release_tag(tags) else "first-push-retry"
+                            result = CheckResult(
+                                kit_name=kit_name,
+                                dest_org=dest_org,
+                                dest_repo=dest_repo,
+                                ok=True,
+                                status=status_label,
+                                detail=f"refs/heads/main ({remote_main_sha[:12]}) is an ancestor of {local_path}.",
+                                split_elapsed_s=split_elapsed_s,
+                            )
+                        elif _has_release_tag(tags):
+                            result = CheckResult(
+                                kit_name=kit_name,
+                                dest_org=dest_org,
+                                dest_repo=dest_repo,
+                                ok=False,
+                                status="diverged-main",
+                                detail=(
+                                    f"Destination repository {dest_org}/{dest_repo} refs/heads/main ({remote_main_sha[:12]}) "
+                                    f"has diverged from {local_path} subtree history."
+                                ),
+                                split_elapsed_s=split_elapsed_s,
+                            )
+                        else:
+                            result = CheckResult(
+                                kit_name=kit_name,
+                                dest_org=dest_org,
+                                dest_repo=dest_repo,
+                                ok=False,
+                                status="not-empty",
+                                detail=(
+                                    f"Destination repository {dest_org}/{dest_repo} is not empty (refs/heads/main is at "
+                                    f"{remote_main_sha[:12]} with no v* release tags and is not an ancestor of {local_path} "
+                                    "— likely created with a README, .gitignore, or license). Recreate it empty and reinstall "
+                                    "rokt-releases."
+                                ),
+                                split_elapsed_s=split_elapsed_s,
+                            )
+    finally:
+        try:
+            revoke_installation_token(api_url, repo_token, request_fn=request_fn)
+        except RuntimeError as exc:
+            revoke_error = str(exc)
 
-    if is_ancestor:
-        status_label = "existing-track" if _has_release_tag(tags) else "first-push-retry"
-        return CheckResult(
-            kit_name=kit_name,
-            dest_org=dest_org,
-            dest_repo=dest_repo,
-            ok=True,
-            status=status_label,
-            detail=f"refs/heads/main ({remote_main_sha[:12]}) is an ancestor of {local_path}.",
-            split_elapsed_s=split_elapsed_s,
-        )
-
-    if _has_release_tag(tags):
+    if revoke_error is not None:
+        if result is not None and not result.ok:
+            return CheckResult(
+                kit_name=result.kit_name,
+                dest_org=result.dest_org,
+                dest_repo=result.dest_repo,
+                ok=False,
+                status=result.status,
+                detail=f"{result.detail} Cleanup also failed: {revoke_error}",
+                split_elapsed_s=result.split_elapsed_s,
+            )
         return CheckResult(
             kit_name=kit_name,
             dest_org=dest_org,
             dest_repo=dest_repo,
             ok=False,
-            status="diverged-main",
-            detail=(
-                f"Destination repository {dest_org}/{dest_repo} refs/heads/main ({remote_main_sha[:12]}) "
-                f"has diverged from {local_path} subtree history."
-            ),
-            split_elapsed_s=split_elapsed_s,
+            status="token-revoke-error",
+            detail=revoke_error,
+            split_elapsed_s=result.split_elapsed_s if result is not None else None,
         )
 
-    return CheckResult(
-        kit_name=kit_name,
-        dest_org=dest_org,
-        dest_repo=dest_repo,
-        ok=False,
-        status="not-empty",
-        detail=(
-            f"Destination repository {dest_org}/{dest_repo} is not empty (refs/heads/main is at "
-            f"{remote_main_sha[:12]} with no v* release tags and is not an ancestor of {local_path} "
-            "— likely created with a README, .gitignore, or license). Recreate it empty and reinstall "
-            "rokt-releases."
-        ),
-        split_elapsed_s=split_elapsed_s,
-    )
+    assert result is not None
+    return result
 
 
 def render_summary(
@@ -747,7 +872,7 @@ def render_summary(
     lines.append(
         f"Elapsed: **{format_duration(total_s)}** "
         f"(subtree splits: **{format_duration(total_split_s)}** across {len(split_times)}/{len(results)} kits) "
-        f"vs **{timeout_minutes}m** job timeout (script headroom, excluding checkout and token steps: **{headroom_label}**)."
+        f"vs **{timeout_minutes}m** job timeout (script headroom, excluding checkout: **{headroom_label}**)."
     )
     if total_s >= budget_s * TIMEOUT_WARNING_RATIO:
         pct = (total_s / budget_s) * 100.0 if budget_s > 0 else 100.0
@@ -838,17 +963,6 @@ def time_all_splits(
     return results, time.monotonic() - run_start
 
 
-def _load_org_tokens_from_env() -> dict[str, str]:
-    tokens: dict[str, str] = {}
-    mp_tok = os.environ.get("TOKEN_MPARTICLE_INTEGRATIONS", "").strip()
-    if mp_tok:
-        tokens["mparticle-integrations"] = mp_tok
-    rokt_tok = os.environ.get("TOKEN_ROKT", "").strip()
-    if rokt_tok:
-        tokens["ROKT"] = rokt_tok
-    return tokens
-
-
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     # Pop the App private key before any child process starts.
@@ -934,42 +1048,25 @@ def main(argv: list[str] | None = None) -> int:
     app_jwt = create_app_jwt(client_id, private_key_pem)
     jwt_created_at = time.monotonic()
 
-    org_tokens = _load_org_tokens_from_env()
-    org_installed_repos: dict[str, dict[str, dict[str, Any]]] = {}
-    org_errors: dict[str, str] = {}
-    for org, tok in org_tokens.items():
-        try:
-            org_installed_repos[org] = fetch_installation_repos(api_url, tok)
-        except Exception as exc:
-            org_errors[org] = str(exc)
+    def get_fresh_jwt(*, force: bool = False) -> str:
+        nonlocal app_jwt, jwt_created_at
+        if force or time.monotonic() - jwt_created_at >= JWT_REFRESH_AFTER_SECONDS:
+            app_jwt = create_app_jwt(client_id, private_key_pem)
+            jwt_created_at = time.monotonic()
+        return app_jwt
 
     results: list[CheckResult] = []
 
     for kit in matrix:
         kit_start = time.monotonic()
-        if time.monotonic() - jwt_created_at >= JWT_REFRESH_AFTER_SECONDS:
-            app_jwt = create_app_jwt(client_id, private_key_pem)
-            jwt_created_at = time.monotonic()
-        dest_org = str(kit.get("dest_org") or DEFAULT_DEST_ORG)
-        if dest_org in org_errors:
-            res = CheckResult(
-                kit_name=str(kit["name"]),
-                dest_org=dest_org,
-                dest_repo=str(kit["dest_repo"]),
-                ok=False,
-                status="api-error",
-                detail=org_errors[dest_org],
-            )
-        else:
-            res = check_kit(
-                kit,
-                api_url=api_url,
-                org_tokens=org_tokens,
-                org_installed_repos=org_installed_repos,
-                github_token=github_token,
-                app_jwt=app_jwt,
-                repo_root=repo_root,
-            )
+        res = check_kit(
+            kit,
+            api_url=api_url,
+            github_token=github_token,
+            app_jwt=get_fresh_jwt(),
+            repo_root=repo_root,
+            refresh_jwt_fn=lambda: get_fresh_jwt(force=True),
+        )
         res.elapsed_s = time.monotonic() - kit_start
         results.append(res)
         split_note = f", split {format_duration(res.split_elapsed_s)}" if res.split_elapsed_s is not None else ""
