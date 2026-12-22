@@ -42,6 +42,11 @@ NS_ASSUME_NONNULL_BEGIN
                                  scene:(nullable UIWindowScene *)scene
     NS_SWIFT_NAME(claimSwiftUIScreenRaw(name:claimId:attributes:controller:scene:));
 
+- (void)commitSwiftUIScreenClaimWithToken:(uint64_t)token
+                               controller:(nullable UIViewController *)controller
+                                    scene:(nullable UIWindowScene *)scene
+    NS_SWIFT_NAME(commitSwiftUIScreenClaim(token:controller:scene:));
+
 - (void)rollbackSwiftUIScreenClaimWithToken:(uint64_t)token
                                  controller:(nullable UIViewController *)controller
                                       scene:(nullable UIWindowScene *)scene
@@ -69,6 +74,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)handleSceneDidActivate:(NSNotification *)notification
     NS_SWIFT_NAME(handleSceneDidActivate(_:));
+
+- (void)handleSceneDidEnterBackground:(NSNotification *)notification
+    NS_SWIFT_NAME(handleSceneDidEnterBackground(_:));
+
+- (void)handleSceneDidDisconnect:(NSNotification *)notification
+    NS_SWIFT_NAME(handleSceneDidDisconnect(_:));
 
 - (void)handleWindowDidBecomeKey:(NSNotification *)notification
     NS_SWIFT_NAME(handleWindowDidBecomeKey(_:));

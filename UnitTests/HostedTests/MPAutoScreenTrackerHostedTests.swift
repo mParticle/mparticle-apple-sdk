@@ -1,3 +1,6 @@
+#if canImport(SwiftUI)
+import SwiftUI
+#endif
 import UIKit
 import XCTest
 @testable internal import mParticle_Apple_SDK_Swift
@@ -20,6 +23,21 @@ private struct EmittedHostedScreen {
 }
 
 private final class RealWindowHomeViewController: UIViewController {
+    var onViewDidAppear: ((UIViewController) -> Void)?
+    var onViewDidDisappear: ((UIViewController) -> Void)?
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        onViewDidAppear?(self)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        onViewDidDisappear?(self)
+    }
+}
+
+private final class RealWindowSecondSceneViewController: UIViewController {
     var onViewDidAppear: ((UIViewController) -> Void)?
     var onViewDidDisappear: ((UIViewController) -> Void)?
 
@@ -64,6 +82,25 @@ private final class RealWindowSheetDetailViewController: UIViewController {
     }
 }
 
+private final class RealWindowCustomContainerViewController: UIViewController {
+    private var currentChild: UIViewController?
+
+    func setChild(_ child: UIViewController) {
+        if let existing = currentChild {
+            existing.willMove(toParent: nil)
+            existing.view.removeFromSuperview()
+            existing.removeFromParent()
+        }
+        addChild(child)
+        child.view.frame = view.bounds
+        child.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(child.view)
+        child.didMove(toParent: self)
+        currentChild = child
+        view.layoutIfNeeded()
+    }
+}
+
 private final class RealWindowNavController: UINavigationController {
     var onViewDidAppear: ((UIViewController) -> Void)?
     var onViewDidDisappear: ((UIViewController) -> Void)?
@@ -91,6 +128,12 @@ private final class RealWindowAlertController: UIAlertController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         onViewDidDisappear?(self)
+    }
+}
+
+private final class DepartingWindowSceneStub: NSObject {
+    override func isKind(of aClass: AnyClass) -> Bool {
+        aClass == UIWindowScene.self || super.isKind(of: aClass)
     }
 }
 
@@ -461,5 +504,1210 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         XCTAssertTrue(sawDismissingDisappear)
         XCTAssertEqual(emitted.count, 1)
         XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), originalId)
+    }
+
+    func testOpeningAndClosingSecondWindowSceneRelogsUnderlyingScreenAndMatchesPlacementId() throws {
+#if os(tvOS)
+        throw XCTSkip("Multiple UIWindowScenes require iPadOS.")
+#else
+        guard let app = UIApplication.value(forKey: "sharedApplication") as? UIApplication,
+              app.supportsMultipleScenes else {
+            throw XCTSkip("Multiple UIWindowScenes require an iPadOS simulator.")
+        }
+
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = nil
+
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected primary window to be attached to a UIWindowScene")
+            return
+        }
+
+        let tracker = MPAutoScreenTracker()
+        let idManager = MPScreenViewIdManager(autoTrackingEnabled: true)
+        var emitted: [EmittedHostedScreen] = []
+        var onEmit: (() -> Void)?
+        tracker.configureCallbacks(emitResolved: { name, _, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedHostedScreen(
+                    name: name,
+                    screenViewId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+            onEmit?()
+        })
+        tracker.setEnabled(true, installSwizzles: true)
+        defer { tracker.setEnabled(false, installSwizzles: false) }
+
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "first scene home appear")
+        XCTAssertEqual(emitted.map(\.name), ["RealWindowHomeViewController"])
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === scene1)
+        let firstHomeId = emitted.last?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstHomeId)
+
+        let existingSessionIDs = Set(app.connectedScenes.map { $0.session.persistentIdentifier })
+        var openedScene: UIWindowScene?
+        var openedSessionID: String?
+        var secondWindow: UIWindow?
+        let secondVC = RealWindowSecondSceneViewController()
+        let activateExp = expectation(description: "second UIWindowScene activates")
+        var didActivate = false
+        let connectObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.willConnectNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard openedSessionID == nil,
+                  let candidate = note.object as? UIWindowScene,
+                  !existingSessionIDs.contains(candidate.session.persistentIdentifier) else {
+                return
+            }
+            openedScene = candidate
+            openedSessionID = candidate.session.persistentIdentifier
+            let window = UIWindow(windowScene: candidate)
+            window.frame = candidate.coordinateSpace.bounds
+            window.rootViewController = secondVC
+            window.makeKeyAndVisible()
+            window.layoutIfNeeded()
+            secondWindow = window
+        }
+        let activateObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.didActivateNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            guard !didActivate,
+                  let candidate = note.object as? UIWindowScene,
+                  let expectedSessionID = openedSessionID,
+                  candidate.session.persistentIdentifier == expectedSessionID,
+                  candidate === openedScene else {
+                return
+            }
+            didActivate = true
+            activateExp.fulfill()
+        }
+        defer {
+            NotificationCenter.default.removeObserver(connectObserver)
+            NotificationCenter.default.removeObserver(activateObserver)
+        }
+
+        if #available(iOS 17.0, *) {
+            let request = UISceneSessionActivationRequest()
+            app.activateSceneSession(for: request) { error in
+                XCTFail("Failed to activate second scene session: \(error)")
+            }
+        } else {
+            app.requestSceneSessionActivation(nil, userActivity: nil, options: nil) { error in
+                XCTFail("Failed to activate second scene session: \(error)")
+            }
+        }
+
+        wait(for: [activateExp], timeout: 5.0)
+        guard let scene2 = openedScene,
+              let window2 = secondWindow,
+              let expectedSessionID = openedSessionID,
+              scene2.session.persistentIdentifier == expectedSessionID else {
+            XCTFail("Expected a second UIWindowScene matching the requested session")
+            return
+        }
+        XCTAssertFalse(scene2 === scene1)
+        defer {
+            teardownWindow(window2)
+            if app.connectedScenes.contains(scene2) {
+                app.requestSceneSessionDestruction(scene2.session, options: nil, errorHandler: nil)
+            }
+        }
+
+        drainMainQueue(description: "second scene activation settle")
+        let disconnectExp = expectation(description: "second UIWindowScene disconnects")
+        var didDisconnect = false
+        let disconnectObserver = NotificationCenter.default.addObserver(
+            forName: UIScene.didDisconnectNotification,
+            object: scene2,
+            queue: .main
+        ) { _ in
+            guard !didDisconnect else { return }
+            didDisconnect = true
+            disconnectExp.fulfill()
+        }
+        defer { NotificationCenter.default.removeObserver(disconnectObserver) }
+
+        if scene1.activationState == .foregroundActive && scene2.activationState == .foregroundActive {
+            tracker.handleViewDidAppear(secondVC)
+            drainMainQueue(description: "split-view dual active scenes decline emission")
+            XCTAssertEqual(emitted.map(\.name), ["RealWindowHomeViewController"])
+
+            app.requestSceneSessionDestruction(scene2.session, options: nil) { error in
+                XCTFail("Failed to destroy second scene session: \(error)")
+            }
+            wait(for: [disconnectExp], timeout: 5.0)
+            drainMainQueue(description: "post-disconnect settle without duplicate")
+            XCTAssertEqual(emitted.map(\.name), ["RealWindowHomeViewController"])
+            XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstHomeId)
+            return
+        }
+
+        XCTAssertEqual(
+            emitted.map(\.name),
+            ["RealWindowHomeViewController", "RealWindowSecondSceneViewController"]
+        )
+        XCTAssertTrue(emitted.last?.controller === secondVC)
+        XCTAssertTrue(emitted.last?.scene === scene2)
+        let secondSceneId = emitted.last?.screenViewId
+        XCTAssertNotNil(secondSceneId)
+        XCTAssertNotEqual(secondSceneId, firstHomeId)
+
+        let relogExp = expectation(description: "underlying first scene re-logs on second scene close")
+        var didRelog = false
+        onEmit = {
+            if !didRelog && emitted.count >= 3 {
+                didRelog = true
+                relogExp.fulfill()
+            }
+        }
+
+        app.requestSceneSessionDestruction(scene2.session, options: nil) { error in
+            XCTFail("Failed to destroy second scene session: \(error)")
+        }
+
+        wait(for: [disconnectExp, relogExp], timeout: 5.0)
+        onEmit = nil
+        drainMainQueue(description: "post-disconnect settle")
+
+        XCTAssertEqual(
+            emitted.map(\.name),
+            [
+                "RealWindowHomeViewController",
+                "RealWindowSecondSceneViewController",
+                "RealWindowHomeViewController"
+            ]
+        )
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === scene1)
+        let returnedHomeId = emitted.last?.screenViewId
+        XCTAssertNotNil(returnedHomeId)
+        XCTAssertNotEqual(returnedHomeId, firstHomeId)
+        XCTAssertNotEqual(returnedHomeId, secondSceneId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), returnedHomeId)
+
+        NotificationCenter.default.post(name: UIScene.didActivateNotification, object: scene1)
+        drainMainQueue(description: "no duplicate after return")
+        XCTAssertEqual(emitted.count, 3)
+#endif
+    }
+
+    func testClosingSecondSceneRelogsUnderlyingScreenAndMatchesPlacementId() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+        XCTAssertNil(window2.windowScene)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: scene1,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedHostedScreen] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedHostedScreen(
+                    name: name,
+                    screenViewId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.map(\.name), ["RealWindowHomeViewController"])
+        XCTAssertTrue(emitted.last?.scene === scene1)
+        let firstHomeId = emitted.last?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstHomeId)
+
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(
+            emitted.map(\.name),
+            ["RealWindowHomeViewController", "RealWindowSecondSceneViewController"]
+        )
+        XCTAssertNil(emitted.last?.scene)
+        let secondId = emitted.last?.screenViewId
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(secondId, firstHomeId)
+
+        tracker.handleSceneDidActivate(
+            Notification(name: UIScene.didActivateNotification, object: scene1)
+        )
+        drainMainQueue(description: "scene1 reactivates after second scene")
+
+        XCTAssertEqual(
+            emitted.map(\.name),
+            [
+                "RealWindowHomeViewController",
+                "RealWindowSecondSceneViewController",
+                "RealWindowHomeViewController"
+            ]
+        )
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === scene1)
+        let returnedHomeId = emitted.last?.screenViewId
+        XCTAssertNotNil(returnedHomeId)
+        XCTAssertNotEqual(returnedHomeId, firstHomeId)
+        XCTAssertNotEqual(returnedHomeId, secondId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), returnedHomeId)
+
+        tracker.handleSceneDidActivate(
+            Notification(name: UIScene.didActivateNotification, object: scene1)
+        )
+        drainMainQueue(description: "scene1 deduplicates after re-log")
+        XCTAssertEqual(emitted.count, 3)
+    }
+
+    func testReturningToSceneWithSwiftUIClaimAfterSecondSceneEmissionRestoresClaimNameAndId() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+        XCTAssertNil(window2.windowScene)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: scene1,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedHostedScreen] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedHostedScreen(
+                    name: name,
+                    screenViewId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let claimToken = tracker.claimSwiftUIScreenRaw(
+            name: "HomeClaim",
+            claimId: "home-claim-id",
+            attributes: ["tab": "main"],
+            controller: home,
+            scene: scene1
+        )
+        tracker.commitSwiftUIScreenClaim(token: claimToken, controller: home, scene: scene1)
+        let firstClaimId = idManager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: MPScreenViewIdManager.snapshot(for: home, scene: scene1, autoTrackingEnabled: true)
+        )
+        XCTAssertNotNil(firstClaimId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstClaimId)
+
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted.map(\.name), ["RealWindowSecondSceneViewController"])
+        let secondId = emitted.last?.screenViewId
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(secondId, firstClaimId)
+
+        tracker.handleSceneDidActivate(
+            Notification(name: UIScene.didActivateNotification, object: scene1)
+        )
+        drainMainQueue(description: "scene1 restores suspended SwiftUI claim")
+
+        XCTAssertEqual(
+            emitted.map(\.name),
+            ["RealWindowSecondSceneViewController", "HomeClaim"]
+        )
+        XCTAssertTrue(emitted.last?.controller === home)
+        XCTAssertTrue(emitted.last?.scene === scene1)
+        let restoredClaimId = emitted.last?.screenViewId
+        XCTAssertNotNil(restoredClaimId)
+        XCTAssertNotEqual(restoredClaimId, firstClaimId)
+        XCTAssertNotEqual(restoredClaimId, secondId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), restoredClaimId)
+
+        tracker.handleSceneDidActivate(
+            Notification(name: UIScene.didActivateNotification, object: scene1)
+        )
+        drainMainQueue(description: "scene1 does not duplicate restored claim")
+        XCTAssertEqual(emitted.count, 2)
+    }
+
+    func testSceneDisconnectCleansUpStateAndBackgroundDoesNotDuplicateActiveScene() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        tracker.handleSceneDidEnterBackground(
+            Notification(name: UIScene.didEnterBackgroundNotification, object: scene1)
+        )
+        drainMainQueue(description: "backgrounding sole scene does not double-log")
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        tracker.handleSceneDidDisconnect(
+            Notification(name: UIScene.didDisconnectNotification, object: scene1)
+        )
+        drainMainQueue(description: "disconnect clears scene state")
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(
+            emitted,
+            ["RealWindowHomeViewController", "RealWindowHomeViewController"]
+        )
+    }
+
+    func testBackgroundingOtherSceneSettlesSurvivingActiveSceneOnce() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        let idManager = MPScreenViewIdManager(autoTrackingEnabled: true)
+        var emitted: [EmittedHostedScreen] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedHostedScreen(
+                    name: name,
+                    screenViewId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        let firstHomeId = emitted.last?.screenViewId
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted.count, 2)
+
+        let departingScene = DepartingWindowSceneStub()
+        tracker.handleSceneDidEnterBackground(
+            Notification(name: UIScene.didEnterBackgroundNotification, object: departingScene)
+        )
+        drainMainQueue(description: "surviving active scene settles once")
+        XCTAssertEqual(
+            emitted.map(\.name),
+            [
+                "RealWindowHomeViewController",
+                "RealWindowSecondSceneViewController",
+                "RealWindowHomeViewController"
+            ]
+        )
+        let returnedId = emitted.last?.screenViewId
+        XCTAssertNotNil(returnedId)
+        XCTAssertNotEqual(returnedId, firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), returnedId)
+
+        tracker.handleSceneDidEnterBackground(
+            Notification(name: UIScene.didEnterBackgroundNotification, object: departingScene)
+        )
+        drainMainQueue(description: "surviving active scene deduplicates")
+        XCTAssertEqual(emitted.count, 3)
+    }
+
+    func testReturningToSceneWithSettledSwiftUIClaimRestoresClaimAndPreservesCallerScreenViewId() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        let idManager = MPScreenViewIdManager(autoTrackingEnabled: true)
+        var emitted: [EmittedHostedScreen] = []
+        var emittedAttrs: [[String: Any]] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let callerId = attrs["screen_view_id"] as? String
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: callerId,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedHostedScreen(
+                    name: name,
+                    screenViewId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            emittedAttrs.append(attrs)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let callerVisitId = "caller-visit-id-1"
+        let claimToken = tracker.claimSwiftUIScreenRaw(
+            name: "HomeClaim",
+            claimId: "home-claim-id",
+            attributes: ["screen_view_id": callerVisitId, "tab": "main"],
+            controller: home,
+            scene: scene1
+        )
+        let firstId = idManager.mintOrAdoptScreenViewId(
+            callerId: callerVisitId,
+            optOut: false,
+            snapshot: MPScreenViewIdManager.snapshot(for: home, scene: scene1, autoTrackingEnabled: true)
+        )
+        XCTAssertEqual(firstId, callerVisitId)
+        tracker.commitSwiftUIScreenClaim(token: claimToken, controller: home, scene: scene1)
+
+        // Settle the pending claim so only the committed claim remains before switching scenes.
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 0)
+
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted.map(\.name), ["RealWindowSecondSceneViewController"])
+
+        tracker.handleSceneDidActivate(
+            Notification(name: UIScene.didActivateNotification, object: scene1)
+        )
+        drainMainQueue(description: "scene1 restores committed claim from suspended list")
+
+        XCTAssertEqual(emitted.map(\.name), ["RealWindowSecondSceneViewController", "HomeClaim"])
+        XCTAssertEqual(emittedAttrs.last?["screen_view_id"] as? String, callerVisitId)
+        XCTAssertEqual(emittedAttrs.last?["tab"] as? String, "main")
+        let restoredId = emitted.last?.screenViewId
+        XCTAssertEqual(restoredId, callerVisitId)
+        XCTAssertEqual(
+            idManager.resolvePlacementScreenViewId(callerId: callerVisitId, optOut: false),
+            restoredId
+        )
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), restoredId)
+    }
+
+    func testRejectedAutomaticEmissionAndLateCompletionProtectPeerScene() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let detail = RealWindowSheetDetailViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        var emitted: [String] = []
+        var mode = "accept"
+        var delayedCompletion: ((Bool) -> Void)?
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            if mode == "reject" {
+                completion(false)
+            } else if mode == "delay" {
+                delayedCompletion = completion
+            } else {
+                completion(true)
+            }
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        mode = "reject"
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController", "RealWindowSecondSceneViewController"])
+
+        mode = "accept"
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 2, "Rejected emission on B must not invalidate A")
+
+        mode = "delay"
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertNotNil(delayedCompletion)
+
+        mode = "accept"
+        window1.rootViewController = detail
+        window1.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: detail, scene: scene1)
+        XCTAssertEqual(emitted.last, "RealWindowSheetDetailViewController")
+        let countBeforeLateCompletion = emitted.count
+
+        delayedCompletion?(true)
+        tracker.evaluateVisibleScreenNow(root: detail, scene: scene1)
+        XCTAssertEqual(
+            emitted.count,
+            countBeforeLateCompletion,
+            "Late completion from older peer emission must not invalidate newer scene state"
+        )
+    }
+
+    func testSwiftUIClaimRollbackSmallChildAndCoveredModal() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        // 1. Rolled-back SwiftUI claim on B must not invalidate A.
+        let rolledBackToken = tracker.claimSwiftUIScreenRaw(
+            name: "FailedClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: secondVC,
+            scene: nil
+        )
+        tracker.rollbackSwiftUIScreenClaim(token: rolledBackToken, controller: secondVC, scene: nil)
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        // 2. Small embedded SwiftUI child commit on B must invalidate A.
+        let smallChild = RealWindowSheetDetailViewController()
+        secondVC.addChild(smallChild)
+        smallChild.view.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        secondVC.view.addSubview(smallChild.view)
+        smallChild.didMove(toParent: secondVC)
+        window2.layoutIfNeeded()
+
+        let smallToken = tracker.claimSwiftUIScreenRaw(
+            name: "SmallEmbeddedClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: smallChild,
+            scene: nil
+        )
+        tracker.commitSwiftUIScreenClaim(token: smallToken, controller: smallChild, scene: nil)
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController", "RealWindowHomeViewController"])
+
+        // 3. Modal-covered SwiftUI claim commit on B must invalidate A while preserving local suspension.
+        let modal = RealWindowSheetViewController()
+        modal.modalPresentationStyle = .fullScreen
+        let presentExp = expectation(description: "present modal on window2")
+        secondVC.present(modal, animated: false) { presentExp.fulfill() }
+        wait(for: [presentExp], timeout: 2.0)
+        defer { secondVC.dismiss(animated: false) }
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        let countBeforeCoveredClaim = emitted.count
+        let coveredToken = tracker.claimSwiftUIScreenRaw(
+            name: "CoveredClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: secondVC,
+            scene: nil
+        )
+        tracker.commitSwiftUIScreenClaim(token: coveredToken, controller: secondVC, scene: nil)
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, countBeforeCoveredClaim + 1)
+        XCTAssertEqual(emitted.last, "RealWindowHomeViewController")
+    }
+
+    func testReturningToSceneWithNamedSwiftUISheetReplaysSheet() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        let sheet: UIViewController
+        #if canImport(SwiftUI)
+        sheet = UIHostingController(rootView: AnyView(EmptyView()))
+        #else
+        sheet = RealWindowSheetViewController()
+        #endif
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overCurrentContext
+        #endif
+        let presentExp = expectation(description: "present sheet over home")
+        home.present(sheet, animated: false) { presentExp.fulfill() }
+        wait(for: [presentExp], timeout: 2.0)
+        defer { home.dismiss(animated: false) }
+
+        let sheetToken = tracker.claimSwiftUIScreenRaw(
+            name: "NamedSheet",
+            claimId: "sheet-1",
+            attributes: nil,
+            controller: sheet,
+            scene: scene1
+        )
+        tracker.commitSwiftUIScreenClaim(token: sheetToken, controller: sheet, scene: scene1)
+
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController", "RealWindowSecondSceneViewController"])
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(
+            emitted,
+            ["RealWindowHomeViewController", "RealWindowSecondSceneViewController", "NamedSheet"]
+        )
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 3, "Replayed sheet must deduplicate until dismissed")
+    }
+
+    #if canImport(SwiftUI)
+    func testReturningToSceneWithAnyViewErasedRootRestoresPendingClaim() {
+        let tracker = MPAutoScreenTracker()
+        let erasedRoot = UIHostingController(rootView: AnyView(EmptyView()))
+        let window1 = makeTestWindow(rootViewController: erasedRoot)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let claimToken = tracker.claimSwiftUIScreenRaw(
+            name: "ErasedRootClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: erasedRoot,
+            scene: scene1
+        )
+        tracker.commitSwiftUIScreenClaim(token: claimToken, controller: erasedRoot, scene: scene1)
+
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted, ["RealWindowSecondSceneViewController"])
+
+        tracker.evaluateVisibleScreenNow(root: erasedRoot, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowSecondSceneViewController", "ErasedRootClaim"])
+    }
+    #endif
+
+    func testDeferredContainerRollbackAndNavigationPushBoundary() {
+        let tracker = MPAutoScreenTracker()
+        let container = RealWindowCustomContainerViewController()
+        let child1 = RealWindowHomeViewController()
+        let child2 = RealWindowSheetDetailViewController()
+        let window1 = makeTestWindow(rootViewController: container)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        var emitted: [String] = []
+        var rejectNext = false
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            if rejectNext {
+                rejectNext = false
+                completion(false)
+            } else {
+                completion(true)
+            }
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // Claim on container before adding child so suppression target is deferred.
+        let containerToken = tracker.claimSwiftUIScreenRaw(
+            name: "ContainerClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: container,
+            scene: scene1
+        )
+        tracker.commitSwiftUIScreenClaim(token: containerToken, controller: container, scene: scene1)
+        container.setChild(child1)
+
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted, ["RealWindowSecondSceneViewController"])
+
+        // Reject first restoration, then swap visible child and retry.
+        rejectNext = true
+        tracker.evaluateVisibleScreenNow(root: container, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowSecondSceneViewController", "ContainerClaim"])
+
+        container.setChild(child2)
+        tracker.evaluateVisibleScreenNow(root: container, scene: scene1)
+        XCTAssertEqual(
+            emitted,
+            ["RealWindowSecondSceneViewController", "ContainerClaim", "ContainerClaim"],
+            "Deferred flag must survive rollback so retry still restores ContainerClaim over child2"
+        )
+
+        // Deferred claim owned by a UINavigationController must not restore over a pushed screen.
+        let nav = UINavigationController()
+        window1.rootViewController = nav
+        window1.layoutIfNeeded()
+
+        let navToken = tracker.claimSwiftUIScreenRaw(
+            name: "NavRootClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: nav,
+            scene: scene1
+        )
+        tracker.commitSwiftUIScreenClaim(token: navToken, controller: nav, scene: scene1)
+
+        let navRoot = RealWindowHomeViewController()
+        let pushed = RealWindowSheetDetailViewController()
+        nav.setViewControllers([navRoot, pushed], animated: false)
+        window1.layoutIfNeeded()
+
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: scene1)
+        XCTAssertEqual(emitted.last, "RealWindowSheetDetailViewController")
+    }
+
+    func testBackgroundCompletionsInvalidatePeerSceneOnMainThread() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    home,
+                    scene: scene1,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedHostedScreen] = []
+        var pendingCompletion: ((Bool) -> Void)?
+        var captureNext = false
+        tracker.configureCallbacks(emitResolved: { name, _, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedHostedScreen(
+                    name: name,
+                    screenViewId: mintedId,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            if captureNext {
+                captureNext = false
+                pendingCompletion = completion
+            } else {
+                completion(true)
+            }
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // 1. Automatic emission: A settles once while B's completion is held, then B succeeds off-main.
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.map(\.name), ["RealWindowHomeViewController"])
+        let firstHomeId = emitted.last?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstHomeId)
+
+        captureNext = true
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted.map(\.name), ["RealWindowHomeViewController", "RealWindowSecondSceneViewController"])
+        let secondId = emitted.last?.screenViewId
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(secondId, firstHomeId)
+        guard let autoCompletion = pendingCompletion else {
+            XCTFail("Expected captured automatic emission completion")
+            return
+        }
+        pendingCompletion = nil
+
+        // Close B and let A settle once before B's completion reaches the main queue.
+        window2.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 2, "Return is suppressed while peer emission is still in flight")
+
+        let autoDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            autoCompletion(true)
+            autoDone.signal()
+        }
+        XCTAssertEqual(autoDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(emitted.count, 2, "Automatic completion must not invalidate or replay off the main thread")
+
+        // Drain main queue for completion hop and scheduled survivor settle; no second test-driven evaluation.
+        drainMainQueue(description: "automatic completion runs on main thread")
+        drainMainQueue(description: "suppressed survivor settles once after automatic completion")
+        XCTAssertEqual(emitted.map(\.name), [
+            "RealWindowHomeViewController",
+            "RealWindowSecondSceneViewController",
+            "RealWindowHomeViewController"
+        ])
+        let returnedHomeId = emitted.last?.screenViewId
+        XCTAssertNotNil(returnedHomeId)
+        XCTAssertNotEqual(returnedHomeId, firstHomeId)
+        XCTAssertNotEqual(returnedHomeId, secondId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), returnedHomeId)
+
+        // 2. Explicit SwiftUI claim commit: A settles once after B closes and before B's claim commits.
+        window2.isHidden = false
+        let claimToken = tracker.claimSwiftUIScreenRaw(
+            name: "BackgroundCommitClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: secondVC,
+            scene: nil
+        )
+        window2.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 3, "Return is suppressed while peer SwiftUI claim is uncommitted")
+
+        let commitDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            tracker.commitSwiftUIScreenClaim(token: claimToken, controller: nil, scene: nil)
+            commitDone.signal()
+        }
+        XCTAssertEqual(commitDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(emitted.count, 3, "Claim commit must not invalidate or replay off the main thread")
+
+        drainMainQueue(description: "claim commit runs on main thread")
+        drainMainQueue(description: "suppressed survivor settles once after claim commit")
+        XCTAssertEqual(emitted.map(\.name), [
+            "RealWindowHomeViewController",
+            "RealWindowSecondSceneViewController",
+            "RealWindowHomeViewController",
+            "RealWindowHomeViewController"
+        ])
+        let postCommitHomeId = emitted.last?.screenViewId
+        XCTAssertNotNil(postCommitHomeId)
+        XCTAssertNotEqual(postCommitHomeId, returnedHomeId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), postCommitHomeId)
+
+        // 3. Explicit SwiftUI claim rollback: A settles once before rollback and stays deduplicated.
+        window2.isHidden = false
+        let rollbackToken = tracker.claimSwiftUIScreenRaw(
+            name: "BackgroundRollbackClaim",
+            claimId: nil,
+            attributes: nil,
+            controller: secondVC,
+            scene: nil
+        )
+        window2.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 4)
+
+        let rollbackDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            tracker.rollbackSwiftUIScreenClaim(token: rollbackToken, controller: nil, scene: nil)
+            rollbackDone.signal()
+        }
+        XCTAssertEqual(rollbackDone.wait(timeout: .now() + 5), .success)
+
+        drainMainQueue(description: "claim rollback runs on main thread")
+        drainMainQueue(description: "claim rollback leaves survivor deduplicated")
+        XCTAssertEqual(emitted.count, 4, "Rolled-back peer claim must leave surviving scene deduplicated")
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), postCommitHomeId)
+    }
+
+    func testSmallChildPendingClaimPreservesSuppressedReturnUntilCommit() {
+        let tracker = MPAutoScreenTracker()
+        let home = RealWindowHomeViewController()
+        let window1 = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window1) }
+        guard let scene1 = window1.windowScene else {
+            XCTFail("Expected hosted window1 to have a UIWindowScene")
+            return
+        }
+
+        let smallChild = RealWindowSheetDetailViewController()
+        home.addChild(smallChild)
+        smallChild.view.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        home.view.addSubview(smallChild.view)
+        smallChild.didMove(toParent: home)
+        window1.layoutIfNeeded()
+
+        let secondVC = RealWindowSecondSceneViewController()
+        let window2 = UIWindow(frame: window1.bounds)
+        window2.rootViewController = secondVC
+        window2.isHidden = false
+        window2.layoutIfNeeded()
+        defer { teardownWindow(window2) }
+
+        var emitted: [String] = []
+        var pendingCompletion: ((Bool) -> Void)?
+        var captureNext = false
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            if captureNext {
+                captureNext = false
+                pendingCompletion = completion
+            } else {
+                completion(true)
+            }
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // 1. Hold B's callback, settle A, start a small child claim in A, complete B, then roll back the child.
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        captureNext = true
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController", "RealWindowSecondSceneViewController"])
+        guard let firstCompletion = pendingCompletion else {
+            XCTFail("Expected captured completion for second scene")
+            return
+        }
+        pendingCompletion = nil
+
+        window2.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 2)
+
+        let rolledBackChildToken = tracker.claimSwiftUIScreenRaw(
+            name: "PendingSmallChildRollback",
+            claimId: nil,
+            attributes: nil,
+            controller: smallChild,
+            scene: scene1
+        )
+        firstCompletion(true)
+        drainMainQueue(description: "peer completion waits while small child claim is pending")
+        XCTAssertEqual(emitted.count, 2)
+        tracker.rollbackSwiftUIScreenClaim(token: rolledBackChildToken, controller: smallChild, scene: scene1)
+
+        drainMainQueue(description: "suppressed return replays after peer completes and small child rolls back")
+        XCTAssertEqual(emitted, [
+            "RealWindowHomeViewController",
+            "RealWindowSecondSceneViewController",
+            "RealWindowHomeViewController"
+        ])
+
+        // 2. When B completes before the small child commits (serial message queue order), B must not replay A.
+        window2.isHidden = false
+        captureNext = true
+        tracker.evaluateVisibleScreenNow(root: secondVC, scene: nil)
+        XCTAssertEqual(emitted.count, 4)
+        guard let secondCompletion = pendingCompletion else {
+            XCTFail("Expected captured completion for second scene")
+            return
+        }
+        pendingCompletion = nil
+
+        window2.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: home, scene: scene1)
+        XCTAssertEqual(emitted.count, 4)
+
+        let committedChildToken = tracker.claimSwiftUIScreenRaw(
+            name: "PendingSmallChildCommit",
+            claimId: nil,
+            attributes: nil,
+            controller: smallChild,
+            scene: scene1
+        )
+        secondCompletion(true)
+        drainMainQueue(description: "peer completion does not settle while small child claim is pending")
+        XCTAssertEqual(emitted.count, 4)
+        tracker.commitSwiftUIScreenClaim(token: committedChildToken, controller: smallChild, scene: scene1)
+
+        drainMainQueue(description: "committed small child drops suppressed return after earlier peer completion")
+        XCTAssertEqual(emitted.count, 4)
     }
 }

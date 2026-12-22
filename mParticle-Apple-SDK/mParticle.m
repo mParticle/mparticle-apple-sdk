@@ -1211,7 +1211,9 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
                         controller:controller
                              scene:scene
                         completion:^(BOOL succeeded) {
-        if (!succeeded) {
+        if (succeeded) {
+            [[MPAutoScreenTracker shared] commitSwiftUIScreenClaimWithToken:claimToken controller:nil scene:nil];
+        } else {
             [[MPAutoScreenTracker shared] rollbackSwiftUIScreenClaimWithToken:claimToken controller:nil scene:nil];
         }
     }];
