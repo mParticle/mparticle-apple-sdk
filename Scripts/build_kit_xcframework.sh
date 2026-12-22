@@ -488,6 +488,7 @@ archive_slice() {
 		-scheme "${KIT_SCHEME}" \
 		-destination "${platform}" \
 		-archivePath "${archive_path}" \
+		-packageAuthorizationProvider netrc \
 		"${BUILD_SETTINGS[@]}" \
 		MPARTICLE_DEPENDENCY_FRAMEWORK_PATHS="${search_paths[*]}"
 
@@ -662,6 +663,7 @@ archive_package_slices() {
 			-destination "${destination}" \
 			-archivePath "${archive_path}" \
 			-derivedDataPath "${BUILD_DIR}/DerivedData" \
+			-packageAuthorizationProvider netrc \
 			"${BUILD_SETTINGS[@]}" \
 			${kit_settings[@]+"${kit_settings[@]}"} \
 			'INSTALL_PATH=$(LOCAL_LIBRARY_DIR)/Frameworks' \
