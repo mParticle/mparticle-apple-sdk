@@ -393,12 +393,16 @@ final class MPScreenModifierTests: XCTestCase {
             where key.contains("mp_auto_screen_manual_latch_version") {
             UserDefaults.standard.removeObject(forKey: key)
         }
-        if let stateMachine = MParticle.sharedInstance().value(forKey: "stateMachine") as? NSObject {
-            let selector = NSSelectorFromString("mp_resetManualScreenLoggingLatch")
-            if stateMachine.responds(to: selector) {
-                stateMachine.perform(selector)
-            }
+        guard let stateMachine = MParticle.sharedInstance().value(forKey: "stateMachine") as? NSObject else {
+            XCTFail("Expected stateMachine on MParticle.sharedInstance()")
+            return
         }
+        let selector = NSSelectorFromString("mp_resetManualScreenLoggingLatch")
+        guard stateMachine.responds(to: selector) else {
+            XCTFail("MPScreenModifierTests requires a DEBUG build so mp_resetManualScreenLoggingLatch is available")
+            return
+        }
+        stateMachine.perform(selector)
     }
 
     private func enableCorePipeline(autoTracking: Bool) -> MPTestBackendRecorder {
@@ -697,6 +701,70 @@ final class MPScreenModifierTests: XCTestCase {
         XCTAssertEqual(resolvePlacementScreenViewId(), secondHomeId)
     }
 
+    func testBareHostingControllerSheetDismissalReemitsPresenterClaimAndMatchesPlacementId() {
+        let recorder = enableCorePipeline(autoTracking: true)
+        let model = MPScreenTestModel()
+        #if !os(tvOS)
+        let (window, _) = host(MPFallbackSheetTestView(model: model))
+        #else
+        let (window, hostController) = host(MPFallbackSheetTestView(model: model))
+        #endif
+        waitForEvents(recorder, count: 1, timeout: 3.0)
+
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
+        XCTAssertEqual(recorder.events.first?.isAutoPageView, false)
+        let firstHomeId = recorder.events.first?.screenViewId
+        XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstHomeId)
+
+        #if !os(tvOS)
+        model.showSheet = true
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        #else
+        let sheetController = UIHostingController(rootView: Text("Sheet").mpScreen("SUISheet"))
+        sheetController.modalPresentationStyle = .overFullScreen
+        let presentExp = expectation(description: "present overFullScreen sheet on tvOS")
+        hostController.present(sheetController, animated: false) {
+            presentExp.fulfill()
+        }
+        wait(for: [presentExp], timeout: 3.0)
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        #endif
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
+        let sheetId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(sheetId)
+        XCTAssertNotEqual(sheetId, firstHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), sheetId)
+
+        #if !os(tvOS)
+        model.showSheet = false
+        waitForEvents(recorder, count: 3, timeout: 3.0)
+        #else
+        let dismissExp = expectation(description: "dismiss overFullScreen sheet on tvOS")
+        sheetController.dismiss(animated: false) {
+            dismissExp.fulfill()
+        }
+        wait(for: [dismissExp], timeout: 3.0)
+        waitForEvents(recorder, count: 3, timeout: 3.0)
+        #endif
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome"])
+        XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
+        XCTAssertEqual(recorder.events.last?.attributes?["section"] as? String, "home")
+        let secondHomeId = recorder.events.last?.screenViewId
+        XCTAssertNotNil(secondHomeId)
+        XCTAssertNotEqual(secondHomeId, firstHomeId)
+        XCTAssertNotEqual(secondHomeId, sheetId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), secondHomeId)
+
+        if let scene = window.windowScene {
+            NotificationCenter.default.post(name: UIScene.didActivateNotification, object: scene)
+        }
+        NotificationCenter.default.post(name: UIWindow.didBecomeKeyNotification, object: window)
+        pumpRunLoop(0.55)
+        XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome"])
+        XCTAssertEqual(resolvePlacementScreenViewId(), secondHomeId)
+    }
+
     func testFullScreenCoverDismissalReemitsPresenterClaimAndMatchesPlacementId() {
         let recorder = enableCorePipeline(autoTracking: true)
         let model = MPScreenTestModel()
@@ -851,18 +919,35 @@ final class MPScreenModifierTests: XCTestCase {
         let recorder = enableCorePipeline(autoTracking: true)
         let model = MPScreenTestModel()
         model.itemId = "v1"
+        #if !os(tvOS)
         _ = hostInTabNav(MPIdChangeBehindSheetTestView(model: model))
+        #else
+        let (_, hostController) = hostInTabNav(MPIdChangeBehindSheetTestView(model: model))
+        #endif
         waitForEvents(recorder, count: 1, timeout: 3.0)
         XCTAssertEqual(recorder.events.map(\.name), ["SUIHome"])
         XCTAssertEqual(recorder.events.last?.attributes?["item"] as? String, "v1")
         let firstHomeId = recorder.events.last?.screenViewId
         XCTAssertNotNil(firstHomeId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), firstHomeId)
 
+        #if !os(tvOS)
         model.showSheet = true
         waitForEvents(recorder, count: 2, timeout: 3.0)
+        #else
+        let sheetController = UIHostingController(rootView: Text("Sheet").mpScreen("SUISheet"))
+        sheetController.modalPresentationStyle = .overFullScreen
+        let presentExp = expectation(description: "present overFullScreen sheet on tvOS")
+        hostController.present(sheetController, animated: false) {
+            presentExp.fulfill()
+        }
+        wait(for: [presentExp], timeout: 3.0)
+        waitForEvents(recorder, count: 2, timeout: 3.0)
+        #endif
         XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet"])
         let sheetId = recorder.events.last?.screenViewId
         XCTAssertNotNil(sheetId)
+        XCTAssertEqual(resolvePlacementScreenViewId(), sheetId)
 
         model.itemId = "v2"
         waitForEvents(recorder, count: 3, timeout: 3.0)
@@ -870,9 +955,30 @@ final class MPScreenModifierTests: XCTestCase {
         XCTAssertEqual(recorder.events.last?.attributes?["item"] as? String, "v2")
         let midSheetHomeId = recorder.events.last?.screenViewId
         XCTAssertNotNil(midSheetHomeId)
+        XCTAssertNotEqual(midSheetHomeId, firstHomeId)
+        XCTAssertNotEqual(midSheetHomeId, sheetId)
 
+        let midSheetPlacementId = resolvePlacementScreenViewId()
+        XCTAssertNotNil(midSheetPlacementId)
+        XCTAssertNotEqual(midSheetPlacementId, firstHomeId)
+        XCTAssertNotEqual(midSheetPlacementId, sheetId)
+        #if !os(tvOS)
+        XCTAssertEqual(midSheetPlacementId, midSheetHomeId)
+        #else
+        XCTAssertNotEqual(midSheetPlacementId, midSheetHomeId)
+        #endif
+
+        #if !os(tvOS)
         model.showSheet = false
         waitForEvents(recorder, count: 4, timeout: 3.0)
+        #else
+        let dismissExp = expectation(description: "dismiss overFullScreen sheet on tvOS")
+        sheetController.dismiss(animated: false) {
+            dismissExp.fulfill()
+        }
+        wait(for: [dismissExp], timeout: 3.0)
+        waitForEvents(recorder, count: 4, timeout: 3.0)
+        #endif
         XCTAssertEqual(recorder.events.map(\.name), ["SUIHome", "SUISheet", "SUIHome", "SUIHome"])
         XCTAssertEqual(recorder.events.last?.isAutoPageView, false)
         XCTAssertEqual(recorder.events.last?.attributes?["item"] as? String, "v2")
@@ -881,6 +987,7 @@ final class MPScreenModifierTests: XCTestCase {
         XCTAssertNotEqual(restoredHomeId, firstHomeId)
         XCTAssertNotEqual(restoredHomeId, sheetId)
         XCTAssertNotEqual(restoredHomeId, midSheetHomeId)
+        XCTAssertNotEqual(restoredHomeId, midSheetPlacementId)
         XCTAssertEqual(resolvePlacementScreenViewId(), restoredHomeId)
 
         pumpRunLoop(0.55)

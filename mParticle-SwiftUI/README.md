@@ -36,6 +36,10 @@ struct ProductDetailView: View {
 
 - Recomposition with the same `name` and `id` does not emit a duplicate screen view.
 - Changing `id` while the view remains visible emits a new screen visit.
+- When a presenter stays mounted behind a `.sheet` or `.fullScreenCover` (such as an iOS page
+  sheet), changing `id` logs a screen visit immediately, updates the suspended claim restored on
+  dismissal (when automatic tracking is enabled and not opted out or latched), and rebinds the
+  active screen view ID to the presenter until dismissal.
 - Foreground reactivation alone does not emit another visit.
 - Re-emitting a presenter's `.mpScreen` claim after a `.sheet` or `.fullScreenCover` dismissal
   runs only when automatic screen tracking (`AutoLogPageView`) is enabled. When it is off,

@@ -421,6 +421,7 @@ public final class MPStateMachinePRIVATE: NSObject,
         }
     }
 
+    #if DEBUG
     @objc(mp_resetManualScreenLoggingLatch)
     internal func resetManualScreenLoggingLatch() {
         userDefaults.removeMPObject(forKey: Self.manualScreenLatchVersionKey, userId: 0)
@@ -430,6 +431,7 @@ public final class MPStateMachinePRIVATE: NSObject,
         manualLatchLock.unlock()
         screenViewIdManager.setAutoTrackingEnabled(enableAutoLogPageView)
     }
+    #endif
 
     internal func setAutoScreenSkippedControllerPredicate(_ predicate: ((UIViewController) -> Bool)?) {
         screenViewIdManager.setSkippedControllerPredicate(predicate)
