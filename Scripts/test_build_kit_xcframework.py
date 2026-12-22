@@ -42,8 +42,7 @@ set -euo pipefail
 source <(sed '/^main "\\$@"$/d' "{mirror_copy}/Scripts/build_kit_xcframework.sh")
 ROOT="{mirror_copy}"
 MATRIX_JSON="{mirror_copy}/Kits/matrix.json"
-BUILD_DIR="{mirror_copy}/build/kit-xcframework/appsflyer-6"
-CONFIG_JSON="${{BUILD_DIR}}/config.json"
+init_kit_paths "$1"
 load_kit_config >/dev/null
 local_path="$(kit_field local_path)"
 KIT_SCHEME="{scheme}"
