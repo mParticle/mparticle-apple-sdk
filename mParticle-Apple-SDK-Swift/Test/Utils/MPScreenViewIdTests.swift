@@ -983,4 +983,57 @@ final class MPScreenViewIdTests: XCTestCase {
         XCTAssertNotNil(presenterId)
         XCTAssertNotEqual(presenterId, trackablePlacementId)
     }
+
+    func testExcludedScreenPlacementIdIsNotAdoptedByNextScreen() {
+        final class PresentingVC: UIViewController {
+            var stubbedPresented: UIViewController?
+            override var presentedViewController: UIViewController? { stubbedPresented }
+        }
+        final class ExcludedFullScreenVC: UIViewController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+
+        let excludedVC = UIViewController()
+        let nextVC = PresentingVC()
+        let excludedModal = ExcludedFullScreenVC()
+        excludedModal.modalPresentationStyle = .fullScreen
+        excludedModal.stubbedPresenting = nextVC
+
+        var activeController: UIViewController = excludedVC
+        let manager = MPScreenViewIdManager(
+            clock: { self.now },
+            autoTrackingEnabled: true,
+            snapshotProvider: { MPScreenSnapshot(controller: activeController, scene: nil, isOverlay: false) },
+            isSkippedController: { $0 === excludedVC || $0 === excludedModal }
+        )
+
+        let excludedPlacementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(excludedPlacementId)
+        XCTAssertEqual(manager.currentScreenViewId(), excludedPlacementId)
+        XCTAssertEqual(manager.resolvePlacementScreenViewId(optOut: false), excludedPlacementId)
+
+        now += 0.5
+        activeController = nextVC
+        let nextScreenId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(nextScreenId)
+        XCTAssertNotEqual(nextScreenId, excludedPlacementId)
+        XCTAssertEqual(manager.resolvePlacementScreenViewId(optOut: false), nextScreenId)
+
+        nextVC.stubbedPresented = excludedModal
+        activeController = excludedModal
+        let excludedModalPlacementId = manager.resolvePlacementScreenViewId(optOut: false)
+        XCTAssertNotNil(excludedModalPlacementId)
+        XCTAssertNotEqual(excludedModalPlacementId, nextScreenId)
+        XCTAssertEqual(manager.currentScreenViewId(), excludedModalPlacementId)
+
+        now += 0.5
+        nextVC.stubbedPresented = nil
+        activeController = nextVC
+        let returnedScreenId = manager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(returnedScreenId)
+        XCTAssertNotEqual(returnedScreenId, excludedModalPlacementId)
+        XCTAssertNotEqual(returnedScreenId, nextScreenId)
+        XCTAssertEqual(manager.resolvePlacementScreenViewId(optOut: false), returnedScreenId)
+    }
 }
