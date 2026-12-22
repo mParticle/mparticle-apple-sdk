@@ -506,7 +506,12 @@ public final class MPRoktKitImplementation: NSObject {
         options: RoktPlacementOptions?,
         screenViewId: String?
     ) -> MPKitExecStatus {
-        prepareAttributes(attributes, filteredUser: filteredUser, screenViewId: screenViewId) { finalAttributes, _ in
+        prepareAttributes(
+            attributes,
+            filteredUser: filteredUser,
+            screenViewId: screenViewId,
+            allowEmptyOverrides: true
+        ) { finalAttributes, _ in
             Self.logPlacementEvent(name: "selectPlacements", attributes: finalAttributes)
             let views = self.confirmedEmbeddedViews(embeddedViews)
             let placementOptions = options ?? RoktPlacementOptions(timestamp: 0)
@@ -830,6 +835,7 @@ public final class MPRoktKitImplementation: NSObject {
         filteredUser: FilteredMParticleUser,
         screenViewId: String? = nil,
         absorbLayoutIdentify: Bool = false,
+        allowEmptyOverrides: Bool = false,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
         enqueuePreparation { [weak self] generation in
@@ -838,7 +844,8 @@ public final class MPRoktKitImplementation: NSObject {
                 attributes,
                 filteredUser: filteredUser,
                 screenViewId: screenViewId,
-                absorbLayoutIdentify: absorbLayoutIdentify
+                absorbLayoutIdentify: absorbLayoutIdentify,
+                allowEmptyOverrides: allowEmptyOverrides
             ) { prepared, identified in
                 self.completePreparation(generation: generation) {
                     completion(prepared, identified)
@@ -854,12 +861,19 @@ public final class MPRoktKitImplementation: NSObject {
         filteredUser: FilteredMParticleUser,
         screenViewId: String?,
         absorbLayoutIdentify: Bool,
+        allowEmptyOverrides: Bool,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
         // Never map screen_view_id onto another profile attribute; handle exact key separately.
-        var attributesWithoutScreenViewId = attributes
-        attributesWithoutScreenViewId.removeValue(forKey: Constants.screenViewId)
-        let mapped = self.mappedAttributes(attributesWithoutScreenViewId)
+        // Exclude blank protected inputs before mapping so a mapped destination cannot clear a stored value.
+        let attributesForMapping = attributes.filter { key, value in
+            key != Constants.screenViewId &&
+                !(allowEmptyOverrides && value.isEmpty && Self.isProtectedFromEmptyOverride(key))
+        }
+        let mapped = self.mappedAttributes(
+            attributesForMapping,
+            skipBlankProtectedKeys: allowEmptyOverrides
+        )
         // Capture request-scoped screen_view_id once before async identify or filter work.
         // Match only the exact key so ordinary attributes with similar names are unaffected.
         let requestScreenViewId =
@@ -946,6 +960,14 @@ public final class MPRoktKitImplementation: NSObject {
                     $0.key != Constants.screenViewId &&
                     !$0.value.isEmpty
             }
+            let emptyCallerMapped: [String: String] = allowEmptyOverrides
+                ? mapped.filter {
+                    !Self.isProtectedFromEmptyOverride($0.key) &&
+                        !isPerCallKey($0.key) &&
+                        $0.key != Constants.screenViewId &&
+                        $0.value.isEmpty
+                }
+                : [:]
             // Filtered and sent to Rokt like the persisted attributes, but kept off the profile.
             var perCallMapped = mapped.filter {
                 isPerCallKey($0.key) && $0.key != Constants.screenViewId && !$0.value.isEmpty
@@ -1018,12 +1040,41 @@ public final class MPRoktKitImplementation: NSObject {
                 let checkedPerCall = matchesStoredCasing
                     ? perCallMapped.filter { $0.key != Constants.screenViewId }
                     : perCallMapped
+                let keptNames = Set(filteredProfile.keys.map { matchesStoredCasing ? $0.lowercased() : $0 })
+                let blockedEmptyKeys: [String]
+                if emptyCallerMapped.isEmpty {
+                    blockedEmptyKeys = []
+                } else if matchesStoredCasing {
+                    let keptEmptyNames = Set(filteredProfile.keys.map(Self.caseFoldedKey))
+                    let storedProfileKeys: Set<String>
+                    if let refreshedUser,
+                       let currentUser = self.identityClient.currentUser,
+                       currentUser.userId == refreshedUser.userId {
+                        storedProfileKeys = Set(currentUser.userAttributes.keys.map(Self.caseFoldedKey))
+                    } else {
+                        storedProfileKeys = []
+                    }
+                    blockedEmptyKeys = emptyCallerMapped.keys
+                        .filter {
+                            let folded = Self.caseFoldedKey($0)
+                            return storedProfileKeys.contains(folded) && !keptEmptyNames.contains(folded)
+                        }
+                } else {
+                    blockedEmptyKeys = self.blockedAttributeKeys(
+                        mapped: emptyCallerMapped,
+                        filteredProfile: filteredProfile,
+                        ignoringCase: false
+                    )
+                }
                 let sentMapped = persistableMapped.merging(checkedPerCall) { _, perCall in perCall }
-                for key in self.blockedAttributeKeys(
-                    mapped: sentMapped,
-                    filteredProfile: filteredProfile,
-                    ignoringCase: matchesStoredCasing
-                ) {
+                let blockedKeys = Set(
+                    self.blockedAttributeKeys(
+                        mapped: sentMapped,
+                        filteredProfile: filteredProfile,
+                        ignoringCase: matchesStoredCasing
+                    )
+                ).union(blockedEmptyKeys).sorted()
+                for key in blockedKeys {
                     self.warning("attribute \"\(key)\" not forwarded to Rokt — blocked by data filter")
                 }
 
@@ -1032,7 +1083,37 @@ public final class MPRoktKitImplementation: NSObject {
                 var stringProfile = Self.valuesAsStrings(filteredProfile).filter {
                     !isPerCallKey($0.key) && $0.key != Constants.screenViewId
                 }
-                let keptNames = Set(filteredProfile.keys.map { matchesStoredCasing ? $0.lowercased() : $0 })
+                if !emptyCallerMapped.isEmpty {
+                    if matchesStoredCasing {
+                        let emptyFoldedKeys = Set(emptyCallerMapped.keys.map(Self.caseFoldedKey))
+                        var nonEmptyValuesByFoldedKey: [String: Set<String>] = [:]
+                        for (key, value) in persistableMapped {
+                            nonEmptyValuesByFoldedKey[Self.caseFoldedKey(key), default: []].insert(value)
+                        }
+                        for (key, value) in stringProfile {
+                            let folded = Self.caseFoldedKey(key)
+                            guard emptyFoldedKeys.contains(folded) else { continue }
+                            if nonEmptyValuesByFoldedKey[folded]?.contains(value) == true {
+                                continue
+                            }
+                            stringProfile[key] = ""
+                        }
+                    } else {
+                        let allowedEmptyOverrides = emptyCallerMapped.filter { keptNames.contains($0.key) }
+                        if !allowedEmptyOverrides.isEmpty {
+                            let emptyFoldedKeys = Set(allowedEmptyOverrides.keys.map(Self.caseFoldedKey))
+                            stringProfile = stringProfile.filter { entry in
+                                let folded = Self.caseFoldedKey(entry.key)
+                                return !emptyFoldedKeys.contains(folded) ||
+                                    allowedEmptyOverrides[entry.key] != nil ||
+                                    persistableMapped[entry.key] == entry.value
+                            }
+                            for (key, value) in allowedEmptyOverrides {
+                                stringProfile[key] = value
+                            }
+                        }
+                    }
+                }
                 for (key, value) in sendablePerCall
                     where keptNames.contains(matchesStoredCasing ? key.lowercased() : key) {
                     stringProfile[key] = value
@@ -1074,7 +1155,9 @@ public final class MPRoktKitImplementation: NSObject {
                     clearedPrivacyKeys: optOutCallerKeys,
                     userID: currentFilteredUser.userId
                 )
-                let toFilter = pending.attributes.merging(perCallMapped) { _, perCall in perCall }
+                let toFilter = pending.attributes
+                    .merging(emptyCallerMapped) { _, empty in empty }
+                    .merging(perCallMapped) { _, perCall in perCall }
                 if let filteredProfile = filterUserAttributes(toFilter, currentFilteredUser) {
                     finishPreparation(filteredProfile, currentFilteredUser)
                     self.afterPendingAttributeWrites? {
@@ -1229,8 +1312,8 @@ public final class MPRoktKitImplementation: NSObject {
         willIdentify: (() -> Void)? = nil,
         completion: @escaping (MParticleUser?, Bool) -> Void
     ) {
-        let email = attributes["email"]
-        let hashedEmail = attributes[Constants.emailSHA256]
+        let email = attributes["email"].flatMap { $0.isEmpty ? nil : $0 }
+        let hashedEmail = attributes[Constants.emailSHA256].flatMap { $0.isEmpty ? nil : $0 }
         let hashedIdentity = hashedEmailIdentityType()
         let emailKey = NSNumber(value: MPIdentity.email.rawValue)
         let emailMismatch = email.map { user?.identities[emailKey] != $0 } ?? false
@@ -1313,7 +1396,10 @@ public final class MPRoktKitImplementation: NSObject {
     /// Applies the URL-encoded dashboard `placementAttributesMapping` configuration.
     ///
     /// Invalid or incomplete mapping configuration is treated as no mapping.
-    func mappedAttributes(_ attributes: [String: String]) -> [String: String] {
+    func mappedAttributes(
+        _ attributes: [String: String],
+        skipBlankProtectedKeys: Bool = false
+    ) -> [String: String] {
         guard let mappings = placementMappings(warnIfInvalid: true) else {
             return attributes
         }
@@ -1321,6 +1407,9 @@ public final class MPRoktKitImplementation: NSObject {
         var result = attributes
         for mapping in mappings {
             guard let value = result.removeValue(forKey: mapping.source) else {
+                continue
+            }
+            if skipBlankProtectedKeys && value.isEmpty && Self.isProtectedFromEmptyOverride(mapping.destination) {
                 continue
             }
             result[mapping.destination] = value
@@ -1539,6 +1628,10 @@ public final class MPRoktKitImplementation: NSObject {
         return result
     }
 
+    private static func caseFoldedKey(_ key: String) -> String {
+        key.folding(options: .caseInsensitive, locale: nil)
+    }
+
     static func canonicalPrivacyKey(_ key: String) -> String? {
         switch key.lowercased() {
         case "nofunctional":
@@ -1556,6 +1649,16 @@ public final class MPRoktKitImplementation: NSObject {
 
     static func isReservedKey(_ key: String) -> Bool {
         key.caseInsensitiveCompare(Constants.sandbox) == .orderedSame || canonicalPrivacyKey(key) != nil
+    }
+
+    private static func isProtectedFromEmptyOverride(_ key: String) -> Bool {
+        key.caseInsensitiveCompare(Constants.sandbox) == .orderedSame ||
+            key.caseInsensitiveCompare(Constants.noFunctional) == .orderedSame ||
+            key.caseInsensitiveCompare(Constants.noTargeting) == .orderedSame ||
+            key.caseInsensitiveCompare(Constants.doNotShareOrSell) == .orderedSame ||
+            key.caseInsensitiveCompare(Constants.gpcEnabled) == .orderedSame ||
+            key.caseInsensitiveCompare("email") == .orderedSame ||
+            key.caseInsensitiveCompare(Constants.emailSHA256) == .orderedSame
     }
 
     static func extractedPrivacyAttributes(_ attributes: [String: String]) -> [String: String] {

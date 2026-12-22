@@ -71,9 +71,12 @@ Pass them on every call that needs them.
 With core 9.6.0 or later the kit does not save them to the user profile. Older
 cores save placement attributes themselves, and on those the kit also saves the
 mapped names so connection filters still apply. The kit never removes copies
-already on the profile, saved by earlier releases or set by the app. Other
-placement attributes, such as `firstname`, are still saved to the profile and
-sent with later calls.
+already on the profile, saved by earlier releases or set by the app. Other placement attributes, such as `firstname`, are still saved to the profile when
+non-empty and sent with later calls. In `selectPlacements`, passing an empty string for an allowed non-per-call key
+overrides any stored profile value for that call without overwriting the profile,
+except for protected privacy and sandbox keys (`noFunctional`, `noTargeting`,
+`doNotShareOrSell`, `gpcEnabled`, and `sandbox`) and email identity keys (`email`,
+`emailsha256`), which empty values never override.
 
 These keys are matched after lowercasing and removing every character other than
 letters, digits and `.`, so `paymentType`, `payment_type` and `Payment-Type` all

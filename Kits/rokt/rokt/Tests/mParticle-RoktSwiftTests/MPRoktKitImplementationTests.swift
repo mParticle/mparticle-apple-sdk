@@ -1392,6 +1392,212 @@ struct MPRoktKitImplementationTests {
         #expect(identityClient.identifyCount == 0)
     }
 
+    @Test func confirmUserTreatsEmptyEmailAndHashedEmailAsAbsent() async {
+        let identityClient = MockIdentityClient()
+        let implementation = MPRoktKitImplementation(
+            roktClient: MockRoktSDKClient(),
+            identityClient: identityClient
+        )
+        implementation.configuration = ["hashedEmailUserIdentityType": "Other4"]
+        let emailKey = NSNumber(value: MPIdentity.email.rawValue)
+        let hashKey = NSNumber(value: MPIdentity.other4.rawValue)
+        let existingUser = TestUser(identities: [emailKey: "ada@example.com", hashKey: "stored-hash"])
+
+        let emptyNoUser = await identifyDecision(
+            implementation,
+            attributes: ["email": "", "emailsha256": ""],
+            user: nil
+        )
+        let emptyExistingUser = await identifyDecision(
+            implementation,
+            attributes: ["email": "", "emailsha256": ""],
+            user: existingUser
+        )
+
+        #expect(!emptyNoUser)
+        #expect(!emptyExistingUser)
+        #expect(identityClient.identifyCount == 0)
+
+        let oneNonEmpty = await identifyDecision(
+            implementation,
+            attributes: ["email": "", "emailsha256": "new-hash"],
+            user: existingUser
+        )
+        #expect(oneNonEmpty)
+        #expect(identityClient.identifyCount == 1)
+        #expect(identityClient.lastRequest?.identities?[emailKey] as? String == "ada@example.com")
+        #expect(identityClient.lastRequest?.identities?[hashKey] as? String == "new-hash")
+    }
+
+    @Test func emptyCallerAttributeOverridesStoredProfileForThatCallOnly() throws {
+        let mapping = try #require(
+            "[{\"map\":\"src_attr\",\"value\":\"dst_attr\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        let fixture = StoredProfileFixture(
+            stored: [
+                "FirstName": "Ada",
+                "custom_attr": "stored",
+                "dst_attr": "mapped-stored"
+            ],
+            configuration: ["placementAttributesMapping": mapping]
+        )
+
+        let callWithEmpties = fixture.selectPlacements([
+            "firstname": "",
+            "custom_attr": "",
+            "src_attr": ""
+        ])
+        #expect(callWithEmpties["firstname"] == "")
+        #expect(callWithEmpties["FirstName"] == nil)
+        #expect(callWithEmpties["custom_attr"] == "")
+        #expect(callWithEmpties["dst_attr"] == "")
+        #expect(fixture.kitAPI.setKeys.isEmpty)
+
+        let laterCall = fixture.selectPlacements([:])
+        #expect(laterCall["FirstName"] == "Ada")
+        #expect(laterCall["custom_attr"] == "stored")
+        #expect(laterCall["dst_attr"] == "mapped-stored")
+    }
+
+    @Test func emptyValuesNeverOverrideProtectedPrivacyOrSandboxKeys() {
+        let fixture = StoredProfileFixture(
+            stored: [
+                "noFunctional": "true",
+                "noTargeting": "true",
+                "doNotShareOrSell": "true",
+                "doNot\u{017F}hareOrSell": "true",
+                "gpcEnabled": "true",
+                "sandbox": "true"
+            ]
+        )
+
+        let prepared = fixture.selectPlacements([
+            "noFunctional": "",
+            "NOTARGETING": "",
+            "doNotShareOrSell": "",
+            "doNot\u{017F}hareOrSell": "",
+            "gpcEnabled": "",
+            "SANDBOX": ""
+        ])
+
+        #expect(prepared["noFunctional"] == "true")
+        #expect(prepared["noTargeting"] == "true")
+        #expect(prepared["doNotShareOrSell"] == "true")
+        #expect(prepared["doNot\u{017F}hareOrSell"] == "true")
+        #expect(prepared["gpcEnabled"] == "true")
+        #expect(prepared["sandbox"] == "true")
+    }
+
+    @Test func emptyProtectedInputIsExcludedBeforeMappingAndAtDestination() throws {
+        let mapping = try #require(
+            "[{\"map\":\"email\",\"value\":\"contact\"},{\"map\":\"src_privacy\",\"value\":\"doNotShareOrSell\"}]"
+                .addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+        )
+        let fixture = StoredProfileFixture(
+            stored: [
+                "contact": "ada@example.com",
+                "doNotShareOrSell": "true"
+            ],
+            configuration: ["placementAttributesMapping": mapping]
+        )
+
+        let prepared = fixture.selectPlacements([
+            "email": "",
+            "src_privacy": ""
+        ])
+
+        #expect(prepared["contact"] == "ada@example.com")
+        #expect(prepared["doNotShareOrSell"] == "true")
+    }
+
+    @Test func emptyOverrideUsesCaseFoldedCollisionRemoval() {
+        let modern = StoredProfileFixture(stored: ["Stra\u{00DF}e": "Main St"])
+        let modernPrepared = modern.selectPlacements(["STRASSE": ""])
+        #expect(modernPrepared["STRASSE"] == "")
+        #expect(modernPrepared["Stra\u{00DF}e"] == nil)
+
+        let legacy = StoredProfileFixture(stored: ["Stra\u{00DF}e": "Main St"])
+        legacy.useLegacyCore()
+        let legacyPrepared = legacy.selectPlacements(["STRASSE": ""])
+        #expect(legacyPrepared["Stra\u{00DF}e"] == "")
+        #expect(legacyPrepared["STRASSE"] == nil)
+    }
+
+    @Test func storedProfileFallbackPreservesUpdatedStoredCasingBesideMixedCaseBlank() {
+        let accepted = StoredProfileFixture(stored: ["Tier": "gold"])
+        accepted.useLegacyCore()
+
+        let acceptedPrepared = accepted.selectPlacements([
+            "TIER": "platinum",
+            "tier": ""
+        ])
+
+        #expect(acceptedPrepared["Tier"] == "platinum")
+        #expect(acceptedPrepared["tier"] == nil)
+
+        let rejected = StoredProfileFixture(stored: ["Tier": "gold"])
+        rejected.kitAPI.appliesSets = false
+        rejected.useLegacyCore()
+
+        let rejectedPrepared = rejected.selectPlacements([
+            "TIER": String(repeating: "x", count: 5000),
+            "tier": ""
+        ])
+
+        #expect(rejectedPrepared["Tier"] == "")
+        #expect(rejectedPrepared["tier"] == nil)
+    }
+
+    @Test func selectShoppableAdsDoesNotOverrideStoredProfileWithEmptyValue() {
+        let fixture = StoredProfileFixture(stored: ["tier": "gold"])
+
+        let prepared = fixture.selectShoppableAds(["tier": ""])
+
+        #expect(prepared["tier"] == "gold")
+    }
+
+    @Test func storedProfileFallbackReportsConfirmedBlockedBlankOverridesOnly() {
+        let client = MockRoktSDKClient()
+        let identityClient = MockIdentityClient()
+        identityClient.currentUser = TestUser(
+            userID: 123,
+            attributes: ["blocked_tier": "gold"]
+        )
+        let filteredUser = StoredProfileUser(attributes: [:])
+        let owner = MPKitRokt()
+        let kitAPI = StoredProfileKitAPI(user: filteredUser)
+        let implementation = MPRoktKitImplementation(roktClient: client, identityClient: identityClient)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        implementation.filterUserAttributes = { _, _ in nil }
+        implementation.afterPendingAttributeWrites = { $0() }
+        var warnings: [String] = []
+        implementation.warningHandler = { warnings.append($0) }
+
+        _ = implementation.selectPlacements(
+            identifier: "checkout",
+            attributes: ["blocked_tier": "", "untracked": ""],
+            embeddedViews: nil,
+            config: nil,
+            onEvent: nil,
+            filteredUser: filteredUser,
+            options: nil
+        )
+
+        #expect(warnings == ["attribute \"blocked_tier\" not forwarded to Rokt — blocked by data filter"])
+        #expect(client.selectedAttributes?["blocked_tier"] == nil)
+        #expect(client.selectedAttributes?["untracked"] == nil)
+        withExtendedLifetime(owner) {}
+    }
+
+    @Test func emptyEmailSha256DoesNotStripUserEmailIdentity() {
+        let fixture = StoredProfileFixture(stored: ["custom_attr": "value"])
+
+        let prepared = fixture.selectPlacements(["email": "", "emailsha256": ""])
+
+        #expect(prepared["email"] == "ada@example.com")
+    }
+
     @Test func identifyFailureDoesNotAffectThePlacement() {
         let client = MockRoktSDKClient()
         let identityClient = DeferredIdentityClient()
@@ -1524,7 +1730,8 @@ struct MPRoktKitImplementationTests {
         let first = await preparedAttributes(
             implementation,
             attributes: ["first": "one", "empty": "", "paymenttype": "card"],
-            user: user
+            user: user,
+            allowEmptyOverrides: true
         )
         let second = await preparedAttributes(
             implementation,
@@ -1538,10 +1745,11 @@ struct MPRoktKitImplementationTests {
         )
 
         #expect(first["first"] == "one")
-        #expect(first["empty"] == nil)
+        #expect(first["empty"] == "")
         #expect(first["paymenttype"] == "card")
         #expect(second["first"] == "one")
         #expect(second["second"] == "two")
+        #expect(second["empty"] == nil)
         // Per-call keys never enter the pending writes, so the next call cannot pick them up.
         #expect(second["paymenttype"] == nil)
         #expect(other["first"] == nil)
@@ -2999,10 +3207,15 @@ struct MPRoktKitImplementationTests {
     private func preparedAttributes(
         _ implementation: MPRoktKitImplementation,
         attributes: [String: String],
-        user: FilteredMParticleUser
+        user: FilteredMParticleUser,
+        allowEmptyOverrides: Bool = false
     ) async -> [String: String] {
         await withCheckedContinuation { continuation in
-            implementation.prepareAttributes(attributes, filteredUser: user) { prepared, _ in
+            implementation.prepareAttributes(
+                attributes,
+                filteredUser: user,
+                allowEmptyOverrides: allowEmptyOverrides
+            ) { prepared, _ in
                 continuation.resume(returning: prepared)
             }
         }

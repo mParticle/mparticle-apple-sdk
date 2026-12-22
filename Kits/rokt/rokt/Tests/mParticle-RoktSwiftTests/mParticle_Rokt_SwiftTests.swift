@@ -3035,6 +3035,52 @@ struct mParticle_Rokt_SwiftTests {
     }
 
     @MainActor @available(iOS 15, *)
+    @Test func layoutDeferredPreparationPreservesStoredAttributeWhenCallerPassesEmpty() async throws {
+        let identity = LayoutIdentityClient(
+            currentUser: LayoutIdentityUser(userID: 123, stored: ["tier": "gold"])
+        )
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: ["tier": "gold"]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        implementation.filterUserAttributes = { attributes, user in
+            user.userAttributes.merging(attributes) { _, call in call }
+        }
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        defer {
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        let layout = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "blank_tier_layout",
+            attributes: ["tier": ""]
+        )
+        _ = layout
+        let preparer = try #require(capturedPreparer)
+
+        let prepared: [String: String]? = await withCheckedContinuation { continuation in
+            preparer { attributes in
+                continuation.resume(returning: attributes)
+            }
+        }
+
+        #expect(prepared?["tier"] == "gold")
+    }
+
+    @MainActor @available(iOS 15, *)
     @Test func retainedLayoutStillPreparesAfterItsOwnIdentifyChangesTheMPID() async throws {
         let anonymous = LayoutIdentityUser(userID: 123, email: nil, stored: ["firstname": "Ada"])
         let identity = LayoutIdentityClient(currentUser: anonymous)
