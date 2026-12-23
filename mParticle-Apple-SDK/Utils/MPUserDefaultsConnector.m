@@ -809,7 +809,7 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
                [MPAutoScreenTracker isControllerSkippedForScreenId:(UIViewController *)object];
     }
     MPAutoScreenTracker *tracker = [MPAutoScreenTracker shared];
-    if (event == 1 && [object isKindOfClass:[MPStateMachine_PRIVATE class]]) {
+    if ((event == 0 || event == 1) && [object isKindOfClass:[MPStateMachine_PRIVATE class]]) {
         [tracker attachStateMachine:(MPStateMachine_PRIVATE *)object];
     }
     if (event == 0 || event == 1) {
@@ -820,6 +820,8 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
         [tracker reEvaluateVisibleScreenIfEnabled];
     } else if (event == 7) {
         [tracker resetAllState];
+    } else if (event == 8) {
+        [tracker notifyAutoScreenActiveStateDidChange];
     }
     return NO;
 }

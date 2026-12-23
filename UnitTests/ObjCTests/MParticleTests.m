@@ -11,6 +11,7 @@
 #import "MPIConstants.h"
 #import "MPCCPAConsent.h"
 #import "MPUserDefaultsConnector.h"
+#import "MPAutoScreenTracker.h"
 @import mParticle_Apple_SDK_Swift;
 
 // The device-information key of the ATT status, which the SDK now defines only in Swift.
@@ -33,6 +34,11 @@ static NSString *const kMPATT = @"atts";
 - (void)userContentController:(nonnull WKUserContentController *)userContentController didReceiveScriptMessage:(nonnull WKScriptMessage *)message;
 #endif
 - (nullable NSString *)webviewAttributeKeyFromDictionary:(NSDictionary *)dictionary;
+- (void)resetForSwitchingWorkspaces:(void (^)(void))completion;
+- (void)mp_reportWrapperRoute:(nullable NSString *)screenName
+                     routeKey:(nullable NSString *)routeKey
+                   attributes:(nullable NSDictionary<NSString *, id> *)attributes
+               hostController:(UIViewController *)hostController;
 + (void)_setWrapperSdk_internal:(MPWrapperSdk)wrapperSdk version:(nonnull NSString *)wrapperSdkVersion;
 + (MPWrapperSdk)_wrapperSdk_internal;
 + (nullable NSString *)_wrapperSdkVersion_internal;
@@ -1846,6 +1852,304 @@ static BOOL MPWaitForCondition(NSTimeInterval timeout, BOOL (^condition)(void)) 
     XCTAssertEqual(instances.count, 1);
 
     [instance setValue:originalRokt forKey:@"_rokt"];
+}
+
+- (void)testAttachStateMachineInvalidatesQueuedRouteAfterPreviousStateMachineDeallocates {
+    MPAutoScreenTracker *tracker = [[MPAutoScreenTracker alloc] init];
+    UIViewController *host = [[UIViewController alloc] init];
+    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.rootViewController = host;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    NSMutableArray<NSString *> *emitted = [NSMutableArray array];
+    [tracker configureWrapperEmitCallback:^(NSString *name,
+                                            NSDictionary<NSString *, id> *attributes,
+                                            UIViewController * _Nullable controller,
+                                            UIWindowScene * _Nullable scene,
+                                            void (^completion)(BOOL)) {
+        [emitted addObject:name];
+        completion(YES);
+    }];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    __weak MPStateMachine_PRIVATE *weakSmA = nil;
+    dispatch_semaphore_t queued = dispatch_semaphore_create(0);
+    @autoreleasepool {
+        MPStateMachine_PRIVATE *smA = [[MPStateMachine_PRIVATE alloc] initWithUserDefaults:MPUserDefaultsConnector.userDefaults
+                                                                                 connector:(id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init]
+                                                                              messageQueue:dispatch_get_main_queue()
+                                                                                sdkVersion:@"0.0.0"
+                                                                          deploymentTarget:0
+                                                                                  buildSDK:0];
+        weakSmA = smA;
+        // Let smA's init main-queue block finish so it does not retain smA past the autoreleasepool.
+        XCTestExpectation *initDrain = [self expectationWithDescription:@"drain smA init"];
+        dispatch_async(dispatch_get_main_queue(), ^{ [initDrain fulfill]; });
+        [self waitForExpectations:@[initDrain] timeout:2.0];
+
+        [tracker attachStateMachine:smA];
+        [tracker resetAllState];
+
+        // Queue a synthetic route after resetAllState (new generation) before smA releases and smB attaches.
+        UIWindowScene *windowScene = window.windowScene;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [tracker reportWrapperRouteWithName:@"/stale-between-reset-and-attach"
+                                       routeKey:@"/stale/between"
+                                     attributes:nil
+                                     controller:host
+                                          scene:windowScene];
+            dispatch_semaphore_signal(queued);
+        });
+        XCTAssertEqual(dispatch_semaphore_wait(queued, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))), 0);
+    }
+
+    XCTAssertNil(weakSmA, @"Previous state machine should be deallocated before workspace B attaches");
+    MPStateMachine_PRIVATE *smB = [MParticle sharedInstance].stateMachine;
+    [tracker attachStateMachine:smB];
+
+    XCTestExpectation *drain = [self expectationWithDescription:@"drain queued stale route"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drain fulfill]; });
+    [self waitForExpectations:@[drain] timeout:2.0];
+
+    XCTAssertEqual(emitted.count, 0u);
+    window.hidden = YES;
+    window.rootViewController = nil;
+}
+
+- (void)testRetiringWorkspaceRejectsWrapperRouteReportsAndInvalidatesAtHandoff {
+    MPAutoScreenTracker *tracker = [MPAutoScreenTracker shared];
+    BOOL wasEnabled = tracker.isEnabled;
+    UIViewController *host = [[UIViewController alloc] init];
+    UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.rootViewController = host;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    NSMutableArray<NSString *> *emitted = [NSMutableArray array];
+    [tracker configureWrapperEmitCallback:^(NSString *name,
+                                            NSDictionary<NSString *, id> *attributes,
+                                            UIViewController * _Nullable controller,
+                                            UIWindowScene * _Nullable scene,
+                                            void (^completion)(BOOL)) {
+        [emitted addObject:name];
+        completion(YES);
+    }];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    MParticle *workspaceA = [MParticle sharedInstance];
+    XCTestExpectation *handoffComplete = [self expectationWithDescription:@"workspace teardown handoff"];
+    [workspaceA resetForSwitchingWorkspaces:^{
+        [handoffComplete fulfill];
+    }];
+
+    // Workspace A is now retiring; reports sent to A during teardown must be rejected.
+    [workspaceA mp_reportWrapperRoute:@"/from-retiring-workspace-a"
+                             routeKey:@"/retiring/1"
+                           attributes:@{@"workspace": @"A"}
+                       hostController:host];
+
+    [self waitForExpectations:@[handoffComplete] timeout:5.0];
+
+    XCTestExpectation *drain = [self expectationWithDescription:@"drain main queue after handoff"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drain fulfill]; });
+    [self waitForExpectations:@[drain] timeout:2.0];
+
+    XCTAssertEqual(emitted.count, 0u);
+
+    [tracker configureWrapperEmitCallback:nil];
+    [tracker setEnabled:wasEnabled installSwizzles:NO];
+    [tracker resetAllState];
+    window.hidden = YES;
+    window.rootViewController = nil;
+}
+
+- (void)testPausedWorkerFromWorkspaceADoesNotLogSyntheticAttributeAfterSwitchToWorkspaceB {
+    BOOL (^previousSceneOverride)(UIWindowScene *) = MPAutoScreenTracker.isWindowSceneEligibleOverride;
+    MPAutoScreenTracker.isWindowSceneEligibleOverride = ^BOOL(UIWindowScene *scene) { return YES; };
+    MPAutoScreenTracker *tracker = [[MPAutoScreenTracker alloc] init];
+    UIViewController *host = [[UIViewController alloc] init];
+    UIApplication *app = UIApplication.sharedApplication;
+    UIWindowScene *activeScene = app ? [MPAutoScreenTracker eligibleWindowSceneInApplication:app] : nil;
+    UIWindow *window = activeScene
+        ? [[UIWindow alloc] initWithWindowScene:activeScene]
+        : [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.frame = activeScene ? activeScene.coordinateSpace.bounds : CGRectMake(0, 0, 320, 480);
+    window.rootViewController = host;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    @try {
+    NSMutableArray<NSString *> *emittedNames = [NSMutableArray array];
+    NSMutableArray<NSDictionary<NSString *, id> *> *emittedAttrs = [NSMutableArray array];
+    [tracker configureWrapperEmitCallback:^(NSString *name,
+                                            NSDictionary<NSString *, id> *attributes,
+                                            UIViewController * _Nullable controller,
+                                            UIWindowScene * _Nullable scene,
+                                            void (^completion)(BOOL)) {
+        [emittedNames addObject:name];
+        [emittedAttrs addObject:attributes ?: @{}];
+        completion(YES);
+    }];
+
+    MPStateMachine_PRIVATE *smA = [[MPStateMachine_PRIVATE alloc] initWithUserDefaults:MPUserDefaultsConnector.userDefaults
+                                                                             connector:(id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init]
+                                                                          messageQueue:dispatch_get_main_queue()
+                                                                            sdkVersion:@"0.0.0"
+                                                                      deploymentTarget:0
+                                                                              buildSDK:0];
+    MPStateMachine_PRIVATE *smB = [[MPStateMachine_PRIVATE alloc] initWithUserDefaults:MPUserDefaultsConnector.userDefaults
+                                                                             connector:(id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init]
+                                                                          messageQueue:dispatch_get_main_queue()
+                                                                            sdkVersion:@"0.0.0"
+                                                                      deploymentTarget:0
+                                                                              buildSDK:0];
+    [tracker attachStateMachine:smA];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    // Pause a worker after workspace A passes its retirement/consent checks, before calling into the tracker.
+    UIWindowScene *windowScene = window.windowScene;
+    dispatch_semaphore_t workerReady = dispatch_semaphore_create(0);
+    dispatch_semaphore_t allowWorkerResume = dispatch_semaphore_create(0);
+    dispatch_semaphore_t workerDone = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_semaphore_signal(workerReady);
+        dispatch_semaphore_wait(allowWorkerResume, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+        [tracker reportWrapperRouteWithName:@"/workspace-a-paused"
+                                   routeKey:@"/a/paused"
+                                 attributes:@{@"synthetic_attr": @"workspace-a-value"}
+                                 controller:host
+                                      scene:windowScene
+                               stateMachine:smA];
+        dispatch_semaphore_signal(workerDone);
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(workerReady, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))), 0);
+
+    // Switch to enabled workspace B while workspace A's worker is paused.
+    [tracker resetWorkspaceState];
+    [tracker attachStateMachine:smB];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    // Resume workspace A's worker; the tracker must reject A's report under the lock.
+    dispatch_semaphore_signal(allowWorkerResume);
+    XCTAssertEqual(dispatch_semaphore_wait(workerDone, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))), 0);
+
+    XCTestExpectation *drain = [self expectationWithDescription:@"drain main queue after workspace A worker resumes"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drain fulfill]; });
+    [self waitForExpectations:@[drain] timeout:2.0];
+
+    XCTAssertEqual(emittedNames.count, 0u);
+    XCTAssertEqual(emittedAttrs.count, 0u);
+
+    // Workspace B's own report succeeds.
+    [tracker reportWrapperRouteWithName:@"/workspace-b-active"
+                               routeKey:@"/b/active"
+                             attributes:@{@"synthetic_attr": @"workspace-b-ok"}
+                             controller:host
+                                  scene:windowScene
+                           stateMachine:smB];
+    XCTAssertEqualObjects(emittedNames, (@[@"/workspace-b-active"]));
+    XCTAssertEqualObjects(emittedAttrs.firstObject[@"synthetic_attr"], @"workspace-b-ok");
+    } @finally {
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
+}
+
+- (void)testWrapperRouteReportedAfterWorkspaceResetBeforeConfigArrivesReplaysOnEnable {
+    BOOL (^previousSceneOverride)(UIWindowScene *) = MPAutoScreenTracker.isWindowSceneEligibleOverride;
+    MPAutoScreenTracker.isWindowSceneEligibleOverride = ^BOOL(UIWindowScene *scene) { return YES; };
+    MPAutoScreenTracker *tracker = [[MPAutoScreenTracker alloc] init];
+    UIViewController *host = [[UIViewController alloc] init];
+    UIApplication *app = UIApplication.sharedApplication;
+    UIWindowScene *activeScene = app ? [MPAutoScreenTracker eligibleWindowSceneInApplication:app] : nil;
+    UIWindow *window = activeScene
+        ? [[UIWindow alloc] initWithWindowScene:activeScene]
+        : [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.frame = activeScene ? activeScene.coordinateSpace.bounds : CGRectMake(0, 0, 320, 480);
+    window.rootViewController = host;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    @try {
+    NSMutableArray<NSString *> *emittedNames = [NSMutableArray array];
+    NSMutableArray<NSDictionary<NSString *, id> *> *emittedAttrs = [NSMutableArray array];
+    [tracker configureWrapperEmitCallback:^(NSString *name,
+                                            NSDictionary<NSString *, id> *attributes,
+                                            UIViewController * _Nullable controller,
+                                            UIWindowScene * _Nullable scene,
+                                            void (^completion)(BOOL)) {
+        [emittedNames addObject:name];
+        [emittedAttrs addObject:attributes ?: @{}];
+        completion(YES);
+    }];
+
+    MPStateMachine_PRIVATE *smA = [[MPStateMachine_PRIVATE alloc] initWithUserDefaults:MPUserDefaultsConnector.userDefaults
+                                                                             connector:(id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init]
+                                                                          messageQueue:dispatch_get_main_queue()
+                                                                            sdkVersion:@"0.0.0"
+                                                                      deploymentTarget:0
+                                                                              buildSDK:0];
+    MPStateMachine_PRIVATE *smB = [[MPStateMachine_PRIVATE alloc] initWithUserDefaults:MPUserDefaultsConnector.userDefaults
+                                                                             connector:(id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init]
+                                                                          messageQueue:dispatch_get_main_queue()
+                                                                            sdkVersion:@"0.0.0"
+                                                                      deploymentTarget:0
+                                                                              buildSDK:0];
+    [tracker attachStateMachine:smA];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    [tracker reportWrapperRouteWithName:@"/workspace-a-home"
+                               routeKey:@"/a/home"
+                             attributes:@{@"workspace_tag": @"a"}
+                             controller:host
+                                  scene:window.windowScene
+                           stateMachine:smA];
+    XCTAssertEqualObjects(emittedNames, (@[@"/workspace-a-home"]));
+
+    // Workspace switch/reset clears state, disables tracking until new config arrives, and detaches smA.
+    [tracker resetWorkspaceState];
+    XCTAssertFalse(tracker.isEnabled);
+    XCTAssertFalse(tracker.isAutoScreenTrackingActive);
+
+    // A stale report from retired workspace A while detached must be rejected and not block workspace B.
+    [tracker reportWrapperRouteWithName:@"/workspace-a-stale"
+                               routeKey:@"/a/stale"
+                             attributes:@{@"workspace_tag": @"a-stale"}
+                             controller:host
+                                  scene:window.windowScene
+                           stateMachine:smA];
+    XCTAssertEqual(emittedNames.count, 1u);
+
+    // Workspace B reports a route before its config arrives: adopted and stored, not emitted yet.
+    [tracker reportWrapperRouteWithName:@"/workspace-b-preconfig"
+                               routeKey:@"/b/preconfig"
+                             attributes:@{@"workspace_tag": @"b-preconfig"}
+                             controller:host
+                                  scene:window.windowScene
+                           stateMachine:smB];
+    XCTAssertEqual(emittedNames.count, 1u);
+
+    // Workspace B config arrives and enables auto screen tracking; stored pre-config route replays.
+    [tracker attachStateMachine:smB];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    XCTestExpectation *drain1 = [self expectationWithDescription:@"drain initial evaluation after workspace B enable"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drain1 fulfill]; });
+    [self waitForExpectations:@[drain1] timeout:2.0];
+
+    XCTestExpectation *drain2 = [self expectationWithDescription:@"drain settle after workspace B enable"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [drain2 fulfill]; });
+    [self waitForExpectations:@[drain2] timeout:2.0];
+
+    XCTAssertEqualObjects(emittedNames, (@[@"/workspace-a-home", @"/workspace-b-preconfig"]));
+    XCTAssertEqualObjects(emittedAttrs.lastObject[@"workspace_tag"], @"b-preconfig");
+    } @finally {
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
 }
 
 @end

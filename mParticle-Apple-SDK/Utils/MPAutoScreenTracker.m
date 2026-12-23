@@ -1,4 +1,6 @@
 #import "MPAutoScreenTracker.h"
+#import "MPIConstants.h"
+#import "MPILogger.h"
 #import "mParticle.h"
 #import <objc/runtime.h>
 #import <string.h>
@@ -18,9 +20,28 @@ NS_ASSUME_NONNULL_BEGIN
                       controller:(nullable UIViewController *)controller
                            scene:(nullable UIWindowScene *)scene
                       completion:(nullable void (^)(BOOL))completion;
+- (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
+                                attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                                controller:(nullable UIViewController *)controller
+                                     scene:(nullable UIWindowScene *)scene
+                                completion:(nullable void (^)(BOOL))completion;
 @end
 
+static const void *kMPForwardQueueParametersRouteKey = &kMPForwardQueueParametersRouteKey;
+
+void MPForwardQueueParametersSetWrapperRouteKey(id parameters, NSString * _Nullable routeKey) {
+    if (!parameters) return;
+    objc_setAssociatedObject(parameters, kMPForwardQueueParametersRouteKey, [routeKey copy], OBJC_ASSOCIATION_COPY_NONATOMIC);
+}
+
+NSString * _Nullable MPForwardQueueParametersGetWrapperRouteKey(id parameters) {
+    if (!parameters) return nil;
+    id value = objc_getAssociatedObject(parameters, kMPForwardQueueParametersRouteKey);
+    return [value isKindOfClass:[NSString class]] ? (NSString *)value : nil;
+}
+
 static BOOL (^ _Nullable sIsWindowSceneEligibleOverride)(UIWindowScene *scene) = nil;
+static NSArray<UIWindowScene *> * (^ _Nullable sConnectedWindowScenesOverride)(UIApplication *application) = nil;
 
 static const char *const kExplicitSystemCSV =
     ",UIAlertController,SFSafariViewController,UIActivityViewController,"
@@ -70,6 +91,22 @@ static const char *const kUnnamedHostingRootsCSV =
 @implementation MPAutoScreenClaimRecord
 @end
 
+@interface MPAutoScreenWrapperRouteRecord : NSObject {
+@package
+    NSString *_name;
+    NSString * _Nullable _routeKey;
+    NSDictionary<NSString *, id> * _Nullable _attributes;
+    __weak UIViewController *_hostController;
+    BOOL _hadHostController;
+    uint64_t _emissionId;
+    BOOL _hasEmitted;
+    BOOL _needsReemit;
+}
+@end
+
+@implementation MPAutoScreenWrapperRouteRecord
+@end
+
 @interface MPAutoScreenPendingClaim : NSObject {
 @package
     uint64_t _token;
@@ -114,6 +151,7 @@ static const char *const kUnnamedHostingRootsCSV =
     MPAutoScreenClaimRecord * _Nullable _committedClaim;
     NSMutableArray<MPAutoScreenClaimRecord *> *_presentedClaims;
     NSMutableArray<MPAutoScreenClaimRecord *> *_suspendedClaims;
+    MPAutoScreenWrapperRouteRecord * _Nullable _wrapperRoute;
     MPAutoScreenSceneState * _Nullable _next;
 }
 @end
@@ -137,22 +175,34 @@ static const char *const kUnnamedHostingRootsCSV =
     BOOL _hooksInstalled;
     BOOL _observing;
     BOOL _hasLoggedInitialScreenInSession;
+    BOOL _hasLoggedManualLatchWrapperWarning;
+    BOOL _lastNotifiedActiveState;
+    BOOL _notifyingObservers;
+    BOOL _pendingObserverNotify;
     uint64_t _stateGeneration;
+    uint64_t _fullResetGeneration;
     uint64_t _emissionSequence;
+    uint64_t _observerSequence;
     uint64_t _activitySequence;
     uint64_t _settleSequence;
     MPAutoScreenSceneState * _Nullable _headState;
     NSMutableArray<MPAutoScreenPendingClaim *> *_pendingSwiftUIClaims;
     NSMutableArray<MPAutoScreenPendingClaim *> *_pendingAutoEmissions;
     NSMapTable<UIViewController *, NSNumber *> *_noTrackCounts;
+    NSMutableDictionary<NSNumber *, void (^)(BOOL)> *_enabledObservers;
+    NSMutableDictionary<NSString *, NSString *> *_wrapperRouteScreenViewIds;
+    NSMutableArray<NSString *> *_wrapperRouteScreenViewIdOrder;
+    NSMapTable<UIViewController *, MPAutoScreenWrapperRouteRecord *> *_pendingUnattachedWrapperRoutes;
     NSMapTable<Class, NSNumber *> *_wrapperControllerClassCache;
     NSMapTable<Class, NSNumber *> *_wrapperViewClassCache;
 
     __weak MPStateMachine_PRIVATE *_stateMachine;
     BOOL _hasStateMachine;
+    NSHashTable<MPStateMachine_PRIVATE *> *_retiredStateMachines;
     BOOL (^ _Nullable _isOptedOutProvider)(void);
     BOOL (^ _Nullable _isManualLatchedProvider)(void);
     void (^ _Nullable _emitAutomaticScreen)(NSString *, NSDictionary<NSString *, id> *, UIViewController *, UIWindowScene * _Nullable, void (^)(BOOL));
+    void (^ _Nullable _emitWrapperScreen)(NSString *, NSDictionary<NSString *, id> *, UIViewController * _Nullable, UIWindowScene * _Nullable, void (^)(BOOL));
 }
 
 // MARK: - String & Name Helpers
@@ -328,17 +378,47 @@ static BOOL MPIsInPrimaryAndCovers(__unsafe_unretained UIViewController *vc) {
     return MPCoversSize(CGRectIntersection([view convertRect:view.bounds toView:window], window.bounds), ref, 0.6);
 }
 
+static NSArray<UIWindowScene *> *MPConnectedWindowScenes(__unsafe_unretained UIApplication * _Nullable application) {
+    if (!application) return @[];
+    NSArray<UIWindowScene *> * (^override)(UIApplication *) = sConnectedWindowScenesOverride;
+    if (override) {
+        return override(application) ?: @[];
+    }
+    NSMutableArray<UIWindowScene *> *result = nil;
+    for (UIScene *raw in application.connectedScenes) {
+        if ([raw isKindOfClass:[UIWindowScene class]]) {
+            if (!result) result = [[NSMutableArray alloc] init];
+            [result addObject:(UIWindowScene *)raw];
+        }
+    }
+    return result ?: @[];
+}
+
 static UIWindowScene * _Nullable MPEligibleWindowSceneExcluding(
     __unsafe_unretained UIApplication * _Nullable application,
     __unsafe_unretained UIWindowScene * _Nullable excludedScene,
     BOOL activeOnly
 ) {
     if (!application) return nil;
+    BOOL (^override)(UIWindowScene *) = sIsWindowSceneEligibleOverride;
+    if (override) {
+        UIWindowScene *matched = nil;
+        NSInteger matchCount = 0;
+        for (UIWindowScene *ws in MPConnectedWindowScenes(application)) {
+            if (ws == excludedScene) continue;
+            NSString *role = ws.session.role;
+            if (role != nil && ![role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+            if (activeOnly && ws.activationState != UISceneActivationStateForegroundActive) continue;
+            if (override(ws)) {
+                matched = ws;
+                matchCount++;
+            }
+        }
+        return matchCount == 1 ? matched : nil;
+    }
     UIWindowScene *active = nil, *inactive = nil;
     NSInteger activeCount = 0, inactiveCount = 0;
-    for (UIScene *raw in application.connectedScenes) {
-        if (![raw isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)raw;
+    for (UIWindowScene *ws in MPConnectedWindowScenes(application)) {
         if (ws == excludedScene) continue;
         if (![ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
         if (ws.activationState == UISceneActivationStateForegroundActive) {
@@ -1437,6 +1517,17 @@ static void MPClearStaleSuppressedReturnsLocked(__unsafe_unretained MPAutoScreen
     }
 }
 
+static NSDictionary<NSString *, id> * _Nullable MPWrapperAttributesWithoutScreenViewId(
+    __unsafe_unretained NSDictionary<NSString *, id> * _Nullable attributes
+) {
+    if (!attributes || attributes[@"screen_view_id"] == nil) {
+        return attributes;
+    }
+    NSMutableDictionary<NSString *, id> *copy = [attributes mutableCopy];
+    [copy removeObjectForKey:@"screen_view_id"];
+    return copy.count > 0 ? [copy copy] : nil;
+}
+
 static MPAutoScreenDeferredSettle * _Nullable MPInvalidateSceneStateLocked(
     __unsafe_unretained MPAutoScreenSceneState *cur,
     uint64_t activityOrder
@@ -1459,6 +1550,16 @@ static MPAutoScreenDeferredSettle * _Nullable MPInvalidateSceneStateLocked(
             [cur->_presentedClaims removeObjectAtIndex:(NSUInteger)i];
         } else if (!rec->_isReleasedSheetSuppression && rec->_name.length > 0) {
             rec->_needsSessionReemit = YES;
+        }
+    }
+    if (cur->_wrapperRoute != nil) {
+        if (cur->_wrapperRoute->_hadHostController && cur->_wrapperRoute->_hostController == nil) {
+            cur->_wrapperRoute = nil;
+        } else {
+            if (cur->_wrapperRoute->_hasEmitted) {
+                cur->_wrapperRoute->_attributes = MPWrapperAttributesWithoutScreenViewId(cur->_wrapperRoute->_attributes);
+            }
+            cur->_wrapperRoute->_needsReemit = YES;
         }
     }
     if (suppressedOrder >= activityOrder && (scene != nil || (cur->_key == 0 && window != nil))) {
@@ -1527,11 +1628,30 @@ static MPAutoScreenSceneState *MPStateLocked(__unsafe_unretained MPAutoScreenTra
     return created;
 }
 
-static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t, BOOL preserveClaims, BOOL reemitPreservedClaims) {
+static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t,
+                               BOOL preserveClaims,
+                               BOOL reemitPreservedClaims,
+                               BOOL preserveWrapperRoutes) {
     t->_stateGeneration += 1;
     t->_hasLoggedInitialScreenInSession = NO;
     [t->_pendingSwiftUIClaims removeAllObjects];
     [t->_pendingAutoEmissions removeAllObjects];
+    [t->_wrapperRouteScreenViewIds removeAllObjects];
+    [t->_wrapperRouteScreenViewIdOrder removeAllObjects];
+    if (!preserveWrapperRoutes) {
+        t->_fullResetGeneration += 1;
+        t->_hasLoggedManualLatchWrapperWarning = NO;
+        [t->_pendingUnattachedWrapperRoutes removeAllObjects];
+    } else {
+        for (UIViewController *host in t->_pendingUnattachedWrapperRoutes) {
+            MPAutoScreenWrapperRouteRecord *rec = [t->_pendingUnattachedWrapperRoutes objectForKey:host];
+            if (rec != nil) {
+                rec->_attributes = MPWrapperAttributesWithoutScreenViewId(rec->_attributes);
+                rec->_hasEmitted = NO;
+                rec->_needsReemit = YES;
+            }
+        }
+    }
     if (!preserveClaims) {
         t->_headState = nil;
         [t->_wrapperControllerClassCache removeAllObjects];
@@ -1578,7 +1698,18 @@ static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t, BOOL 
                 rec->_needsSessionReemit = YES;
             }
         }
-        if (cur->_activeClaim != nil || cur->_presentedClaims.count > 0 || cur->_suspendedClaims.count > 0) {
+        if (!preserveWrapperRoutes) {
+            cur->_wrapperRoute = nil;
+        } else if (cur->_wrapperRoute != nil) {
+            if (cur->_wrapperRoute->_hadHostController && cur->_wrapperRoute->_hostController == nil) {
+                cur->_wrapperRoute = nil;
+            } else {
+                cur->_wrapperRoute->_attributes = MPWrapperAttributesWithoutScreenViewId(cur->_wrapperRoute->_attributes);
+                cur->_wrapperRoute->_hasEmitted = NO;
+                cur->_wrapperRoute->_needsReemit = YES;
+            }
+        }
+        if (cur->_activeClaim != nil || cur->_presentedClaims.count > 0 || cur->_suspendedClaims.count > 0 || cur->_wrapperRoute != nil) {
             cur->_next = keptHead;
             keptHead = cur;
         } else {
@@ -1587,6 +1718,11 @@ static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t, BOOL 
         cur = next;
     }
     t->_headState = keptHead;
+}
+
+static BOOL MPNullableStringsEqual(__unsafe_unretained NSString * _Nullable a,
+                                   __unsafe_unretained NSString * _Nullable b) {
+    return (a == b) || (a != nil && b != nil && [a isEqualToString:b]);
 }
 
 static BOOL MPCanTrackNow(__unsafe_unretained MPAutoScreenTracker *t) {
@@ -1602,6 +1738,346 @@ static BOOL MPCanTrackNow(__unsafe_unretained MPAutoScreenTracker *t) {
     BOOL isOptedOut = optedOut ? optedOut() : (hasSM ? (sm ? sm.optOut : YES) : NO);
     BOOL isLatched = manualLatched ? manualLatched() : (sm ? [sm isManualScreenLoggingLatched] : NO);
     return !isOptedOut && !isLatched;
+}
+
+static void MPNotifyAutoScreenEnabledObservers(__unsafe_unretained MPAutoScreenTracker *t) {
+    [t->_lock lock];
+    if (t->_notifyingObservers) {
+        t->_pendingObserverNotify = YES;
+        [t->_lock unlock];
+        return;
+    }
+    t->_notifyingObservers = YES;
+    for (;;) {
+        t->_pendingObserverNotify = NO;
+        [t->_lock unlock];
+        BOOL active = MPCanTrackNow(t);
+        NSArray<void (^)(BOOL)> *callbacks = nil;
+        [t->_lock lock];
+        if (t->_lastNotifiedActiveState != active) {
+            t->_lastNotifiedActiveState = active;
+            if (t->_enabledObservers.count > 0) {
+                callbacks = [t->_enabledObservers.allValues copy];
+            }
+        }
+        [t->_lock unlock];
+        for (void (^cb)(BOOL) in callbacks) {
+            cb(active);
+        }
+        [t->_lock lock];
+        if (!t->_pendingObserverNotify) {
+            t->_notifyingObservers = NO;
+            [t->_lock unlock];
+            return;
+        }
+    }
+}
+
+static id _Nullable MPDeepCopyWrapperValue(__unsafe_unretained id _Nullable obj, NSInteger depth) {
+    if (obj == nil || depth >= 16) {
+        return nil;
+    }
+    if ([obj isKindOfClass:[NSString class]]) {
+        return [(NSString *)obj copy];
+    }
+    if ([obj isKindOfClass:[NSNumber class]] ||
+        [obj isKindOfClass:[NSNull class]] ||
+        [obj isKindOfClass:[NSDate class]] ||
+        [obj isKindOfClass:[NSData class]]) {
+        return [obj copy];
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSArray *arr = (NSArray *)obj;
+        NSMutableArray *outArr = [NSMutableArray arrayWithCapacity:arr.count];
+        for (id elem in arr) {
+            id copiedElem = MPDeepCopyWrapperValue(elem, depth + 1);
+            if (copiedElem != nil) {
+                [outArr addObject:copiedElem];
+            }
+        }
+        return [outArr copy];
+    }
+    if ([obj isKindOfClass:[NSSet class]]) {
+        NSSet *set = (NSSet *)obj;
+        NSMutableSet *outSet = [NSMutableSet setWithCapacity:set.count];
+        for (id elem in set) {
+            id copiedElem = MPDeepCopyWrapperValue(elem, depth + 1);
+            if (copiedElem != nil) {
+                [outSet addObject:copiedElem];
+            }
+        }
+        return [outSet copy];
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        NSMutableDictionary *outDict = [NSMutableDictionary dictionaryWithCapacity:dict.count];
+        [dict enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+            if (![k isKindOfClass:[NSString class]]) return;
+            NSString *copiedKey = [(NSString *)k copy];
+            id copiedVal = MPDeepCopyWrapperValue(v, depth + 1);
+            if (copiedVal != nil) {
+                outDict[copiedKey] = copiedVal;
+            }
+        }];
+        return [outDict copy];
+    }
+    return [obj conformsToProtocol:@protocol(NSCopying)] ? [obj copy] : obj;
+}
+
+static NSDictionary<NSString *, id> * _Nullable MPDeepCopyWrapperAttributes(
+    __unsafe_unretained NSDictionary<NSString *, id> * _Nullable attributes
+) {
+    if (![attributes isKindOfClass:[NSDictionary class]] || attributes.count == 0) {
+        return nil;
+    }
+    NSMutableDictionary<NSString *, id> *copied = [NSMutableDictionary dictionaryWithCapacity:attributes.count];
+    [attributes enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+        if (![key isKindOfClass:[NSString class]]) return;
+        NSString *copiedKey = [(NSString *)key copy];
+        if (copiedKey.length == 0 || (NSInteger)copiedKey.length > LIMIT_ATTR_KEY_LENGTH) return;
+        id copiedVal = MPDeepCopyWrapperValue(obj, 0);
+        if (copiedVal == nil) return;
+        if ([copiedVal isKindOfClass:[NSString class]] &&
+            (NSInteger)((NSString *)copiedVal).length > LIMIT_ATTR_VALUE_LENGTH) {
+            return;
+        }
+        copied[copiedKey] = copiedVal;
+    }];
+    return copied.count > 0 ? [copied copy] : nil;
+}
+
+static BOOL MPPresentedChainHasNoTrack(__unsafe_unretained MPAutoScreenTracker *t,
+                                       __unsafe_unretained UIViewController * _Nullable vc) {
+    UIViewController *anchor = vc;
+    for (NSInteger anchorDepth = 0; anchor && anchorDepth < 32; anchor = anchor.parentViewController, anchorDepth++) {
+        UIViewController *presented = anchor.presentedViewController;
+        for (NSInteger depth = 0; presented && depth < 32; depth++) {
+            if (!presented.isBeingDismissed) {
+                if (MPHasNoTrack(t, presented)) return YES;
+                int childDepth = 0;
+                for (UIViewController *child = MPFullBoundsChild(presented); child && childDepth < 32; child = MPFullBoundsChild(child), childDepth++) {
+                    if (MPHasNoTrack(t, child)) return YES;
+                }
+            }
+            presented = presented.presentedViewController;
+        }
+    }
+    return NO;
+}
+
+static BOOL MPIsBlockedByPresentedController(__unsafe_unretained MPAutoScreenTracker *t,
+                                             __unsafe_unretained UIViewController *vc) {
+    return MPIsAnyModalPresentedAbove(t, vc) || MPPresentedChainHasNoTrack(t, vc);
+}
+
+static BOOL MPControllerOrAncestorHasNoTrack(__unsafe_unretained MPAutoScreenTracker *t,
+                                             __unsafe_unretained UIViewController * _Nullable vc,
+                                             __unsafe_unretained UIViewController * _Nullable stopAt) {
+    if (!vc) return NO;
+    int depth = 0;
+    for (UIViewController *child = MPFullBoundsChild(vc); child && depth < 32; child = MPFullBoundsChild(child), depth++) {
+        if (MPHasNoTrack(t, child)) return YES;
+    }
+    for (UIViewController *cur = vc; cur; cur = cur.parentViewController) {
+        if (MPHasNoTrack(t, cur)) return YES;
+        if (stopAt && cur == stopAt) break;
+    }
+    return NO;
+}
+
+static NSDictionary<NSString *, id> *MPWrapperAttributesWithAutoFlag(
+    __unsafe_unretained NSDictionary<NSString *, id> * _Nullable attributes
+) {
+    if (attributes.count == 0) {
+        return @{ @"is_auto_page_view": @"true" };
+    }
+    NSMutableDictionary<NSString *, id> *merged = [attributes mutableCopy];
+    merged[@"is_auto_page_view"] = @"true";
+    return [merged copy];
+}
+
+static void MPSettleDeferredScenes(__unsafe_unretained MPAutoScreenTracker *t,
+                                   __unsafe_unretained NSArray<MPAutoScreenDeferredSettle *> * _Nullable targets);
+
+static uint64_t MPBeginPendingAutoEmissionLocked(__unsafe_unretained MPAutoScreenTracker *t,
+                                                 __unsafe_unretained MPAutoScreenSceneState *s,
+                                                 uint64_t emitId,
+                                                 uint64_t evalGen,
+                                                 uint64_t *outPrevActivityOrder) {
+    uint64_t prevActivityOrder = s->_lastActivityOrder;
+    if (++t->_activitySequence == 0) t->_activitySequence = 1;
+    uint64_t activityOrder = t->_activitySequence;
+    s->_lastActivityOrder = activityOrder;
+    s->_suppressedReturnOrder = 0;
+    s->_deferredPeerInvalidationOrder = 0;
+    s->_suppressedReturnRoot = nil;
+    MPAutoScreenPendingClaim *pendingEmission = [[MPAutoScreenPendingClaim alloc] init];
+    pendingEmission->_token = emitId;
+    pendingEmission->_sceneKey = s->_key;
+    pendingEmission->_generation = evalGen;
+    pendingEmission->_activityOrder = activityOrder;
+    [t->_pendingAutoEmissions addObject:pendingEmission];
+    if (outPrevActivityOrder) *outPrevActivityOrder = prevActivityOrder;
+    return activityOrder;
+}
+
+static void MPRollbackWrapperEmission(__unsafe_unretained MPAutoScreenTracker *t,
+                                      uintptr_t key,
+                                      uint64_t emitId,
+                                      uint64_t gen,
+                                      BOOL prevLogged,
+                                      uint64_t activityOrder,
+                                      uint64_t prevActivityOrder,
+                                      NSDictionary<NSString *, id> * _Nullable rollbackAttributes) {
+    [t->_lock lock];
+    for (NSInteger i = (NSInteger)t->_pendingAutoEmissions.count - 1; i >= 0; i--) {
+        if (t->_pendingAutoEmissions[(NSUInteger)i]->_activityOrder == activityOrder) {
+            [t->_pendingAutoEmissions removeObjectAtIndex:(NSUInteger)i];
+            break;
+        }
+    }
+    if (t->_stateGeneration == gen) {
+        MPAutoScreenSceneState *s = MPFindStateLocked(t, key);
+        if (s) {
+            if (s->_lastActivityOrder == activityOrder) {
+                s->_lastActivityOrder = prevActivityOrder;
+            }
+            if (s->_wrapperRoute && s->_wrapperRoute->_emissionId == emitId) {
+                s->_wrapperRoute->_hasEmitted = NO;
+                s->_wrapperRoute->_needsReemit = YES;
+                if (s->_emissionId == emitId && rollbackAttributes != nil) {
+                    s->_wrapperRoute->_attributes = rollbackAttributes;
+                }
+            }
+            if (s->_emissionId == emitId) {
+                MPStateClear(s, NO);
+            }
+        }
+        if (!prevLogged) {
+            BOOL anyActive = NO;
+            for (MPAutoScreenSceneState *cur = t->_headState; cur; cur = cur->_next) {
+                if (cur->_activeController || (cur->_wrapperRoute && cur->_wrapperRoute->_hasEmitted)) {
+                    anyActive = YES;
+                    break;
+                }
+            }
+            if (!anyActive) t->_hasLoggedInitialScreenInSession = NO;
+        }
+    }
+    MPClearStaleSuppressedReturnsLocked(t);
+    [t->_lock unlock];
+}
+
+static const NSUInteger kMPMaxWrapperRouteScreenViewIds = 64;
+
+static void MPRecordWrapperRouteScreenViewIdLocked(__unsafe_unretained MPAutoScreenTracker *t,
+                                                   NSString * _Nullable routeKey,
+                                                   NSString * _Nullable screenViewId) {
+    if (routeKey.length == 0 || screenViewId.length == 0) return;
+    [t->_wrapperRouteScreenViewIdOrder removeObject:routeKey];
+    t->_wrapperRouteScreenViewIds[routeKey] = [screenViewId copy];
+    [t->_wrapperRouteScreenViewIdOrder addObject:[routeKey copy]];
+    while (t->_wrapperRouteScreenViewIdOrder.count > kMPMaxWrapperRouteScreenViewIds) {
+        NSString *oldestKey = t->_wrapperRouteScreenViewIdOrder.firstObject;
+        [t->_wrapperRouteScreenViewIdOrder removeObjectAtIndex:0];
+        if (oldestKey) {
+            [t->_wrapperRouteScreenViewIds removeObjectForKey:oldestKey];
+        }
+    }
+}
+
+static void MPDispatchWrapperEmission(
+    __unsafe_unretained MPAutoScreenTracker *t,
+    uintptr_t key,
+    uint64_t emitId,
+    uint64_t evalGen,
+    BOOL previousHasLogged,
+    uint64_t activityOrder,
+    uint64_t prevActivityOrder,
+    NSString *emitName,
+    NSString * _Nullable emitRouteKey,
+    NSDictionary<NSString *, id> * _Nullable emitAttributes,
+    UIViewController * _Nullable emitController,
+    UIWindowScene * _Nullable resolvedScene,
+    void (^ _Nullable emitWrapper)(NSString *, NSDictionary<NSString *, id> *, UIViewController * _Nullable, UIWindowScene * _Nullable, void (^)(BOOL)),
+    void (^ _Nullable emitAuto)(NSString *, NSDictionary<NSString *, id> *, UIViewController *, UIWindowScene * _Nullable, void (^)(BOOL)),
+    MPStateMachine_PRIVATE * _Nullable sm,
+    BOOL hasSM
+) {
+    if (!MPCanTrackNow(t)) {
+        MPRollbackWrapperEmission(t, key, emitId, evalGen, previousHasLogged, activityOrder, prevActivityOrder, emitAttributes);
+        return;
+    }
+    NSDictionary<NSString *, id> *attrs = MPWrapperAttributesWithAutoFlag(emitAttributes);
+    __block NSString *mintedScreenViewId = nil;
+    __weak MPAutoScreenTracker *weakSelf = t;
+    void (^done)(BOOL) = ^(BOOL succeeded) {
+        void (^finish)(void) = ^{
+            MPAutoScreenTracker *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (succeeded) {
+                NSMutableArray<MPAutoScreenDeferredSettle *> *toSettle = nil;
+                [strongSelf->_lock lock];
+                BOOL matched = NO;
+                for (NSInteger i = (NSInteger)strongSelf->_pendingAutoEmissions.count - 1; i >= 0; i--) {
+                    if (strongSelf->_pendingAutoEmissions[(NSUInteger)i]->_activityOrder == activityOrder) {
+                        [strongSelf->_pendingAutoEmissions removeObjectAtIndex:(NSUInteger)i];
+                        matched = YES;
+                        break;
+                    }
+                }
+                if (matched && strongSelf->_enabled && strongSelf->_stateGeneration == evalGen) {
+                    toSettle = MPInvalidateOtherScenesLocked(strongSelf, key, activityOrder);
+                }
+                if (matched) {
+                    MPClearStaleSuppressedReturnsLocked(strongSelf);
+                }
+                [strongSelf->_lock unlock];
+                if (toSettle.count > 0) {
+                    MPSettleDeferredScenes(strongSelf, toSettle);
+                }
+            } else {
+                if (emitRouteKey.length > 0 && mintedScreenViewId.length > 0) {
+                    [strongSelf->_lock lock];
+                    if ([strongSelf->_wrapperRouteScreenViewIds[emitRouteKey] isEqualToString:mintedScreenViewId]) {
+                        [strongSelf->_wrapperRouteScreenViewIds removeObjectForKey:emitRouteKey];
+                        [strongSelf->_wrapperRouteScreenViewIdOrder removeObject:emitRouteKey];
+                    }
+                    [strongSelf->_lock unlock];
+                }
+                MPRollbackWrapperEmission(strongSelf, key, emitId, evalGen, previousHasLogged, activityOrder, prevActivityOrder, emitAttributes);
+            }
+        };
+        if ([NSThread isMainThread]) {
+            finish();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), finish);
+        }
+    };
+    if (emitWrapper) {
+        emitWrapper(emitName, attrs, emitController, resolvedScene, done);
+    } else if (emitAuto && emitController != nil) {
+        emitAuto(emitName, attrs, emitController, resolvedScene, done);
+    } else if (sm) {
+        if (!sm.optOut && ![sm isManualScreenLoggingLatched]) {
+            mintedScreenViewId = [MParticle.sharedInstance mp_logWrapperScreen:emitName
+                                                                    attributes:emitAttributes
+                                                                    controller:emitController
+                                                                         scene:resolvedScene
+                                                                    completion:done];
+        } else {
+            done(NO);
+        }
+    } else {
+        done(NO);
+    }
+    if (emitRouteKey.length > 0 && mintedScreenViewId.length > 0) {
+        [t->_lock lock];
+        if (t->_stateGeneration == evalGen) {
+            MPRecordWrapperRouteScreenViewIdLocked(t, emitRouteKey, mintedScreenViewId);
+        }
+        [t->_lock unlock];
+    }
 }
 
 static void MPRollbackEmission(__unsafe_unretained MPAutoScreenTracker *t,
@@ -1890,7 +2366,15 @@ static void MPScheduleSettleWithActiveRequirement(__unsafe_unretained MPAutoScre
         if (strongScene) {
             if (effectiveRequireActive && strongScene.activationState != UISceneActivationStateForegroundActive) return;
             if (!MPIsEligibleScene(strongScene)) return;
-            resolvedRoot = MPPrimaryWindow(strongScene.windows).rootViewController;
+            NSArray<UIWindow *> *sceneWindows = strongScene.windows;
+            UIWindow *hintWindow = strongHint.viewIfLoaded.window;
+            if (hintWindow && !MPWindowsContain(sceneWindows, hintWindow) &&
+                !hintWindow.isHidden && hintWindow.windowLevel == UIWindowLevelNormal &&
+                hintWindow.windowScene == strongScene) {
+                resolvedRoot = hintWindow.rootViewController ?: strongHint;
+            } else {
+                resolvedRoot = MPPrimaryWindow(sceneWindows).rootViewController;
+            }
         } else {
             NSArray<UIWindow *> *legacy = MPLegacyWindows(MPSharedApp());
             UIWindow *hintWindow = strongHint.viewIfLoaded.window;
@@ -1908,29 +2392,178 @@ static void MPScheduleSettle(__unsafe_unretained MPAutoScreenTracker *t, __unsaf
 static void MPEvaluateInitialIfNeeded(__unsafe_unretained MPAutoScreenTracker * _Nullable t) {
     if (!t || ![NSThread isMainThread] || !MPCanTrackNow(t)) return;
     UIApplication *app = MPSharedApp();
-    if (!app) return;
     [t->_lock lock];
     BOOL alreadyLogged = t->_hasLoggedInitialScreenInSession;
     [t->_lock unlock];
     if (alreadyLogged) return;
 
-    BOOL hasWindowScene = NO;
-    for (UIScene *raw in app.connectedScenes) {
-        if ([raw isKindOfClass:[UIWindowScene class]]) { hasWindowScene = YES; break; }
-    }
+    BOOL hasWindowScene = MPConnectedWindowScenes(app).count > 0;
     UIWindowScene *targetScene = nil;
     UIViewController *targetRoot = nil;
+    NSArray<UIWindow *> *legacy = nil;
     if (hasWindowScene) {
         targetScene = MPEligibleWindowScene(app);
         if (targetScene) targetRoot = MPPrimaryWindow(targetScene.windows).rootViewController;
-    } else if (app.applicationState != UIApplicationStateBackground) {
-        NSArray<UIWindow *> *legacy = MPLegacyWindows(app);
-        if (!legacy) return;
-        targetRoot = MPPrimaryWindow(legacy).rootViewController;
-    } else {
+    } else if (app && app.applicationState != UIApplicationStateBackground) {
+        legacy = MPLegacyWindows(app);
+        if (legacy) targetRoot = MPPrimaryWindow(legacy).rootViewController;
+    }
+    {
+        NSMutableArray *candidateScenes = nil;
+        NSMutableArray *candidateWindows = nil;
+        NSMutableArray *candidateHosts = nil;
+        [t->_lock lock];
+        if (t->_enabled) {
+            for (MPAutoScreenSceneState *cur = t->_headState; cur; cur = cur->_next) {
+                MPAutoScreenWrapperRouteRecord *rec = cur->_wrapperRoute;
+                if (!rec) continue;
+                if (rec->_hadHostController && rec->_hostController == nil) {
+                    cur->_wrapperRoute = nil;
+                    continue;
+                }
+                if (!(rec->_needsReemit || !rec->_hasEmitted) || rec->_name.length == 0) continue;
+                if (cur->_scene != nil || !hasWindowScene) {
+                    if (!candidateScenes) {
+                        candidateScenes = [[NSMutableArray alloc] init];
+                        candidateWindows = [[NSMutableArray alloc] init];
+                        candidateHosts = [[NSMutableArray alloc] init];
+                    }
+                    [candidateScenes addObject:cur->_scene ?: (id)[NSNull null]];
+                    [candidateWindows addObject:cur->_window ?: (id)[NSNull null]];
+                    [candidateHosts addObject:rec->_hostController ?: (id)[NSNull null]];
+                }
+            }
+        }
+        [t->_lock unlock];
+        UIWindowScene *matchedScene = nil;
+        UIViewController *matchedRoot = nil;
+        NSInteger matchedCount = 0;
+        for (NSUInteger i = 0; i < candidateScenes.count; i++) {
+            id rawScene = candidateScenes[i];
+            id rawWindow = candidateWindows[i];
+            id rawHost = candidateHosts[i];
+            UIWindowScene *sc = (rawScene != [NSNull null]) ? (UIWindowScene *)rawScene : nil;
+            UIViewController *hostVC = (rawHost != [NSNull null]) ? (UIViewController *)rawHost : nil;
+            UIWindow *w = (rawWindow != [NSNull null]) ? (UIWindow *)rawWindow : hostVC.viewIfLoaded.window;
+            if (w == nil) continue;
+            if (targetRoot != nil && hostVC != nil && MPIsInRootHierarchy(hostVC, targetRoot)) continue;
+            if (sc != nil) {
+                if (!MPIsEligibleScene(sc) || w.windowScene != sc) continue;
+                if (sc == targetScene && MPWindowsContain(sc.windows, w)) continue;
+            } else {
+                if (hasWindowScene || (app && app.applicationState == UIApplicationStateBackground)) continue;
+                if (legacy && MPWindowsContain(legacy, w)) continue;
+            }
+            if (w.isHidden || w.windowLevel != UIWindowLevelNormal || w.rootViewController == nil) continue;
+            matchedScene = sc;
+            matchedRoot = w.rootViewController;
+            matchedCount++;
+        }
+        if (matchedCount == 1) {
+            targetScene = matchedScene;
+            targetRoot = matchedRoot;
+        }
+    }
+    if (!targetRoot) {
+        if (hasWindowScene || (app && app.applicationState == UIApplicationStateBackground)) {
+            return;
+        }
+        MPAutoScreenWrapperRouteRecord *pendingWrapper = nil;
+        uintptr_t pendingKey = 0;
+        UIViewController *pendingController = nil;
+        UIWindowScene *pendingScene = nil;
+        uint64_t emitId = 0;
+        uint64_t evalGen = 0;
+        BOOL previousHasLogged = NO;
+        void (^emitWrapper)(NSString *, NSDictionary<NSString *, id> *, UIViewController * _Nullable, UIWindowScene * _Nullable, void (^)(BOOL)) = nil;
+        void (^emitAuto)(NSString *, NSDictionary<NSString *, id> *, UIViewController *, UIWindowScene * _Nullable, void (^)(BOOL)) = nil;
+        MPStateMachine_PRIVATE *sm = nil;
+        BOOL hasSM = NO;
+        NSMutableArray<MPAutoScreenWrapperRouteRecord *> *candidates = nil;
+        [t->_lock lock];
+        if (t->_enabled) {
+            for (MPAutoScreenSceneState *cur = t->_headState; cur; cur = cur->_next) {
+                MPAutoScreenWrapperRouteRecord *rec = cur->_wrapperRoute;
+                if (!rec) continue;
+                if (rec->_hadHostController && rec->_hostController == nil) {
+                    cur->_wrapperRoute = nil;
+                    continue;
+                }
+                if (cur->_scene != nil) continue;
+                if ((rec->_needsReemit || !rec->_hasEmitted) && rec->_name.length > 0) {
+                    if (!candidates) candidates = [[NSMutableArray alloc] init];
+                    [candidates addObject:rec];
+                }
+            }
+        }
+        [t->_lock unlock];
+
+        MPAutoScreenWrapperRouteRecord *eligibleCandidate = nil;
+        for (MPAutoScreenWrapperRouteRecord *rec in candidates) {
+            UIViewController *candidateHost = rec->_hostController;
+            if (candidateHost != nil &&
+                (MPControllerOrAncestorHasNoTrack(t, candidateHost, nil) ||
+                 MPIsBlockedByPresentedController(t, candidateHost) ||
+                 (candidateHost.isViewLoaded && candidateHost.view.window != nil && !MPIsControllerVisible(candidateHost)))) {
+                continue;
+            }
+            eligibleCandidate = rec;
+            break;
+        }
+        if (!eligibleCandidate) return;
+
+        NSDictionary<NSString *, id> *pendingEmitAttrs = nil;
+        uint64_t activityOrder = 0;
+        uint64_t prevActivityOrder = 0;
+        [t->_lock lock];
+        if (t->_enabled) {
+            for (MPAutoScreenSceneState *cur = t->_headState; cur; cur = cur->_next) {
+                MPAutoScreenWrapperRouteRecord *rec = cur->_wrapperRoute;
+                if (rec != eligibleCandidate) continue;
+                if (rec->_hadHostController && rec->_hostController == nil) {
+                    cur->_wrapperRoute = nil;
+                    break;
+                }
+                if (cur->_scene == nil && (rec->_needsReemit || !rec->_hasEmitted) && rec->_name.length > 0) {
+                    if (++t->_emissionSequence == 0) t->_emissionSequence = 1;
+                    emitId = t->_emissionSequence;
+                    evalGen = t->_stateGeneration;
+                    previousHasLogged = t->_hasLoggedInitialScreenInSession;
+                    pendingEmitAttrs = rec->_attributes;
+                    rec->_attributes = MPWrapperAttributesWithoutScreenViewId(pendingEmitAttrs);
+                    rec->_emissionId = emitId;
+                    rec->_hasEmitted = YES;
+                    rec->_needsReemit = NO;
+                    pendingWrapper = rec;
+                    pendingKey = cur->_key;
+                    pendingController = rec->_hostController;
+                    pendingScene = cur->_scene;
+                    cur->_activeController = pendingController;
+                    cur->_activeScreenName = [rec->_name copy];
+                    cur->_emissionId = emitId;
+                    cur->_committedClaim = nil;
+                    t->_hasLoggedInitialScreenInSession = YES;
+                    activityOrder = MPBeginPendingAutoEmissionLocked(t, cur, emitId, evalGen, &prevActivityOrder);
+                    emitWrapper = t->_emitWrapperScreen;
+                    emitAuto = t->_emitAutomaticScreen;
+                    sm = t->_stateMachine;
+                    hasSM = t->_hasStateMachine;
+                }
+                break;
+            }
+        }
+        [t->_lock unlock];
+        if (pendingWrapper) {
+            MPDispatchWrapperEmission(
+                t, pendingKey, emitId, evalGen, previousHasLogged,
+                activityOrder, prevActivityOrder,
+                pendingWrapper->_name, pendingWrapper->_routeKey, pendingEmitAttrs,
+                pendingController, pendingScene,
+                emitWrapper, emitAuto, sm, hasSM
+            );
+        }
         return;
     }
-    if (!targetRoot) return;
     uintptr_t key = MPSceneKey(targetScene);
     [t->_lock lock];
     MPAutoScreenSceneState *st = MPFindStateLocked(t, key);
@@ -1984,16 +2617,30 @@ static void MPInstallHooksOnce(void) {
     sIsWindowSceneEligibleOverride = [override copy];
 }
 
++ (nullable NSArray<UIWindowScene *> * (^)(UIApplication *))connectedWindowScenesOverride {
+    return sConnectedWindowScenesOverride;
+}
+
++ (void)setConnectedWindowScenesOverride:(nullable NSArray<UIWindowScene *> * (^)(UIApplication *))override {
+    sConnectedWindowScenesOverride = [override copy];
+}
+
 - (instancetype)init {
     if ((self = [super init])) {
         _lock = [[NSLock alloc] init];
         _pendingSwiftUIClaims = [[NSMutableArray alloc] init];
         _pendingAutoEmissions = [[NSMutableArray alloc] init];
         _noTrackCounts = [NSMapTable weakToStrongObjectsMapTable];
+        _enabledObservers = [[NSMutableDictionary alloc] init];
+        _wrapperRouteScreenViewIds = [[NSMutableDictionary alloc] init];
+        _wrapperRouteScreenViewIdOrder = [[NSMutableArray alloc] init];
+        _pendingUnattachedWrapperRoutes = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)
+                                                                valueOptions:NSPointerFunctionsStrongMemory];
         _wrapperControllerClassCache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality)
                                                              valueOptions:NSPointerFunctionsStrongMemory];
         _wrapperViewClassCache = [NSMapTable mapTableWithKeyOptions:(NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality)
                                                        valueOptions:NSPointerFunctionsStrongMemory];
+        _retiredStateMachines = [NSHashTable hashTableWithOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)];
     }
     return self;
 }
@@ -2004,9 +2651,16 @@ static void MPInstallHooksOnce(void) {
 
 - (void)attachStateMachine:(MPStateMachine_PRIVATE *)stateMachine {
     [_lock lock];
+    if (stateMachine != nil) {
+        [_retiredStateMachines removeObject:stateMachine];
+    }
+    if (_hasStateMachine && _stateMachine != stateMachine) {
+        MPClearStateLocked(self, YES, YES, NO);
+    }
     _stateMachine = stateMachine;
     _hasStateMachine = YES;
     [_lock unlock];
+    MPNotifyAutoScreenEnabledObservers(self);
 }
 
 - (void)configureCallbacksWithIsOptedOut:(nullable BOOL (^)(void))isOptedOut
@@ -2017,6 +2671,13 @@ static void MPInstallHooksOnce(void) {
     if (isManualLatched) _isManualLatchedProvider = [isManualLatched copy];
     if (emit) _emitAutomaticScreen = [emit copy];
     [_lock unlock];
+    MPNotifyAutoScreenEnabledObservers(self);
+}
+
+- (void)configureWrapperEmitCallback:(nullable void (^)(NSString *, NSDictionary<NSString *, id> *, UIViewController * _Nullable, UIWindowScene * _Nullable, void (^)(BOOL)))emitWrapper {
+    [_lock lock];
+    _emitWrapperScreen = [emitWrapper copy];
+    [_lock unlock];
 }
 
 - (BOOL)isEnabled {
@@ -2024,6 +2685,35 @@ static void MPInstallHooksOnce(void) {
     BOOL v = _enabled;
     [_lock unlock];
     return v;
+}
+
+- (BOOL)isAutoScreenTrackingActive {
+    return MPCanTrackNow(self);
+}
+
+- (nullable id)addAutoScreenEnabledObserver:(void (^)(BOOL active))observer {
+    if (!observer) return nil;
+    [_lock lock];
+    if (++_observerSequence == 0) _observerSequence = 1;
+    NSNumber *token = @(_observerSequence);
+    _enabledObservers[token] = [observer copy];
+    [_lock unlock];
+    return token;
+}
+
+- (void)removeAutoScreenEnabledObserver:(nullable id)token {
+    if (![token isKindOfClass:[NSNumber class]]) return;
+    [_lock lock];
+    [_enabledObservers removeObjectForKey:(NSNumber *)token];
+    [_lock unlock];
+}
+
+- (void)notifyAutoScreenActiveStateDidChange {
+    MPNotifyAutoScreenEnabledObservers(self);
+}
+
++ (nullable NSDictionary<NSString *, id> *)sanitizedWrapperAttributes:(nullable NSDictionary<NSString *, id> *)attributes {
+    return MPDeepCopyWrapperAttributes(attributes);
 }
 
 - (BOOL)areHooksInstalled {
@@ -2066,13 +2756,14 @@ static void MPInstallHooksOnce(void) {
     }
     BOOL shouldEvaluateInitial = newEnabled && !wasEnabled && !_hasLoggedInitialScreenInSession;
     if (!newEnabled) {
-        MPClearStateLocked(self, YES, NO);
+        MPClearStateLocked(self, YES, NO, YES);
         if (_observing) {
             _observing = NO;
             [[NSNotificationCenter defaultCenter] removeObserver:self];
         }
     }
     [_lock unlock];
+    MPNotifyAutoScreenEnabledObservers(self);
     if (shouldEvaluateInitial) [self reEvaluateVisibleScreenIfEnabled];
 }
 
@@ -2084,14 +2775,299 @@ static void MPInstallHooksOnce(void) {
 
 - (void)resetSessionState {
     [_lock lock];
-    MPClearStateLocked(self, YES, YES);
+    MPClearStateLocked(self, YES, YES, YES);
     [_lock unlock];
+}
+
+- (void)resetWorkspaceState {
+    [_lock lock];
+    if (_hasStateMachine) {
+        if (_stateMachine != nil) {
+            [_retiredStateMachines addObject:_stateMachine];
+        }
+        _stateMachine = nil;
+        _enabled = NO;
+        if (_observing) {
+            _observing = NO;
+            [[NSNotificationCenter defaultCenter] removeObserver:self];
+        }
+    }
+    MPClearStateLocked(self, YES, YES, NO);
+    [_lock unlock];
+    MPNotifyAutoScreenEnabledObservers(self);
 }
 
 - (void)resetAllState {
     [_lock lock];
-    MPClearStateLocked(self, NO, NO);
+    [_retiredStateMachines removeAllObjects];
+    MPClearStateLocked(self, NO, NO, NO);
     [_lock unlock];
+    MPNotifyAutoScreenEnabledObservers(self);
+}
+
+- (void)reportWrapperRouteWithName:(nullable NSString *)screenName
+                          routeKey:(nullable NSString *)routeKey
+                        attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                        controller:(UIViewController *)controller
+                             scene:(nullable UIWindowScene *)scene {
+    [self reportWrapperRouteWithName:screenName
+                            routeKey:routeKey
+                          attributes:attributes
+                          controller:controller
+                               scene:scene
+                        stateMachine:nil];
+}
+
+- (void)reportWrapperRouteWithName:(nullable NSString *)screenName
+                          routeKey:(nullable NSString *)routeKey
+                        attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                        controller:(UIViewController *)controller
+                             scene:(nullable UIWindowScene *)scene
+                      stateMachine:(nullable MPStateMachine_PRIVATE *)expectedStateMachine {
+    if (![NSThread isMainThread]) {
+        MPILogDebug(@"Ignoring wrapper route report: must be called on the main thread.");
+        return;
+    }
+    if (![controller isKindOfClass:[UIViewController class]]) {
+        MPILogDebug(@"Ignoring wrapper route report: host controller is required.");
+        return;
+    }
+    if (![screenName isKindOfClass:[NSString class]] || screenName.length == 0) return;
+    if ([MPStateMachine_PRIVATE isAppExtension]) return;
+
+    [_lock lock];
+    if (expectedStateMachine != nil) {
+        if ([_retiredStateMachines containsObject:expectedStateMachine]) {
+            [_lock unlock];
+            return;
+        }
+        if (_hasStateMachine && _stateMachine != nil) {
+            if (_stateMachine != expectedStateMachine) {
+                [_lock unlock];
+                return;
+            }
+        } else {
+            _stateMachine = expectedStateMachine;
+            _hasStateMachine = YES;
+        }
+    }
+    BOOL active = _enabled;
+    BOOL (^optedOut)(void) = _isOptedOutProvider;
+    BOOL (^manualLatched)(void) = _isManualLatchedProvider;
+    MPStateMachine_PRIVATE *sm = _stateMachine;
+    BOOL hasSM = _hasStateMachine;
+    [_lock unlock];
+
+    BOOL isOptedOut = optedOut ? optedOut() : (hasSM ? (sm ? sm.optOut : YES) : NO);
+    if (isOptedOut) return;
+
+    BOOL isLatched = manualLatched ? manualLatched() : (sm ? [sm isManualScreenLoggingLatched] : NO);
+    if (isLatched) {
+        if (active) {
+            BOOL shouldLogWarning = NO;
+            [_lock lock];
+            if (!_hasLoggedManualLatchWrapperWarning) {
+                _hasLoggedManualLatchWrapperWarning = YES;
+                shouldLogWarning = YES;
+            }
+            [_lock unlock];
+            if (shouldLogWarning) {
+                MPILogDebug(@"Auto screen tracking suppressed wrapper route because native manual screen logging is latched for this app version.");
+            }
+        }
+        return;
+    }
+
+    NSString *copiedName = [screenName copy];
+    NSString *copiedRouteKey = [routeKey isKindOfClass:[NSString class]] ? [routeKey copy] : nil;
+    NSDictionary<NSString *, id> *copiedAttributes = MPDeepCopyWrapperAttributes(attributes);
+
+    UIApplication *app = MPSharedApp();
+    NSArray<UIWindowScene *> *connectedScenes = MPConnectedWindowScenes(app);
+    BOOL hasWindowScene = connectedScenes.count > 0;
+
+    UIViewController *resolvedController = controller;
+    UIWindow *resolvedWindow = resolvedController.viewIfLoaded.window;
+    UIWindowScene *resolvedScene = scene ?: resolvedWindow.windowScene;
+    if (!resolvedScene && !resolvedWindow && app) {
+        resolvedScene = MPEligibleWindowScene(app);
+        if (resolvedScene) {
+            resolvedWindow = MPPrimaryWindow(resolvedScene.windows);
+        } else if (!hasWindowScene && app.applicationState != UIApplicationStateBackground) {
+            resolvedWindow = MPPrimaryWindow(MPLegacyWindows(app) ?: @[]);
+        }
+    }
+
+    uintptr_t key = MPSceneKey(resolvedScene);
+    if (MPControllerOrAncestorHasNoTrack(self, resolvedController, nil)) {
+        [_lock lock];
+        [_pendingUnattachedWrapperRoutes removeObjectForKey:resolvedController];
+        MPAutoScreenSceneState *s = MPFindStateLocked(self, key);
+        if (s && s->_wrapperRoute != nil &&
+            (!s->_wrapperRoute->_hadHostController ||
+             s->_wrapperRoute->_hostController == nil ||
+             s->_wrapperRoute->_hostController == resolvedController)) {
+            s->_wrapperRoute = nil;
+        }
+        [_lock unlock];
+        return;
+    }
+
+    BOOL sceneEligible = resolvedScene
+        ? MPIsEligibleScene(resolvedScene)
+        : (!hasWindowScene && (!app || app.applicationState != UIApplicationStateBackground));
+    BOOL coveredByModal = MPIsBlockedByPresentedController(self, resolvedController);
+    UIWindow *hostWindow = resolvedController.viewIfLoaded.window;
+    UIViewController *hostWindowRoot = hostWindow.rootViewController;
+    BOOL hostAttachedAndVisible =
+        (hostWindow != nil &&
+         !hostWindow.isHidden &&
+         (resolvedScene == nil || hostWindow.windowScene == resolvedScene) &&
+         MPIsControllerVisible(resolvedController) &&
+         (hostWindowRoot == nil || MPIsInRootHierarchy(resolvedController, hostWindowRoot)));
+
+    MPAutoScreenClaimRecord *snapshotCommittedClaim = nil;
+    [_lock lock];
+    MPAutoScreenSceneState *snapState = MPFindStateLocked(self, key);
+    snapshotCommittedClaim = snapState ? snapState->_committedClaim : nil;
+    [_lock unlock];
+
+    BOOL wrapperSuspendsCommittedClaim = NO;
+    if (snapshotCommittedClaim != nil && snapshotCommittedClaim->_name.length > 0) {
+        UIViewController *committedOwner = snapshotCommittedClaim->_controller;
+        if (committedOwner && committedOwner != resolvedController &&
+            MPIsControllerPresentedAbove(resolvedController, committedOwner)) {
+            wrapperSuspendsCommittedClaim = YES;
+        }
+    }
+
+    [_lock lock];
+    if (expectedStateMachine != nil && _hasStateMachine && _stateMachine != expectedStateMachine) {
+        [_lock unlock];
+        return;
+    }
+    if (hostWindow == nil) {
+        MPAutoScreenWrapperRouteRecord *stored = [[MPAutoScreenWrapperRouteRecord alloc] init];
+        stored->_name = copiedName;
+        stored->_routeKey = copiedRouteKey;
+        stored->_attributes = copiedAttributes;
+        stored->_hostController = resolvedController;
+        stored->_hadHostController = YES;
+        stored->_hasEmitted = NO;
+        stored->_needsReemit = YES;
+        [_pendingUnattachedWrapperRoutes setObject:stored forKey:resolvedController];
+        [_lock unlock];
+        return;
+    }
+    [_pendingUnattachedWrapperRoutes removeObjectForKey:resolvedController];
+    MPAutoScreenSceneState *s = MPStateLocked(self, key);
+    MPStateRecordContainerLocked(s, resolvedScene, resolvedWindow);
+    MPAutoScreenWrapperRouteRecord *existing = s->_wrapperRoute;
+    BOOL sameHost = (existing != nil && existing->_hostController == resolvedController);
+    if (existing != nil &&
+        existing->_hasEmitted &&
+        !existing->_needsReemit &&
+        sameHost &&
+        [existing->_name isEqualToString:copiedName] &&
+        MPNullableStringsEqual(existing->_routeKey, copiedRouteKey)) {
+        [_lock unlock];
+        return;
+    }
+
+    if (!_enabled || !sceneEligible || coveredByModal || !hostAttachedAndVisible) {
+        if (!hostAttachedAndVisible &&
+            existing != nil &&
+            existing->_hadHostController &&
+            existing->_hostController != nil &&
+            existing->_hostController != resolvedController) {
+            [_lock unlock];
+            return;
+        }
+        MPAutoScreenWrapperRouteRecord *stored = [[MPAutoScreenWrapperRouteRecord alloc] init];
+        stored->_name = copiedName;
+        stored->_routeKey = copiedRouteKey;
+        stored->_attributes = copiedAttributes;
+        stored->_hostController = resolvedController;
+        stored->_hadHostController = YES;
+        stored->_hasEmitted = NO;
+        stored->_needsReemit = YES;
+        s->_wrapperRoute = stored;
+        [_lock unlock];
+        return;
+    }
+
+    if (++_emissionSequence == 0) _emissionSequence = 1;
+    uint64_t emitId = _emissionSequence;
+    uint64_t evalGen = _stateGeneration;
+    BOOL previousHasLogged = _hasLoggedInitialScreenInSession;
+
+    MPAutoScreenWrapperRouteRecord *rec = [[MPAutoScreenWrapperRouteRecord alloc] init];
+    rec->_name = copiedName;
+    rec->_routeKey = copiedRouteKey;
+    rec->_attributes = MPWrapperAttributesWithoutScreenViewId(copiedAttributes);
+    rec->_hostController = resolvedController;
+    rec->_hadHostController = YES;
+    rec->_emissionId = emitId;
+    rec->_hasEmitted = YES;
+    rec->_needsReemit = NO;
+    s->_wrapperRoute = rec;
+    s->_activeController = resolvedController;
+    s->_activeScreenName = copiedName;
+    s->_emissionId = emitId;
+    if (wrapperSuspendsCommittedClaim && s->_committedClaim == snapshotCommittedClaim) {
+        MPSaveSuspendedClaimLocked(s, s->_committedClaim);
+    }
+    s->_committedClaim = nil;
+    _hasLoggedInitialScreenInSession = YES;
+    uint64_t prevActivityOrder = 0;
+    uint64_t activityOrder = MPBeginPendingAutoEmissionLocked(self, s, emitId, evalGen, &prevActivityOrder);
+
+    void (^emitWrapper)(NSString *, NSDictionary<NSString *, id> *, UIViewController * _Nullable, UIWindowScene * _Nullable, void (^)(BOOL)) = _emitWrapperScreen;
+    void (^emitAuto)(NSString *, NSDictionary<NSString *, id> *, UIViewController *, UIWindowScene * _Nullable, void (^)(BOOL)) = _emitAutomaticScreen;
+    sm = _stateMachine;
+    hasSM = _hasStateMachine;
+    [_lock unlock];
+
+    MPDispatchWrapperEmission(
+        self, key, emitId, evalGen, previousHasLogged,
+        activityOrder, prevActivityOrder,
+        copiedName, copiedRouteKey, copiedAttributes,
+        resolvedController, resolvedScene,
+        emitWrapper, emitAuto, sm, hasSM
+    );
+}
+
+- (nullable NSString *)screenViewIdForWrapperRouteKey:(nullable NSString *)routeKey
+                                         stateMachine:(nullable MPStateMachine_PRIVATE *)expectedStateMachine {
+    if (![routeKey isKindOfClass:[NSString class]] || routeKey.length == 0) return nil;
+    [_lock lock];
+    if (!_enabled) {
+        [_lock unlock];
+        return nil;
+    }
+    if (expectedStateMachine != nil) {
+        if ([_retiredStateMachines containsObject:expectedStateMachine]) {
+            [_lock unlock];
+            return nil;
+        }
+        if (_hasStateMachine && _stateMachine != nil && _stateMachine != expectedStateMachine) {
+            [_lock unlock];
+            return nil;
+        }
+    }
+    BOOL (^optedOut)(void) = _isOptedOutProvider;
+    BOOL (^manualLatched)(void) = _isManualLatchedProvider;
+    MPStateMachine_PRIVATE *sm = _stateMachine;
+    BOOL hasSM = _hasStateMachine;
+    NSString *resolvedId = [_wrapperRouteScreenViewIds[routeKey] copy];
+    [_lock unlock];
+
+    if (resolvedId.length == 0) return nil;
+    BOOL isOptedOut = optedOut ? optedOut() : (hasSM ? (sm ? sm.optOut : YES) : NO);
+    if (isOptedOut) return nil;
+    BOOL isLatched = manualLatched ? manualLatched() : (sm ? [sm isManualScreenLoggingLatched] : NO);
+    if (isLatched) return nil;
+    return resolvedId;
 }
 
 - (uint64_t)claimSwiftUIScreenWithName:(NSString *)name
@@ -2240,6 +3216,9 @@ static void MPInstallHooksOnce(void) {
             }
             if (suspendsPreviousClaim && (s->_committedClaim == previousClaim || s->_activeClaim == previousClaim)) {
                 MPSaveSuspendedClaimLocked(s, previousClaim);
+            }
+            if (s->_wrapperRoute != nil) {
+                s->_wrapperRoute->_needsReemit = YES;
             }
             s->_activeClaim = claim;
 
@@ -2582,6 +3561,35 @@ static void MPInstallHooksOnce(void) {
         UIViewController *fallbackHost = MPFallbackParentHost(self, viewController);
         if (fallbackHost && fallbackHost != active && MPIsResolvedPrimaryWindow(window)) {
             MPScheduleSettle(self, scene, window.rootViewController ?: fallbackHost);
+            return;
+        }
+        BOOL shouldReemitWrapper = NO;
+        [_lock lock];
+        MPAutoScreenSceneState *wrapperState = MPFindStateLocked(self, key);
+        MPAutoScreenWrapperRouteRecord *wrapperRec = wrapperState ? wrapperState->_wrapperRoute : nil;
+        if (wrapperRec && (wrapperRec->_needsReemit || !wrapperRec->_hasEmitted) && wrapperRec->_name.length > 0) {
+            UIViewController *host = wrapperRec->_hostController;
+            if (!wrapperRec->_hadHostController ||
+                host == viewController ||
+                (host != nil && MPIsSameOrParentDescendant(viewController, host))) {
+                shouldReemitWrapper = YES;
+            }
+        }
+        if (!shouldReemitWrapper) {
+            for (UIViewController *host in _pendingUnattachedWrapperRoutes) {
+                MPAutoScreenWrapperRouteRecord *pendingRec = [_pendingUnattachedWrapperRoutes objectForKey:host];
+                if (pendingRec &&
+                    (pendingRec->_needsReemit || !pendingRec->_hasEmitted) &&
+                    pendingRec->_name.length > 0 &&
+                    (host == viewController || MPIsSameOrParentDescendant(viewController, host))) {
+                    shouldReemitWrapper = YES;
+                    break;
+                }
+            }
+        }
+        [_lock unlock];
+        if (shouldReemitWrapper && MPIsResolvedPrimaryWindow(window)) {
+            MPScheduleSettle(self, scene, window.rootViewController ?: viewController);
         }
         return;
     }
@@ -2619,6 +3627,33 @@ static void MPInstallHooksOnce(void) {
         }
         [_lock lock];
         s = MPFindStateLocked(self, key);
+        if (!s) {
+            NSMutableArray<UIWindowScene *> *candidateScenes = nil;
+            for (MPAutoScreenSceneState *cur = _headState; cur; cur = cur->_next) {
+                MPAutoScreenWrapperRouteRecord *rec = cur->_wrapperRoute;
+                if (rec && (rec->_needsReemit || !rec->_hasEmitted) && rec->_name.length > 0 && cur->_scene != nil) {
+                    if (!candidateScenes) candidateScenes = [[NSMutableArray alloc] init];
+                    [candidateScenes addObject:cur->_scene];
+                }
+            }
+            if (candidateScenes.count > 0) {
+                [_lock unlock];
+                UIWindowScene *matchedScene = nil;
+                NSInteger matchedCount = 0;
+                for (UIWindowScene *sc in candidateScenes) {
+                    if (MPIsEligibleScene(sc)) {
+                        matchedScene = sc;
+                        matchedCount++;
+                    }
+                }
+                [_lock lock];
+                if (matchedCount == 1 && matchedScene != nil) {
+                    scene = matchedScene;
+                    key = MPSceneKey(scene);
+                    s = MPFindStateLocked(self, key);
+                }
+            }
+        }
         stateScene = s ? s->_scene : nil;
         stateWindow = s ? s->_window : nil;
     }
@@ -2651,7 +3686,33 @@ static void MPInstallHooksOnce(void) {
             MPStateClear(s, clearClaim);
         }
     }
-    BOOL shouldReevaluate = wasTrackedActive || wasPresentedClaim || activeController == nil;
+    MPAutoScreenWrapperRouteRecord *wrapperRec = s ? s->_wrapperRoute : nil;
+    BOOL hasPendingWrapperForUncoveredHost =
+        (wrapperRec != nil &&
+         (wrapperRec->_needsReemit || !wrapperRec->_hasEmitted) &&
+         wrapperRec->_name.length > 0 &&
+         (!wrapperRec->_hadHostController ||
+          wrapperRec->_hostController == nil ||
+          presenter == nil ||
+          wrapperRec->_hostController == presenter ||
+          MPIsSameOrParentDescendant(wrapperRec->_hostController, presenter) ||
+          MPIsSameOrParentDescendant(presenter, wrapperRec->_hostController)));
+    if (!hasPendingWrapperForUncoveredHost) {
+        for (UIViewController *host in _pendingUnattachedWrapperRoutes) {
+            MPAutoScreenWrapperRouteRecord *pendingRec = [_pendingUnattachedWrapperRoutes objectForKey:host];
+            if (pendingRec != nil &&
+                (pendingRec->_needsReemit || !pendingRec->_hasEmitted) &&
+                pendingRec->_name.length > 0 &&
+                (presenter == nil ||
+                 host == presenter ||
+                 MPIsSameOrParentDescendant(host, presenter) ||
+                 MPIsSameOrParentDescendant(presenter, host))) {
+                hasPendingWrapperForUncoveredHost = YES;
+                break;
+            }
+        }
+    }
+    BOOL shouldReevaluate = wasTrackedActive || wasPresentedClaim || activeController == nil || hasPendingWrapperForUncoveredHost;
     [_lock unlock];
 
     if (!shouldReevaluate) return;
@@ -2695,13 +3756,35 @@ static void MPInstallHooksOnce(void) {
         MPSnapshotPresentedClaimsLocked(snapshotState ? snapshotState->_presentedClaims : nil);
     NSArray<MPAutoScreenClaimRecord *> *snapshotSuspendedClaims =
         MPSnapshotPresentedClaimsLocked(snapshotState ? snapshotState->_suspendedClaims : nil);
+    MPAutoScreenWrapperRouteRecord *snapshotWrapperRoute = snapshotState ? snapshotState->_wrapperRoute : nil;
+    NSMutableArray<MPAutoScreenWrapperRouteRecord *> *pendingUnattachedSnapshot = nil;
+    for (UIViewController *host in _pendingUnattachedWrapperRoutes) {
+        MPAutoScreenWrapperRouteRecord *pendingRec = [_pendingUnattachedWrapperRoutes objectForKey:host];
+        if (pendingRec &&
+            (pendingRec->_needsReemit || !pendingRec->_hasEmitted) &&
+            pendingRec->_name.length > 0 &&
+            pendingRec->_hostController != nil) {
+            if (!pendingUnattachedSnapshot) pendingUnattachedSnapshot = [[NSMutableArray alloc] init];
+            [pendingUnattachedSnapshot addObject:pendingRec];
+        }
+    }
+    BOOL hasPendingScopedWrapperRoute = (snapshotWrapperRoute != nil &&
+                                         (snapshotWrapperRoute->_needsReemit || !snapshotWrapperRoute->_hasEmitted) &&
+                                         snapshotWrapperRoute->_name.length > 0);
+    BOOL hasPendingWrapperRoute = hasPendingScopedWrapperRoute || (pendingUnattachedSnapshot.count > 0);
     [_lock unlock];
 
-    if (!hasTrackableLeaf && snapshotSuspendedClaims.count == 0) {
-        if (pendingClaim != nil || snapshotCommittedClaim != nil || snapshotPresentedClaims.count > 0) {
+    if (!hasTrackableLeaf && snapshotSuspendedClaims.count == 0 && !hasPendingWrapperRoute) {
+        BOOL hasEmittedWrapperRoute = (snapshotWrapperRoute != nil &&
+                                       snapshotWrapperRoute->_hasEmitted &&
+                                       !snapshotWrapperRoute->_needsReemit);
+        if (pendingClaim != nil || snapshotCommittedClaim != nil || snapshotPresentedClaims.count > 0 || hasEmittedWrapperRoute) {
             [_lock lock];
             MPAutoScreenSceneState *s = MPFindStateLocked(self, key);
-            if (s && (s->_activeClaim != nil || s->_committedClaim != nil || s->_presentedClaims.count > 0)) {
+            if (s && (s->_activeClaim != nil ||
+                      s->_committedClaim != nil ||
+                      s->_presentedClaims.count > 0 ||
+                      (s->_wrapperRoute != nil && s->_wrapperRoute->_hasEmitted && !s->_wrapperRoute->_needsReemit))) {
                 MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
             }
             [_lock unlock];
@@ -2869,6 +3952,79 @@ static void MPInstallHooksOnce(void) {
         }
     }
 
+    BOOL wrapperHostValid = NO;
+    UIViewController *wrapperHost = nil;
+    BOOL wrapperOwnsTrackableLeaf = NO;
+    UIViewController *adoptedUnattachedHost = nil;
+    for (MPAutoScreenWrapperRouteRecord *pendingRec in pendingUnattachedSnapshot) {
+        UIViewController *candHost = pendingRec->_hostController;
+        if (!candHost) continue;
+        BOOL candValid = NO;
+        BOOL candOwnsTrackableLeaf = NO;
+        if (!hasTrackableLeaf && restorableSuspendedToken == 0) {
+            candValid = (MPIsControllerVisible(candHost) &&
+                         !MPControllerOrAncestorHasNoTrack(self, candHost, root) &&
+                         MPIsInRootHierarchy(candHost, root) &&
+                         !MPIsBlockedByPresentedController(self, candHost));
+        } else if (hasTrackableLeaf &&
+                   pendingClaim == nil &&
+                   !presentedClaimSuppressesLeaf &&
+                   candHost == leaf) {
+            candValid = (MPIsControllerVisible(candHost) &&
+                         !MPControllerOrAncestorHasNoTrack(self, candHost, root) &&
+                         MPIsInRootHierarchy(candHost, root) &&
+                         !MPIsBlockedByPresentedController(self, candHost));
+            candOwnsTrackableLeaf = candValid;
+        }
+        if (candValid) {
+            snapshotWrapperRoute = pendingRec;
+            wrapperHost = candHost;
+            adoptedUnattachedHost = candHost;
+            wrapperHostValid = YES;
+            wrapperOwnsTrackableLeaf = candOwnsTrackableLeaf;
+            break;
+        }
+    }
+    if (!wrapperHostValid && hasPendingScopedWrapperRoute) {
+        wrapperHost = snapshotWrapperRoute->_hostController;
+        if (!hasTrackableLeaf && restorableSuspendedToken == 0) {
+            if (snapshotWrapperRoute->_hadHostController) {
+                wrapperHostValid = (wrapperHost != nil &&
+                                    MPIsControllerVisible(wrapperHost) &&
+                                    !MPControllerOrAncestorHasNoTrack(self, wrapperHost, root) &&
+                                    MPIsInRootHierarchy(wrapperHost, root) &&
+                                    !MPIsBlockedByPresentedController(self, wrapperHost));
+            } else {
+                UIViewController *fallbackTarget = leaf ?: root;
+                wrapperHostValid = (fallbackTarget != nil &&
+                                    !MPControllerOrAncestorHasNoTrack(self, fallbackTarget, root) &&
+                                    !MPIsBlockedByPresentedController(self, fallbackTarget));
+            }
+        } else if (hasTrackableLeaf &&
+                   pendingClaim == nil &&
+                   !presentedClaimSuppressesLeaf &&
+                   snapshotWrapperRoute->_hadHostController &&
+                   wrapperHost != nil &&
+                   wrapperHost == leaf) {
+            wrapperHostValid = (MPIsControllerVisible(wrapperHost) &&
+                                !MPControllerOrAncestorHasNoTrack(self, wrapperHost, root) &&
+                                MPIsInRootHierarchy(wrapperHost, root) &&
+                                !MPIsBlockedByPresentedController(self, wrapperHost));
+            wrapperOwnsTrackableLeaf = wrapperHostValid;
+        }
+    }
+
+    BOOL wrapperSuspendsCommittedClaim = NO;
+    if (wrapperHostValid && snapshotCommittedClaim != nil && snapshotCommittedClaim->_name.length > 0) {
+        UIViewController *wrapperCandidateController = wrapperHost ?: (leaf ?: root);
+        UIViewController *committedOwner = snapshotCommittedClaim->_controller;
+        if (wrapperCandidateController != nil && committedOwner != nil &&
+            committedOwner != wrapperCandidateController &&
+            MPIsControllerPresentedAbove(wrapperCandidateController, committedOwner)) {
+            wrapperSuspendsCommittedClaim = YES;
+        }
+    }
+
     [_lock lock];
     if (!_enabled) { [_lock unlock]; return; }
     MPAutoScreenSceneState *s = MPStateLocked(self, key);
@@ -2903,9 +4059,9 @@ static void MPInstallHooksOnce(void) {
     uint64_t evalGen = _stateGeneration;
     NSMutableArray<MPAutoScreenClaimRecord *> *presentedLeafBackups = nil;
 
-    if (!hasTrackableLeaf) {
+    if (!hasTrackableLeaf || wrapperOwnsTrackableLeaf) {
         MPAutoScreenClaimRecord *suspended = nil;
-        if (restorableSuspendedToken != 0) {
+        if (!wrapperOwnsTrackableLeaf && restorableSuspendedToken != 0) {
             for (NSInteger i = (NSInteger)s->_suspendedClaims.count - 1; i >= 0; i--) {
                 MPAutoScreenClaimRecord *rec = s->_suspendedClaims[(NSUInteger)i];
                 if (rec->_claimToken == restorableSuspendedToken) {
@@ -2916,10 +4072,93 @@ static void MPInstallHooksOnce(void) {
             }
         }
         if (!suspended || suspended->_controller == nil || suspended->_name.length == 0) {
-            if (s->_activeClaim != nil || s->_committedClaim != nil || s->_presentedClaims.count > 0) {
-                MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
+            MPAutoScreenWrapperRouteRecord *wrapperRec = s->_wrapperRoute;
+            if (adoptedUnattachedHost != nil) {
+                MPAutoScreenWrapperRouteRecord *pendingRec = [_pendingUnattachedWrapperRoutes objectForKey:adoptedUnattachedHost];
+                if (pendingRec == snapshotWrapperRoute) {
+                    if (!wrapperHostValid) {
+                        if (s->_activeClaim != nil || s->_committedClaim != nil || s->_presentedClaims.count > 0) {
+                            MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
+                        }
+                        [_lock unlock];
+                        return;
+                    }
+                    [_pendingUnattachedWrapperRoutes removeObjectForKey:adoptedUnattachedHost];
+                    if (wrapperRec != nil &&
+                        wrapperRec->_hasEmitted &&
+                        !wrapperRec->_needsReemit &&
+                        wrapperRec->_hostController == adoptedUnattachedHost &&
+                        [wrapperRec->_name isEqualToString:pendingRec->_name] &&
+                        MPNullableStringsEqual(wrapperRec->_routeKey, pendingRec->_routeKey)) {
+                        MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
+                        [_lock unlock];
+                        return;
+                    }
+                    s->_wrapperRoute = pendingRec;
+                    wrapperRec = pendingRec;
+                } else {
+                    wrapperRec = nil;
+                }
             }
+            if (wrapperRec && wrapperRec->_hadHostController && wrapperRec->_hostController == nil) {
+                s->_wrapperRoute = nil;
+                if (s->_activeClaim != nil || s->_committedClaim != nil || s->_presentedClaims.count > 0) {
+                    MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
+                }
+                [_lock unlock];
+                return;
+            }
+            if (!wrapperHostValid ||
+                !wrapperRec ||
+                wrapperRec != snapshotWrapperRoute ||
+                !(wrapperRec->_needsReemit || !wrapperRec->_hasEmitted) ||
+                wrapperRec->_name.length == 0) {
+                if (s->_activeClaim != nil ||
+                    s->_committedClaim != nil ||
+                    s->_presentedClaims.count > 0 ||
+                    (s->_wrapperRoute != nil && s->_wrapperRoute->_hasEmitted && !s->_wrapperRoute->_needsReemit)) {
+                    MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
+                }
+                [_lock unlock];
+                return;
+            }
+            if (++_emissionSequence == 0) _emissionSequence = 1;
+            emitId = _emissionSequence;
+            UIViewController *resolvedWrapperController = wrapperHost ?: (leaf ?: root);
+            NSString *wrapperEmitName = wrapperRec->_name;
+            NSString *wrapperEmitRouteKey = wrapperRec->_routeKey;
+            NSDictionary<NSString *, id> *wrapperEmitAttrs = wrapperRec->_attributes;
+            wrapperRec->_attributes = MPWrapperAttributesWithoutScreenViewId(wrapperEmitAttrs);
+            wrapperRec->_emissionId = emitId;
+            wrapperRec->_hasEmitted = YES;
+            wrapperRec->_needsReemit = NO;
+            if (!wrapperRec->_hadHostController && resolvedWrapperController != nil) {
+                wrapperRec->_hostController = resolvedWrapperController;
+                wrapperRec->_hadHostController = YES;
+            }
+            s->_activeController = resolvedWrapperController;
+            s->_activeScreenName = [wrapperRec->_name copy];
+            s->_emissionId = emitId;
+            if (wrapperSuspendsCommittedClaim && s->_committedClaim == snapshotCommittedClaim) {
+                MPSaveSuspendedClaimLocked(s, s->_committedClaim);
+            }
+            s->_committedClaim = nil;
+            _hasLoggedInitialScreenInSession = YES;
+            uint64_t prevActivityOrder = 0;
+            uint64_t activityOrder = MPBeginPendingAutoEmissionLocked(self, s, emitId, evalGen, &prevActivityOrder);
+            void (^emitWrapper)(NSString *, NSDictionary<NSString *, id> *, UIViewController * _Nullable, UIWindowScene * _Nullable, void (^)(BOOL)) = _emitWrapperScreen;
+            void (^emitAuto)(NSString *, NSDictionary<NSString *, id> *, UIViewController *, UIWindowScene * _Nullable, void (^)(BOOL)) = _emitAutomaticScreen;
+            MPStateMachine_PRIVATE *sm = _stateMachine;
+            BOOL hasSM = _hasStateMachine;
             [_lock unlock];
+
+            MPDispatchWrapperEmission(
+                self, key, emitId, evalGen, previousHasLogged,
+                activityOrder, prevActivityOrder,
+                wrapperEmitName, wrapperEmitRouteKey, wrapperEmitAttrs,
+                resolvedWrapperController, resolvedScene,
+                emitWrapper, emitAuto, sm, hasSM
+            );
             return;
         }
         if (++_emissionSequence == 0) _emissionSequence = 1;
@@ -3104,6 +4343,9 @@ static void MPInstallHooksOnce(void) {
             }
             s->_emissionId = emitId;
             s->_committedClaim = suspended;
+            if (s->_wrapperRoute != nil) {
+                s->_wrapperRoute->_needsReemit = YES;
+            }
             emitName = suspended->_name;
             emitController = suspended->_controller ?: leaf;
             emitAttributes = suspended->_attributes;
@@ -3118,7 +4360,14 @@ static void MPInstallHooksOnce(void) {
             [_lock unlock];
             return;
         }
-        if (s->_activeController == leaf && [s->_activeScreenName isEqualToString:name]) {
+        if (s->_activeController == leaf &&
+            ([s->_activeScreenName isEqualToString:name] ||
+             (s->_wrapperRoute != nil &&
+              s->_wrapperRoute->_hasEmitted &&
+              !s->_wrapperRoute->_needsReemit &&
+              s->_wrapperRoute->_hadHostController &&
+              s->_wrapperRoute->_hostController == leaf &&
+              [s->_activeScreenName isEqualToString:s->_wrapperRoute->_name]))) {
             MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
             [_lock unlock];
             return;
@@ -3132,6 +4381,9 @@ static void MPInstallHooksOnce(void) {
         s->_activeScreenName = [name copy];
         s->_emissionId = emitId;
         s->_committedClaim = nil;
+        if (s->_wrapperRoute != nil) {
+            s->_wrapperRoute->_needsReemit = YES;
+        }
         if (hasVisiblyAbove) {
             for (NSUInteger i = 0, n = s->_presentedClaims.count; i < n; i++) {
                 MPAutoScreenClaimRecord *rec = s->_presentedClaims[i];

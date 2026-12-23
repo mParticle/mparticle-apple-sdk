@@ -8,6 +8,7 @@
 #import "MPKitContainer+MParticlePrivate.h"
 #import "MPIConstants.h"
 #import "MPUserDefaultsConnector.h"
+#import "MPAutoScreenTracker.h"
 #import "MPRoktSession.h"
 @import mParticle_Apple_SDK_Swift;
 
@@ -1756,6 +1757,136 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
 
     [self.rokt logRoktApiDiagnostic:@"SELECT_PLACEMENTS"];
     XCTAssertNil(kitInstance.lastDiagnosticCode);
+}
+
+#pragma mark - Wrapper Route SPI Screen View ID Correlation
+
+- (void)testSelectPlacementsResolvesScreenViewIdFromWrapperRouteSPI {
+    MParticle *instance = [MParticle sharedInstance];
+    SEL reportSelector = NSSelectorFromString(@"mp_reportWrapperRoute:routeKey:attributes:hostController:");
+    XCTAssertTrue([instance respondsToSelector:reportSelector],
+                  @"MParticle must expose undocumented host-required wrapper route selector for IMP dispatch");
+    SEL selectWithRouteSelector = NSSelectorFromString(@"mp_selectPlacements:attributes:embeddedViews:config:onEvent:routeKey:");
+    XCTAssertTrue([self.rokt respondsToSelector:selectWithRouteSelector],
+                  @"MPRokt must expose undocumented routeKey placement selector for IMP dispatch");
+
+    MPAutoScreenTracker *tracker = [MPAutoScreenTracker shared];
+    BOOL wasEnabled = tracker.isEnabled;
+    BOOL wasOptOut = instance.stateMachine.optOut;
+    BOOL (^previousSceneOverride)(UIWindowScene *) = MPAutoScreenTracker.isWindowSceneEligibleOverride;
+    MPAutoScreenTracker.isWindowSceneEligibleOverride = ^BOOL(UIWindowScene *scene) { return YES; };
+    instance.stateMachine.optOut = NO;
+    [instance.stateMachine clearScreenViewIds];
+    [tracker resetAllState];
+    [tracker configureWrapperEmitCallback:nil];
+    [tracker attachStateMachine:instance.stateMachine];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    UIViewController *hostController = [[UIViewController alloc] init];
+    UIApplication *app = [MPApplication_PRIVATE sharedUIApplication];
+    UIWindowScene *activeScene = app ? [MPAutoScreenTracker eligibleWindowSceneInApplication:app] : nil;
+    UIWindow *window = activeScene
+        ? [[UIWindow alloc] initWithWindowScene:activeScene]
+        : [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.frame = activeScene ? activeScene.coordinateSpace.bounds : CGRectMake(0, 0, 320, 480);
+    window.rootViewController = hostController;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    self.mockInstance = OCMPartialMock(instance);
+    self.mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[self.mockContainer stub] andReturnValue:OCMOCK_VALUE(YES)] kitsInitialized];
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    [[[self.mockInstance stub] andReturn:self.mockContainer] kitContainer_PRIVATE];
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+
+    typedef void (*WrapperRouteIMP)(id, SEL, NSString * _Nullable, NSString * _Nullable, NSDictionary<NSString *, id> * _Nullable, UIViewController * _Nullable);
+    WrapperRouteIMP reportIMP = (WrapperRouteIMP)[instance methodForSelector:reportSelector];
+    typedef void (*SelectRouteIMP)(id, SEL, NSString *, NSDictionary<NSString *, NSString *> * _Nullable, NSDictionary<NSString *, RoktEmbeddedView *> * _Nullable, RoktConfig * _Nullable, void (^ _Nullable)(RoktEvent *), NSString * _Nullable);
+    SelectRouteIMP selectRouteIMP = (SelectRouteIMP)[self.rokt methodForSelector:selectWithRouteSelector];
+
+    @try {
+        // Report first wrapper route via undocumented host-required SPI.
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/1", @{@"sku": @"1"}, hostController);
+        [self mp_drainSDKWork];
+
+        NSString *firstScreenViewId = [tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:instance.stateMachine];
+        XCTAssertNotNil(firstScreenViewId);
+        NSString *resolvedFirst = [instance.stateMachine resolvePlacementScreenViewIdWithCallerId:nil];
+        if (resolvedFirst != nil) {
+            XCTAssertEqualObjects(resolvedFirst, firstScreenViewId);
+        }
+        XCTAssertFalse([instance.stateMachine isManualScreenLoggingLatched],
+                       @"Wrapper route SPI must not trip native manual screen logging latch");
+
+        __block NSString *firstPlacementScreenViewId = nil;
+        __block NSString *capturedRouteKey = nil;
+        __block NSNumber *capturedGeneration = nil;
+        SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+        id stubToken = OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                                            event:nil
+                                                       parameters:[OCMArg any]
+                                                      messageType:MPMessageTypeEvent
+                                                         userInfo:nil]).andDo(^(NSInvocation *invocation) {
+            __unsafe_unretained MPForwardQueueParameters *params = nil;
+            [invocation getArgument:&params atIndex:4];
+            firstPlacementScreenViewId = params.scopedScreenViewId;
+            capturedRouteKey = MPForwardQueueParametersGetWrapperRouteKey(params);
+            capturedGeneration = params.scopedScreenViewIdGeneration;
+        });
+        (void)stubToken;
+
+        selectRouteIMP(self.rokt, selectWithRouteSelector, @"RoktLayout", @{@"sandbox": @"true"}, nil, nil, nil, @"/product/1");
+        // In unhosted xctest, resolvePlacementScreenViewIdWithCallerId:nil has no resolved UIWindow snapshot;
+        // dispatch-time routeKey -> screen_view_id resolution is unconditionally covered in MPKitContainerTests.
+        if (resolvedFirst != nil) {
+            XCTAssertEqualObjects(firstPlacementScreenViewId, firstScreenViewId);
+        }
+        XCTAssertEqualObjects(capturedRouteKey, @"/product/1");
+        XCTAssertEqualObjects(capturedGeneration, @([instance.stateMachine screenViewIdGeneration]));
+
+        // Report a new routeKey with the same masked screenName; must mint a new screen_view_id
+        // while preserving /product/1's ID for in-flight placements keyed to /product/1.
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/2", @{@"sku": @"2"}, hostController);
+        [self mp_drainSDKWork];
+
+        NSString *secondScreenViewId = [tracker screenViewIdForWrapperRouteKey:@"/product/2" stateMachine:instance.stateMachine];
+        XCTAssertNotNil(secondScreenViewId);
+        XCTAssertNotEqualObjects(secondScreenViewId, firstScreenViewId);
+        XCTAssertEqualObjects([tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:instance.stateMachine],
+                              firstScreenViewId);
+        NSString *resolvedSecond = [instance.stateMachine resolvePlacementScreenViewIdWithCallerId:nil];
+        if (resolvedSecond != nil) {
+            XCTAssertEqualObjects(resolvedSecond, secondScreenViewId);
+        }
+
+        // Plain no-route selectPlacements: falls back to the current active screen_view_id.
+        firstPlacementScreenViewId = nil;
+        capturedRouteKey = nil;
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
+        if (resolvedSecond != nil) {
+            XCTAssertEqualObjects(firstPlacementScreenViewId, secondScreenViewId);
+        }
+        XCTAssertNil(capturedRouteKey);
+
+        // When AutoLogPageView is off, routeKey resolution returns nil so native resolves as today.
+        [tracker setEnabled:NO installSwizzles:NO];
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:instance.stateMachine]);
+        [tracker setEnabled:YES installSwizzles:NO];
+
+        // Opt-out suppresses routeKey resolution.
+        instance.stateMachine.optOut = YES;
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:instance.stateMachine]);
+        instance.stateMachine.optOut = NO;
+    } @finally {
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        [tracker setEnabled:wasEnabled installSwizzles:NO];
+        [tracker resetAllState];
+        [instance.stateMachine clearScreenViewIds];
+        instance.stateMachine.optOut = wasOptOut;
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
 }
 
 @end

@@ -6,6 +6,7 @@
 //
 
 #import "MPRokt.h"
+#import "MPAutoScreenTracker.h"
 #import "MPRoktSession.h"
 @import RoktContracts;
 #import "mParticle.h"
@@ -162,7 +163,22 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
            embeddedViews:(NSDictionary<NSString *, RoktEmbeddedView *> * _Nullable)embeddedViews
                   config:(RoktConfig * _Nullable)config
                  onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent {
+    [self mp_selectPlacements:identifier
+                   attributes:attributes
+                embeddedViews:embeddedViews
+                       config:config
+                      onEvent:onEvent
+                     routeKey:nil];
+}
+
+- (void)mp_selectPlacements:(NSString *)identifier
+                 attributes:(NSDictionary<NSString *, NSString *> * _Nullable)attributes
+              embeddedViews:(NSDictionary<NSString *, RoktEmbeddedView *> * _Nullable)embeddedViews
+                     config:(RoktConfig * _Nullable)config
+                    onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent
+                   routeKey:(NSString * _Nullable)routeKey {
     NSDictionary<NSString *, NSString *> *attributesSnapshot = [attributes copy];
+    NSString *routeKeySnapshot = [routeKey isKindOfClass:[NSString class]] && routeKey.length > 0 ? [routeKey copy] : nil;
     [self logRoktApiDiagnostic:@"SELECT_PLACEMENTS"];
     MPILogDebug(@"MPRokt selectPlacements (full) called - identifier: %@, attributes count: %lu, embeddedViews count: %lu, config: %@, onEvent: %@",
                 identifier,
@@ -199,10 +215,14 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
         [queueParameters addParameter:config];
         [queueParameters addParameter:onEvent];
         [queueParameters addParameter:placementOptions];
-        if (effectiveScreenViewId != nil) {
+        BOOL attachRouteKey = (sameGeneration && routeKeySnapshot.length > 0 && callerScreenViewId.length == 0);
+        if (effectiveScreenViewId != nil || attachRouteKey) {
             queueParameters.scopedScreenViewId = effectiveScreenViewId;
             queueParameters.scopedScreenViewIdGeneration = @(capturedGeneration);
             queueParameters.scopedScreenViewIdUserId = capturedUserId;
+        }
+        if (attachRouteKey) {
+            MPForwardQueueParametersSetWrapperRouteKey(queueParameters, routeKeySnapshot);
         }
 
         SEL roktSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);

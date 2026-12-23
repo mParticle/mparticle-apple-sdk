@@ -245,6 +245,88 @@ final class MParticleScreenEventTests: MParticleTestBase {
         XCTAssertNil(state.mintOrAdoptScreenViewIdSceneParam)
     }
 
+    func test_logWrapperScreen_setsAutoPageViewAndDoesNotLatchManualScreenLogging() {
+        state.optOut = false
+        let controller = UIViewController()
+
+        mparticle.mp_logWrapperScreen(
+            "/product/:id",
+            attributes: ["category": "shoes"],
+            controller: controller,
+            scene: nil,
+            completion: nil
+        )
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(backendController.logScreenEventParam?.name, "/product/:id")
+        XCTAssertEqual(backendController.logScreenEventParam?.customAttributes?["is_auto_page_view"] as? String, "true")
+        XCTAssertEqual(backendController.logScreenEventParam?.customAttributes?["category"] as? String, "shoes")
+        XCTAssertEqual(state.recordNativeManualScreenLoggingCallCount, 0)
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+        XCTAssertTrue(state.mintOrAdoptScreenViewIdControllerParam === controller)
+        XCTAssertNil(state.mintOrAdoptScreenViewIdSceneParam)
+    }
+
+    func test_logWrapperScreen_dropsOverLimitAttributeAndPreservesAutoPageViewMarker() {
+        state.optOut = false
+        let controller = UIViewController()
+        let overLimitValue = String(repeating: "a", count: 4097)
+
+        mparticle.mp_logWrapperScreen(
+            "/product/:id",
+            attributes: [
+                "category": "shoes",
+                "too_long": overLimitValue
+            ],
+            controller: controller,
+            scene: nil,
+            completion: nil
+        )
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        XCTAssertEqual(backendController.logScreenEventParam?.customAttributes?["is_auto_page_view"] as? String, "true")
+        XCTAssertEqual(backendController.logScreenEventParam?.customAttributes?["category"] as? String, "shoes")
+        XCTAssertNil(backendController.logScreenEventParam?.customAttributes?["too_long"])
+    }
+
+    func test_logWrapperScreen_debugLogDoesNotLeakSyntheticAttributeValue() {
+        state.optOut = false
+        let previousLevel = mparticle.logLevel
+        let previousLogger = mparticle.customLogger
+        defer {
+            mparticle.logLevel = previousLevel
+            mparticle.customLogger = previousLogger
+        }
+
+        var loggedMessages: [String] = []
+        mparticle.logLevel = .debug
+        mparticle.customLogger = { message in
+            loggedMessages.append(message)
+        }
+
+        let syntheticValue = "synthetic-attr-value-must-not-log"
+        mparticle.mp_logWrapperScreen(
+            "/profile",
+            attributes: ["synthetic_key": syntheticValue],
+            controller: UIViewController(),
+            scene: nil,
+            completion: nil
+        )
+
+        XCTAssertTrue(backendController.logScreenCalled)
+        if let loggedEvent = backendController.logScreenEventParam {
+            backendController.logScreenCompletionHandler?(loggedEvent, .success)
+        }
+        XCTAssertTrue(
+            loggedMessages.contains { $0.contains("Logged wrapper screen event") },
+            "Expected bounded wrapper screen debug log entry"
+        )
+        XCTAssertFalse(
+            loggedMessages.contains { $0.contains(syntheticValue) },
+            "Wrapper screen debug logging must not emit attribute values"
+        )
+    }
+
     func test_logScreenEvent_optedOutNativeManualCallDoesNotLatchManualScreenLogging() {
         state.optOut = true
 

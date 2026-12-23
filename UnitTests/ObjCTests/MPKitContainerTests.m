@@ -29,6 +29,7 @@
 #import "MPCCPAConsent.h"
 #import "MPGDPRConsent.h"
 #import "MPUserDefaultsConnector.h"
+#import "MPAutoScreenTracker.h"
 @import mParticle_Apple_SDK_Swift;
 
 static NSString *MPNormalizedMethodTypes(const char *types) {
@@ -6080,6 +6081,180 @@ static atomic_bool gKitsInitializedBlockReturned;
 
     XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[@"sv-queued-valid", [NSNull null]]));
     XCTAssertNil([[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId]);
+}
+
+- (void)testForwardSDKCallResolvesWrapperRouteKeyScreenViewIdAndEnforcesDispatchGuards {
+    MParticle *instance = [MParticle sharedInstance];
+    MPStateMachine_PRIVATE *stateMachine = instance.stateMachine;
+    MParticleUser *currentUser = instance.identity.currentUser;
+    MPAutoScreenTracker *tracker = [MPAutoScreenTracker shared];
+
+    SEL reportSelector = NSSelectorFromString(@"mp_reportWrapperRoute:routeKey:attributes:hostController:");
+    XCTAssertTrue([instance respondsToSelector:reportSelector]);
+
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+    [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+
+    BOOL wasEnabled = tracker.isEnabled;
+    BOOL wasOptOut = stateMachine.optOut;
+    NSNumber *originalUserId = currentUser.userId;
+    BOOL (^previousSceneOverride)(UIWindowScene *) = MPAutoScreenTracker.isWindowSceneEligibleOverride;
+
+    MPAutoScreenTracker.isWindowSceneEligibleOverride = ^BOOL(UIWindowScene *scene) { return YES; };
+    stateMachine.optOut = NO;
+    [currentUser setUserId:@101];
+    [stateMachine clearScreenViewIds];
+    [tracker resetAllState];
+    [tracker configureWrapperEmitCallback:nil];
+    [tracker attachStateMachine:stateMachine];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    UIViewController *hostController = [[UIViewController alloc] init];
+    UIApplication *app = [MPApplication_PRIVATE sharedUIApplication];
+    UIWindowScene *activeScene = app ? [MPAutoScreenTracker eligibleWindowSceneInApplication:app] : nil;
+    UIWindow *window = activeScene
+        ? [[UIWindow alloc] initWithWindowScene:activeScene]
+        : [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.frame = activeScene ? activeScene.coordinateSpace.bounds : CGRectMake(0, 0, 320, 480);
+    window.rootViewController = hostController;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    typedef void (*WrapperRouteIMP)(id, SEL, NSString * _Nullable, NSString * _Nullable, NSDictionary<NSString *, id> * _Nullable, UIViewController * _Nullable);
+    WrapperRouteIMP reportIMP = (WrapperRouteIMP)[instance methodForSelector:reportSelector];
+    SEL placementSel = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+
+    MPForwardQueueParameters * (^makeParams)(NSString *, NSString *, uint64_t, NSNumber *, NSString *) =
+        ^MPForwardQueueParameters *(NSString *identifier,
+                                    NSString *nativeScreenViewId,
+                                    uint64_t generation,
+                                    NSNumber *userId,
+                                    NSString *routeKey) {
+            MPForwardQueueParameters *params = [[MPForwardQueueParameters alloc] init];
+            [params addParameter:identifier];
+            [params addParameter:@{}];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            params.scopedScreenViewId = nativeScreenViewId;
+            params.scopedScreenViewIdGeneration = @(generation);
+            params.scopedScreenViewIdUserId = userId;
+            if (routeKey != nil) {
+                MPForwardQueueParametersSetWrapperRouteKey(params, routeKey);
+            }
+            return params;
+        };
+
+    @try {
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/1", @{@"sku": @"1"}, hostController);
+
+        dispatch_queue_t messageQueue = [MParticle messageQueue];
+        if (messageQueue != nil) {
+            dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+            dispatch_async(messageQueue, ^{
+                dispatch_semaphore_signal(drained);
+            });
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while (dispatch_semaphore_wait(drained, DISPATCH_TIME_NOW) != 0 &&
+                   [[NSDate date] compare:deadline] == NSOrderedAscending) {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                         beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
+            }
+        }
+
+        NSString *routeScreenViewId = [tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:stateMachine];
+        XCTAssertNotNil(routeScreenViewId);
+        XCTAssertNotEqualObjects(routeScreenViewId, @"sv-native-reported");
+
+        uint64_t generation = [stateMachine screenViewIdGeneration];
+
+        // Phase 1: reported route overrides native ID, unreported/nil route falls back to native ID,
+        // and stale generation drops both route and native IDs.
+        gCapturedScopedScreenViewIds = [NSMutableArray array];
+        XCTestExpectation *phase1Done = [self expectationWithDescription:@"phase 1 placement calls reach kit"];
+        phase1Done.expectedFulfillmentCount = 4;
+        gOnScopedPlacementInvoked = ^{
+            [phase1Done fulfill];
+        };
+
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-reported", @"sv-native-reported", generation, @101, @"/product/1")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-unreported", @"sv-native-unreported", generation, @101, @"/product/unreported")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-none", @"sv-native-none", generation, @101, nil)
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-stale-gen", @"sv-native-stale-gen", generation + 1, @101, @"/product/1")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+
+        [self waitForExpectations:@[phase1Done] timeout:5.0];
+        gOnScopedPlacementInvoked = nil;
+        XCTAssertEqualObjects(gCapturedScopedScreenViewIds,
+                              (@[routeScreenViewId, @"sv-native-unreported", @"sv-native-none", [NSNull null]]));
+
+        // Phase 2: user mismatch drops both route and native IDs.
+        [currentUser setUserId:@202];
+        gCapturedScopedScreenViewIds = [NSMutableArray array];
+        XCTestExpectation *phase2Done = [self expectationWithDescription:@"phase 2 user mismatch placement reaches kit"];
+        gOnScopedPlacementInvoked = ^{
+            [phase2Done fulfill];
+        };
+
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-wrong-user", @"sv-native-wrong-user", generation, @101, @"/product/1")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+
+        [self waitForExpectations:@[phase2Done] timeout:5.0];
+        gOnScopedPlacementInvoked = nil;
+        XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[[NSNull null]]));
+        [currentUser setUserId:@101];
+
+        // Phase 3: opt-out drops both route and native IDs even with current generation and user.
+        stateMachine.optOut = YES;
+        uint64_t optOutGeneration = [stateMachine screenViewIdGeneration];
+        gCapturedScopedScreenViewIds = [NSMutableArray array];
+        XCTestExpectation *phase3Done = [self expectationWithDescription:@"phase 3 opt-out placement reaches kit"];
+        gOnScopedPlacementInvoked = ^{
+            [phase3Done fulfill];
+        };
+
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-opt-out", @"sv-native-optout", optOutGeneration, @101, @"/product/1")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+
+        [self waitForExpectations:@[phase3Done] timeout:5.0];
+        gOnScopedPlacementInvoked = nil;
+        XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[[NSNull null]]));
+        XCTAssertNil([[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId]);
+    } @finally {
+        gOnScopedPlacementInvoked = nil;
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        [tracker setEnabled:wasEnabled installSwizzles:NO];
+        [tracker resetAllState];
+        [stateMachine clearScreenViewIds];
+        stateMachine.optOut = wasOptOut;
+        [currentUser setUserId:originalUserId];
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
 }
 
 - (void)testSameUserLogoutStopsOnlyRadarKitExcludedAsAnonymousUser {

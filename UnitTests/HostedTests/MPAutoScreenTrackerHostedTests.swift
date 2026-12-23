@@ -131,6 +131,8 @@ private final class RealWindowAlertController: UIAlertController {
     }
 }
 
+private final class FlutterViewController: UIViewController {}
+
 private final class DepartingWindowSceneStub: NSObject {
     override func isKind(of aClass: AnyClass) -> Bool {
         aClass == UIWindowScene.self || super.isKind(of: aClass)
@@ -1709,5 +1711,169 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
 
         drainMainQueue(description: "committed small child drops suppressed return after earlier peer completion")
         XCTAssertEqual(emitted.count, 4)
+    }
+
+    func testMultiSceneWrapperRouteInvalidatedByPeerNativeEmissionReEmitsWithoutCallerScreenViewId() {
+        let tracker = MPAutoScreenTracker()
+        let hostA = FlutterViewController()
+        let windowA = makeTestWindow(rootViewController: hostA)
+        defer { teardownWindow(windowA) }
+        guard let sceneA = windowA.windowScene else {
+            XCTFail("Expected hosted windowA to have a UIWindowScene")
+            return
+        }
+
+        let nativeB = RealWindowSecondSceneViewController()
+        let windowB = UIWindow(frame: windowA.bounds)
+        windowB.rootViewController = nativeB
+        windowB.isHidden = false
+        windowB.layoutIfNeeded()
+        defer { teardownWindow(windowB) }
+        XCTAssertNil(windowB.windowScene)
+
+        var emitted: [(String, String?)] = []
+        var pendingNativeCompletion: ((Bool) -> Void)?
+        var holdNextNativeCompletion = false
+
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append((name, attrs["screen_view_id"] as? String))
+            if holdNextNativeCompletion {
+                holdNextNativeCompletion = false
+                pendingNativeCompletion = completion
+            } else {
+                completion(true)
+            }
+        })
+        tracker.configureWrapperEmitCallback { name, attrs, _, _, completion in
+            emitted.append((name, attrs["screen_view_id"] as? String))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: ["screen_view_id": "caller-sv-1"],
+            controller: hostA,
+            scene: sceneA
+        )
+        XCTAssertEqual(emitted.map(\.0), ["/home"])
+        XCTAssertEqual(emitted.last?.1, "caller-sv-1")
+
+        // Peer scene B logs a native screen, invalidating scene A's wrapper route.
+        tracker.evaluateVisibleScreenNow(root: nativeB, scene: nil)
+        XCTAssertEqual(emitted.map(\.0), ["/home", "RealWindowSecondSceneViewController"])
+
+        // When scene B closes and scene A settles, scene A re-emits without the stale caller screen_view_id.
+        windowB.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: hostA, scene: sceneA)
+        XCTAssertEqual(emitted.map(\.0), [
+            "/home",
+            "RealWindowSecondSceneViewController",
+            "/home"
+        ])
+        XCTAssertNil(emitted.last?.1)
+
+        // If scene A evaluates while peer scene B's native emission is still in flight,
+        // completion of scene B's emission defers and replays scene A automatically.
+        windowB.isHidden = false
+        holdNextNativeCompletion = true
+        tracker.evaluateVisibleScreenNow(root: nativeB, scene: nil)
+        XCTAssertEqual(emitted.count, 4)
+        guard let heldCompletion = pendingNativeCompletion else {
+            XCTFail("Expected held completion for peer native emission")
+            return
+        }
+        pendingNativeCompletion = nil
+
+        windowB.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: hostA, scene: sceneA)
+        XCTAssertEqual(emitted.count, 4)
+
+        heldCompletion(true)
+        drainMainQueue(description: "peer native completion settles suppressed wrapper scene")
+        XCTAssertEqual(emitted.map(\.0), [
+            "/home",
+            "RealWindowSecondSceneViewController",
+            "/home",
+            "RealWindowSecondSceneViewController",
+            "/home"
+        ])
+    }
+
+    func testMultiSceneWrapperEmissionInvalidatesPeerNativeSceneAndRollbackDoesNot() {
+        let tracker = MPAutoScreenTracker()
+        let nativeA = RealWindowHomeViewController()
+        let windowA = makeTestWindow(rootViewController: nativeA)
+        defer {
+            MPAutoScreenTracker.connectedWindowScenesOverride = nil
+            teardownWindow(windowA)
+        }
+        guard let sceneA = windowA.windowScene else {
+            XCTFail("Expected hosted windowA to have a UIWindowScene")
+            return
+        }
+
+        let hostB = FlutterViewController()
+        let windowB = UIWindow(frame: windowA.bounds)
+        windowB.rootViewController = hostB
+        windowB.isHidden = false
+        windowB.layoutIfNeeded()
+        defer { teardownWindow(windowB) }
+        XCTAssertNil(windowB.windowScene)
+
+        var emitted: [String] = []
+        var wrapperShouldSucceed = false
+
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(wrapperShouldSucceed)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: nativeA, scene: sceneA)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController"])
+
+        // A rolled-back wrapper emission on peer scene B must not invalidate scene A.
+        wrapperShouldSucceed = false
+        MPAutoScreenTracker.connectedWindowScenesOverride = { _ in [] }
+        tracker.reportWrapperRoute(
+            name: "/peer-fail",
+            routeKey: "/peer-fail/1",
+            attributes: nil,
+            controller: hostB,
+            scene: nil
+        )
+        MPAutoScreenTracker.connectedWindowScenesOverride = nil
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController", "/peer-fail"])
+
+        tracker.evaluateVisibleScreenNow(root: nativeA, scene: sceneA)
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController", "/peer-fail"])
+
+        // A successful wrapper emission on peer scene B invalidates scene A so it re-logs on return.
+        wrapperShouldSucceed = true
+        MPAutoScreenTracker.connectedWindowScenesOverride = { _ in [] }
+        tracker.reportWrapperRoute(
+            name: "/peer-ok",
+            routeKey: "/peer-ok/1",
+            attributes: nil,
+            controller: hostB,
+            scene: nil
+        )
+        MPAutoScreenTracker.connectedWindowScenesOverride = nil
+        XCTAssertEqual(emitted, ["RealWindowHomeViewController", "/peer-fail", "/peer-ok"])
+
+        windowB.isHidden = true
+        tracker.evaluateVisibleScreenNow(root: nativeA, scene: sceneA)
+        XCTAssertEqual(emitted, [
+            "RealWindowHomeViewController",
+            "/peer-fail",
+            "/peer-ok",
+            "RealWindowHomeViewController"
+        ])
     }
 }

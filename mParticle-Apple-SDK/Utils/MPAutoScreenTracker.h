@@ -10,8 +10,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (class, nonatomic, readonly, strong) MPAutoScreenTracker *shared;
 @property (class, nonatomic, readonly, copy) NSString *autoPageViewAttributeKey;
 @property (class, nonatomic, copy, nullable) BOOL (^isWindowSceneEligibleOverride)(UIWindowScene *scene);
+@property (class, nonatomic, copy, nullable) NSArray<UIWindowScene *> * (^connectedWindowScenesOverride)(UIApplication *application);
 
 @property (nonatomic, readonly) BOOL isEnabled;
+@property (nonatomic, readonly) BOOL isAutoScreenTrackingActive;
 @property (nonatomic, readonly) BOOL areHooksInstalled;
 
 - (instancetype)init;
@@ -28,12 +30,50 @@ NS_ASSUME_NONNULL_BEGIN
                                                             void (^completion)(BOOL succeeded)))emit
     NS_SWIFT_NAME(configureCallbacksRaw(isOptedOut:isManualLatched:emit:));
 
+- (void)configureWrapperEmitCallback:(nullable void (^)(NSString *name,
+                                                        NSDictionary<NSString *, id> *attributes,
+                                                        UIViewController * _Nullable controller,
+                                                        UIWindowScene * _Nullable scene,
+                                                        void (^completion)(BOOL succeeded)))emitWrapper
+    NS_SWIFT_NAME(configureWrapperEmitCallback(_:));
+
 - (void)setEnabled:(BOOL)newEnabled installSwizzles:(BOOL)installSwizzles
     NS_SWIFT_NAME(setEnabled(_:installSwizzles:));
 
+- (nullable id)addAutoScreenEnabledObserver:(void (^)(BOOL active))observer
+    NS_SWIFT_NAME(addAutoScreenEnabledObserver(_:));
+
+- (void)removeAutoScreenEnabledObserver:(nullable id)token
+    NS_SWIFT_NAME(removeAutoScreenEnabledObserver(_:));
+
+- (void)notifyAutoScreenActiveStateDidChange;
+
++ (nullable NSDictionary<NSString *, id> *)sanitizedWrapperAttributes:(nullable NSDictionary<NSString *, id> *)attributes
+    NS_SWIFT_NAME(sanitizedWrapperAttributes(_:));
+
 - (void)reEvaluateVisibleScreenIfEnabled;
 - (void)resetSessionState;
+- (void)resetWorkspaceState;
 - (void)resetAllState;
+
+- (void)reportWrapperRouteWithName:(nullable NSString *)screenName
+                          routeKey:(nullable NSString *)routeKey
+                        attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                        controller:(UIViewController *)controller
+                             scene:(nullable UIWindowScene *)scene
+    NS_SWIFT_NAME(reportWrapperRoute(name:routeKey:attributes:controller:scene:));
+
+- (void)reportWrapperRouteWithName:(nullable NSString *)screenName
+                          routeKey:(nullable NSString *)routeKey
+                        attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                        controller:(UIViewController *)controller
+                             scene:(nullable UIWindowScene *)scene
+                      stateMachine:(nullable MPStateMachine_PRIVATE *)expectedStateMachine
+    NS_SWIFT_NAME(reportWrapperRoute(name:routeKey:attributes:controller:scene:stateMachine:));
+
+- (nullable NSString *)screenViewIdForWrapperRouteKey:(nullable NSString *)routeKey
+                                         stateMachine:(nullable MPStateMachine_PRIVATE *)expectedStateMachine
+    NS_SWIFT_NAME(screenViewIdForWrapperRoute(routeKey:stateMachine:));
 
 - (uint64_t)claimSwiftUIScreenWithName:(NSString *)name
                                claimId:(nullable NSString *)claimId
@@ -102,5 +142,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isControllerSkippedForScreenId:(UIViewController *)viewController;
 
 @end
+
+FOUNDATION_EXTERN void MPForwardQueueParametersSetWrapperRouteKey(id parameters, NSString * _Nullable routeKey);
+FOUNDATION_EXTERN NSString * _Nullable MPForwardQueueParametersGetWrapperRouteKey(id parameters);
 
 NS_ASSUME_NONNULL_END

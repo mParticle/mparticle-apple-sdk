@@ -319,6 +319,8 @@ public final class MPStateMachinePRIVATE: NSObject,
             if newValue {
                 screenViewIdManager.clear()
                 connector.handleAutoScreenEvent(7, object: nil)
+            } else {
+                connector.handleAutoScreenEvent(8, object: nil)
             }
         }
     }

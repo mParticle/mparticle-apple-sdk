@@ -32,6 +32,18 @@
                       controller:(nullable UIViewController *)controller
                            scene:(nullable UIWindowScene *)scene
                       completion:(nullable void (^)(BOOL))completion;
+- (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
+                                attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                                controller:(nullable UIViewController *)controller
+                                     scene:(nullable UIWindowScene *)scene
+                                completion:(nullable void (^)(BOOL))completion;
+- (void)mp_reportWrapperRoute:(nullable NSString *)screenName
+                     routeKey:(nullable NSString *)routeKey
+                   attributes:(nullable NSDictionary<NSString *, id> *)attributes
+               hostController:(UIViewController *)hostController;
+- (BOOL)mp_isAutoScreenTrackingActive;
+- (nullable id)mp_addAutoScreenEnabledObserver:(void (^)(BOOL active))observer;
+- (void)mp_removeAutoScreenEnabledObserver:(nullable id)token;
 - (void)logScreen:(NSString *)screenName eventInfo:(NSDictionary<NSString *, id> *)eventInfo;
 - (void)logScreen:(NSString *)screenName eventInfo:(NSDictionary<NSString *, id> *)eventInfo shouldUploadEvent:(BOOL)shouldUploadEvent;
 - (void)logScreenCallback:(MPEvent *)event execStatus:(MPExecStatus)execStatus;

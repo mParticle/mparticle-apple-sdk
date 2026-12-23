@@ -18,6 +18,7 @@
 #import "MPTransactionAttributes.h"
 #import "MPTransactionAttributes+Dictionary.h"
 #import "mParticle.h"
+#import "MPAutoScreenTracker.h"
 #import "MPIConstants.h"
 #import "MPDataPlanFilter.h"
 #import "MPCCPAConsent.h"
@@ -2329,20 +2330,30 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
                 (effectiveSelector == @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:) ||
                  effectiveSelector == @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:));
             NSString *scopedScreenViewId = parameters.scopedScreenViewId;
-            id<MPStateMachineProtocol> stateMachine = (isPlacementSelector || scopedScreenViewId != nil)
+            NSString *wrapperRouteKey = MPForwardQueueParametersGetWrapperRouteKey(parameters);
+            id<MPStateMachineProtocol> stateMachine = (isPlacementSelector || scopedScreenViewId != nil || wrapperRouteKey.length > 0)
                 ? [MParticle sharedInstance].stateMachine
                 : nil;
-            if (scopedScreenViewId != nil &&
+            BOOL scopedChecksValid = (stateMachine != nil && !stateMachine.optOut);
+            if (scopedChecksValid &&
                 parameters.scopedScreenViewIdGeneration != nil &&
-                stateMachine != nil &&
                 [stateMachine respondsToSelector:@selector(screenViewIdGeneration)] &&
                 [stateMachine screenViewIdGeneration] != parameters.scopedScreenViewIdGeneration.unsignedLongLongValue) {
-                scopedScreenViewId = nil;
+                scopedChecksValid = NO;
             }
-            if (scopedScreenViewId != nil && parameters.scopedScreenViewIdUserId != nil) {
+            if (scopedChecksValid && parameters.scopedScreenViewIdUserId != nil) {
                 NSNumber *liveUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
                 if (liveUserId != nil && ![parameters.scopedScreenViewIdUserId isEqual:liveUserId]) {
-                    scopedScreenViewId = nil;
+                    scopedChecksValid = NO;
+                }
+            }
+            if (!scopedChecksValid) {
+                scopedScreenViewId = nil;
+            } else if (wrapperRouteKey.length > 0) {
+                NSString *routeScreenViewId = [[MPAutoScreenTracker shared] screenViewIdForWrapperRouteKey:wrapperRouteKey
+                                                                                              stateMachine:(MPStateMachine_PRIVATE *)stateMachine];
+                if (routeScreenViewId.length > 0) {
+                    scopedScreenViewId = routeScreenViewId;
                 }
             }
             if (stateMachine != nil &&

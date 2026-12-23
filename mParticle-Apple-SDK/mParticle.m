@@ -104,6 +104,7 @@ static NSString *const kMPStateKey = @"state";
 @property (nonatomic, strong) id<SettingsProviderProtocol> settingsProvider;
 @property (nonatomic, strong, nonnull) id<MPNotificationControllerProtocol> notificationController;
 @property (nonatomic, strong, nonnull) id<AppEnvironmentProviderProtocol> appEnvironmentProvider;
+@property (atomic) BOOL isRetiring;
 @end
 
 @implementation MPDataPlanOptions
@@ -376,6 +377,7 @@ MPLog* logger;
     
     _optOut = optOut;
     self.stateMachine.optOut = optOut;
+    [[MPAutoScreenTracker shared] notifyAutoScreenActiveStateDidChange];
     
     // Forwarding calls to kits
     MPForwardQueueParameters *optOutParameters = [[MPForwardQueueParameters alloc] init];
@@ -709,7 +711,9 @@ MPLog* logger;
 }
 
 - (void)resetForSwitchingWorkspaces:(void (^)(void))completion {
+    self.isRetiring = YES;
     [self.stateMachine clearScreenViewIds];
+    [[MPAutoScreenTracker shared] resetWorkspaceState];
     [executor executeOnMessage:^{
         // Remove any kits that can't be reconfigured
         [self.kitContainer removeKitsFromRegistryInvalidForWorkspaceSwitch];
@@ -734,6 +738,7 @@ MPLog* logger;
         // just started. Waiting on notifyWhenKitTeardownComplete: here blocks starting the new
         // workspace until every kit scheduled for teardown by this reset has actually finished.
         [MPKitContainer_PRIVATE notifyWhenKitTeardownComplete:dispatch_get_main_queue() block:^{
+            [[MPAutoScreenTracker shared] resetWorkspaceState];
             [MParticle setSharedInstance:nil];
             if (completion) {
                 completion();
@@ -834,7 +839,9 @@ MPLog* logger;
 }
 
 - (void)reset:(void (^)(void))completion {
+    self.isRetiring = YES;
     [self.rokt logRoktApiDiagnostic:@"RESET"];
+    [[MPAutoScreenTracker shared] resetWorkspaceState];
     [executor executeOnMessage:^{
         [self.kitContainer flushSerializedKits];
         [self.kitContainer removeAllSideloadedKits];
@@ -846,6 +853,7 @@ MPLog* logger;
         // ensures that work has actually finished before completion() (which per this
         // method's documented contract is where a caller restarts the SDK) can start new kits.
         [MPKitContainer_PRIVATE notifyWhenKitTeardownComplete:dispatch_get_main_queue() block:^{
+            [[MPAutoScreenTracker shared] resetWorkspaceState];
             predicate = 0;
             _sharedInstance = nil;
             if (completion) {
@@ -856,10 +864,13 @@ MPLog* logger;
 }
 
 - (void)reset {
+    self.isRetiring = YES;
     [self.rokt logRoktApiDiagnostic:@"RESET"];
+    [[MPAutoScreenTracker shared] resetWorkspaceState];
     [executor executeOnMessageSync:^{
         [MPUserDefaultsConnector.userDefaults resetDefaults];
         [[MParticle sharedInstance].persistenceAdapter resetDatabase];
+        [[MPAutoScreenTracker shared] resetWorkspaceState];
         [MParticle setSharedInstance:nil];
     }];
 }
@@ -1066,9 +1077,25 @@ MPLog* logger;
     [self logEvent:event];
 }
 
+typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
+    MPScreenLoggingOriginNativeManual = 0,
+    MPScreenLoggingOriginAutomatic = 1,
+    MPScreenLoggingOriginBridge = 2,
+    MPScreenLoggingOriginWrapper = 3,
+    MPScreenLoggingOriginSwiftUIClaim = 4
+};
+
 - (void)logScreenCallback:(MPEvent *)event execStatus:(MPExecStatus)execStatus {
+    [self logScreenCallback:event execStatus:execStatus origin:MPScreenLoggingOriginNativeManual];
+}
+
+- (void)logScreenCallback:(MPEvent *)event execStatus:(MPExecStatus)execStatus origin:(MPScreenLoggingOrigin)origin {
     if (execStatus == MPExecStatusSuccess) {
-        NSString *message = [NSString stringWithFormat:@"Logged screen event: %@", event];
+        BOOL isWrapperOrigin = (origin == MPScreenLoggingOriginWrapper);
+        NSString *message = isWrapperOrigin
+            ? [NSString stringWithFormat:@"Logged wrapper screen event (status: %lu, attrCount: %lu)",
+               (unsigned long)execStatus, (unsigned long)event.customAttributes.count]
+            : [NSString stringWithFormat:@"Logged screen event: %@", event];
         [logger debug:message];
 
         MPEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForScreenEvent:event] : event;
@@ -1083,8 +1110,11 @@ MPLog* logger;
                 ];
             }];
         } else {
-            NSString *message = [NSString stringWithFormat:@"Blocked screen event from kits: %@", event];
-            [logger debug:message];
+            NSString *blockedMessage = isWrapperOrigin
+                ? [NSString stringWithFormat:@"Blocked wrapper screen event from kits (status: %lu, attrCount: %lu)",
+                   (unsigned long)execStatus, (unsigned long)event.customAttributes.count]
+                : [NSString stringWithFormat:@"Blocked screen event from kits: %@", event];
+            [logger debug:blockedMessage];
         }
     }
 }
@@ -1096,14 +1126,6 @@ MPLog* logger;
 - (nullable NSString *)mp_resolvePlacementScreenViewIdWithCallerId:(nullable NSString *)callerId {
     return [self.stateMachine resolvePlacementScreenViewIdWithCallerId:callerId];
 }
-
-typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
-    MPScreenLoggingOriginNativeManual = 0,
-    MPScreenLoggingOriginAutomatic = 1,
-    MPScreenLoggingOriginBridge = 2,
-    MPScreenLoggingOriginWrapper = 3,
-    MPScreenLoggingOriginSwiftUIClaim = 4
-};
 
 - (void)logScreenEvent:(MPEvent *)event {
     [self mp_logScreenEvent:event origin:MPScreenLoggingOriginNativeManual controller:nil scene:nil completion:nil];
@@ -1157,6 +1179,72 @@ typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
                  controller:controller
                       scene:scene
                  completion:completion];
+}
+
+- (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
+                                attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                                controller:(nullable UIViewController *)controller
+                                     scene:(nullable UIWindowScene *)scene
+                                completion:(nullable void (^)(BOOL))completion {
+    if (self.isRetiring || screenName.length == 0) {
+        if (completion) {
+            completion(NO);
+        }
+        return nil;
+    }
+    MPEvent *event = [[MPEvent alloc] initWithName:screenName type:MPEventTypeNavigation];
+    NSDictionary<NSString *, id> *sanitized = [MPAutoScreenTracker sanitizedWrapperAttributes:attributes];
+    NSMutableDictionary<NSString *, id> *merged = sanitized ? [sanitized mutableCopy] : [NSMutableDictionary dictionary];
+    merged[@"is_auto_page_view"] = @"true";
+    event.customAttributes = [merged copy];
+    if (![event.customAttributes[@"is_auto_page_view"] isEqual:@"true"]) {
+        event.customAttributes = @{ @"is_auto_page_view": @"true" };
+    }
+    event.shouldUploadEvent = YES;
+    return [self mp_logScreenEvent:event
+                            origin:MPScreenLoggingOriginWrapper
+                        controller:controller
+                             scene:scene
+                        completion:completion];
+}
+
+- (void)mp_reportWrapperRoute:(nullable NSString *)screenName
+                     routeKey:(nullable NSString *)routeKey
+                   attributes:(nullable NSDictionary<NSString *, id> *)attributes
+               hostController:(UIViewController *)hostController {
+    if (![NSThread isMainThread]) {
+        MPILogDebug(@"Ignoring wrapper route report: must be called on the main thread.");
+        return;
+    }
+    if (![hostController isKindOfClass:[UIViewController class]]) {
+        MPILogDebug(@"Ignoring wrapper route report: hostController is required.");
+        return;
+    }
+    if (self.isRetiring || ![screenName isKindOfClass:[NSString class]] || screenName.length == 0) {
+        return;
+    }
+    MPStateMachine_PRIVATE *reportingStateMachine = (MPStateMachine_PRIVATE *)self.stateMachine;
+    if (reportingStateMachine == nil || reportingStateMachine.optOut) {
+        return;
+    }
+    [[MPAutoScreenTracker shared] reportWrapperRouteWithName:screenName
+                                                    routeKey:routeKey
+                                                  attributes:attributes
+                                                  controller:hostController
+                                                       scene:hostController.viewIfLoaded.window.windowScene
+                                                stateMachine:reportingStateMachine];
+}
+
+- (BOOL)mp_isAutoScreenTrackingActive {
+    return [[MPAutoScreenTracker shared] isAutoScreenTrackingActive];
+}
+
+- (nullable id)mp_addAutoScreenEnabledObserver:(void (^)(BOOL active))observer {
+    return [[MPAutoScreenTracker shared] addAutoScreenEnabledObserver:observer];
+}
+
+- (void)mp_removeAutoScreenEnabledObserver:(nullable id)token {
+    [[MPAutoScreenTracker shared] removeAutoScreenEnabledObserver:token];
 }
 
 static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
@@ -1219,14 +1307,15 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
     }];
 }
 
-- (void)mp_logScreenEvent:(MPEvent *)event
-                   origin:(MPScreenLoggingOrigin)origin
-               controller:(nullable UIViewController *)controller
-                    scene:(nullable UIWindowScene *)scene
-               completion:(nullable void (^)(BOOL))completion {
+- (nullable NSString *)mp_logScreenEvent:(MPEvent *)event
+                                  origin:(MPScreenLoggingOrigin)origin
+                              controller:(nullable UIViewController *)controller
+                                   scene:(nullable UIWindowScene *)scene
+                              completion:(nullable void (^)(BOOL))completion {
     [self.rokt logRoktApiDiagnostic:@"LOG_SCREEN"];
     if (event != nil && origin == MPScreenLoggingOriginNativeManual && !self.stateMachine.optOut) {
         [self.stateMachine recordNativeManualScreenLogging];
+        [[MPAutoScreenTracker shared] notifyAutoScreenActiveStateDidChange];
     }
     if (event != nil) {
         event.messageType = MPMessageTypeScreenView;
@@ -1260,12 +1349,13 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
                             if (event != nil && [self.backendController.eventSet containsObject:event]) {
                                 [self.backendController.eventSet removeObject:event];
                             }
-                            [self logScreenCallback:loggedEvent execStatus:execStatus];
+                            [self logScreenCallback:loggedEvent execStatus:execStatus origin:origin];
                             if (completion) {
                                 completion(execStatus == MPExecStatusSuccess);
                             }
                         }];
     }];
+    return capturedScreenViewId;
 }
 
 - (void)logScreen:(NSString *)screenName eventInfo:(NSDictionary<NSString *, id> *)eventInfo {

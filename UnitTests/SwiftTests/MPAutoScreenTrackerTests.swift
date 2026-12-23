@@ -79,9 +79,38 @@ private final class SampleIsMpNoTrackViewController: UIViewController {
 
 private final class RoktUXSwiftUIViewController: UIViewController {}
 
-private final class RNSScreen: UIViewController {}
+private final class RNSScreen: UIViewController {
+    var stubbedPresentedController: UIViewController?
+    weak var stubbedPresentingController: UIViewController?
+    var stubbedIsBeingDismissed = false
+    override var presentedViewController: UIViewController? {
+        stubbedPresentedController
+    }
+
+    override var presentingViewController: UIViewController? {
+        stubbedPresentingController ?? super.presentingViewController
+    }
+
+    override var isBeingDismissed: Bool {
+        stubbedIsBeingDismissed || super.isBeingDismissed
+    }
+}
 
 private class FlutterViewController: UIViewController {}
+
+private class CDVViewController: UIViewController {
+    var stubbedPresentedController: UIViewController?
+    override var presentedViewController: UIViewController? {
+        stubbedPresentedController
+    }
+}
+
+private final class SampleCustomWrapperHostViewController: UIViewController {
+    var stubbedPresentedController: UIViewController?
+    override var presentedViewController: UIViewController? {
+        stubbedPresentedController
+    }
+}
 
 private final class _SamplePrivateChildViewController: UIViewController {}
 
@@ -112,7 +141,6 @@ private final class PageRenderer: UIViewController {}
 private final class NavigationRenderer: UIViewController {}
 private final class TabbedRenderer: UIViewController {}
 
-private class CDVViewController: UIViewController {}
 private class MainViewController: CDVViewController {}
 private final class ViewController: MainViewController {}
 
@@ -3548,6 +3576,61 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
         XCTAssertEqual(emitted, ["SampleSwiftUIRootView"])
     }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testResetWorkspaceStatePreservesSwiftUIClaimWhileClearingWrapperRoute() {
+        let tracker = MPAutoScreenTracker()
+        let host = UIHostingController(rootView: SampleSwiftUIRootView())
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emittedNames: [String] = []
+        var emittedSections: [String?] = []
+        tracker.configureCallbacks(emit: { name, attrs, completion in
+            emittedNames.append(name)
+            emittedSections.append(attrs["section"] as? String)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home",
+            attributes: ["section": "main"],
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emittedNames, [])
+
+        tracker.resetWorkspaceState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emittedNames, ["Home"])
+        XCTAssertEqual(emittedSections, ["main"])
+
+        // Wrapper routes stored before a workspace reset must still be cleared and not replayed.
+        let wrapperHost = FlutterViewController()
+        let wrapperWindow = makeTestWindow(rootViewController: wrapperHost)
+        defer { teardownWindow(wrapperWindow) }
+
+        var wrapperEmitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.reportWrapperRoute(
+            name: "/workspace-a",
+            routeKey: "/a/1",
+            attributes: ["workspace": "A"],
+            controller: wrapperHost,
+            scene: wrapperWindow.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/workspace-a"])
+
+        tracker.resetWorkspaceState()
+        tracker.evaluateVisibleScreenNow(root: wrapperHost, scene: wrapperWindow.windowScene)
+        XCTAssertEqual(wrapperEmitted, ["/workspace-a"])
+    }
     #endif
 
     func testFullScreenSystemModalWithSystemChildKeepsUnderlyingActiveScreen() {
@@ -5911,5 +5994,1340 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         trackableLeaf.stubbedPresentedController = nil
         nonblockingOverlay.stubbedPresenting = nil
         nonblockingOverlay.view.removeFromSuperview()
+    }
+
+    // MARK: - Wrapper Route SPI & Cordova Flag Observer
+
+    func testWrapperRouteGatedWhenFlagDisabledAndReEmitsOnColdStartEnable() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        struct EmittedWrapperEvent {
+            let name: String
+            let isAutoPageView: Bool
+            let customTab: String?
+            let controller: UIViewController?
+            let scene: UIWindowScene?
+        }
+        var emitted: [EmittedWrapperEvent] = []
+        tracker.configureWrapperEmitCallback { name, attrs, controller, scene, completion in
+            emitted.append(
+                EmittedWrapperEvent(
+                    name: name,
+                    isAutoPageView: (attrs["is_auto_page_view"] as? String) == "true",
+                    customTab: attrs["tab"] as? String,
+                    controller: controller,
+                    scene: scene
+                )
+            )
+            completion(true)
+        }
+
+        // Flag is off: route is stored without emitting.
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home",
+            attributes: ["tab": "featured"],
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Cold-start config flip (false -> true) schedules automatic re-evaluation and emits stored route.
+        tracker.setEnabled(true, installSwizzles: false)
+        drainMainQueue(description: "cold-start enable schedules initial evaluation")
+        drainMainQueue(description: "cold-start enable settle emits stored wrapper route")
+
+        XCTAssertEqual(emitted.map(\.name), ["/home"])
+        XCTAssertEqual(emitted.first?.isAutoPageView, true)
+        XCTAssertEqual(emitted.first?.customTab, "featured")
+        XCTAssertTrue(emitted.first?.controller === host)
+        XCTAssertTrue(emitted.first?.scene === window.windowScene)
+    }
+
+    func testWrapperRouteRespectsNoTrackOptOutOnHostController() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emittedNames: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emittedNames.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.setNoTrack(true, for: host)
+
+        tracker.reportWrapperRoute(
+            name: "/private",
+            routeKey: "/private/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertTrue(emittedNames.isEmpty)
+    }
+
+    func testWrapperRouteSuppressedWhenManualLatchActiveAndLogsSingleDebugWarning() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        var debugWarnings: [String] = []
+        MParticle.sharedInstance().logLevel = .debug
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains("suppressed wrapper route") {
+                debugWarnings.append(message)
+            }
+        }
+
+        var emittedNames: [String] = []
+        tracker.configureCallbacks(isOptedOut: { false }, isManualLatched: { true })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emittedNames.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.reportWrapperRoute(
+            name: "/product/:id",
+            routeKey: "/product/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+
+        XCTAssertTrue(emittedNames.isEmpty)
+        XCTAssertEqual(debugWarnings.count, 1)
+    }
+
+    func testWrapperRouteDeduplicatesByRouteKeyAndScreenNameAndMintsNewScreenViewIdOnRouteKeyChange() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.snapshot(
+                    for: host,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        struct EmittedDedupeEvent {
+            let name: String
+            let isAutoPageView: Bool
+            let mintedId: String?
+        }
+        var emitted: [EmittedDedupeEvent] = []
+        tracker.configureWrapperEmitCallback { name, attrs, controller, scene, completion in
+            let snapshot = controller.map {
+                MPScreenViewIdManager.snapshot(for: $0, scene: scene, autoTrackingEnabled: true)
+            }
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: snapshot)
+            emitted.append(
+                EmittedDedupeEvent(
+                    name: name,
+                    isAutoPageView: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/product/:id",
+            routeKey: "/product/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        // Duplicate (routeKey, screenName) is a no-op and preserves screen_view_id.
+        tracker.reportWrapperRoute(
+            name: "/product/:id",
+            routeKey: "/product/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+        let firstId = emitted[0].mintedId
+        XCTAssertNotNil(firstId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstId)
+
+        // New routeKey with same masked screenName emits a new view and mints a new screen_view_id.
+        tracker.reportWrapperRoute(
+            name: "/product/:id",
+            routeKey: "/product/2",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertEqual(emitted.map(\.name), ["/product/:id", "/product/:id"])
+        XCTAssertEqual(emitted[1].isAutoPageView, true)
+        let secondId = emitted[1].mintedId
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(secondId, firstId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), secondId)
+    }
+
+    func testWrapperRouteShortBackgroundIsNoOpAndNewSessionReEmitsWithNewScreenViewId() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.snapshot(
+                    for: host,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        struct EmittedSessionEvent {
+            let name: String
+            let mintedId: String?
+        }
+        var emitted: [EmittedSessionEvent] = []
+        tracker.configureWrapperEmitCallback { name, _, controller, scene, completion in
+            let snapshot = controller.map {
+                MPScreenViewIdManager.snapshot(for: $0, scene: scene, autoTrackingEnabled: true)
+            }
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: snapshot)
+            emitted.append(EmittedSessionEvent(name: name, mintedId: mintedId))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/checkout",
+            routeKey: "/checkout",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+        let firstId = emitted[0].mintedId
+        XCTAssertNotNil(firstId)
+
+        // Short background / foreground return without session reset logs nothing and keeps bound id.
+        if let scene = window.windowScene {
+            tracker.handleSceneDidActivate(Notification(name: UIScene.didActivateNotification, object: scene))
+            drainMainQueue(description: "short background scene activate")
+        }
+        tracker.handleWindowDidBecomeKey(Notification(name: UIWindow.didBecomeKeyNotification, object: window))
+        drainMainQueue(description: "short background window key")
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), firstId)
+
+        // New session resets state and re-emits the visible wrapper route with a new screen_view_id.
+        idManager.clear()
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+
+        XCTAssertEqual(emitted.map(\.name), ["/checkout", "/checkout"])
+        let secondId = emitted[1].mintedId
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(secondId, firstId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), secondId)
+    }
+
+    func testWrapperRouteReEmitsWhenNativeModalPresentedOverWrapperHostDismisses() {
+        let tracker = MPAutoScreenTracker()
+        let host = CDVViewController()
+        XCTAssertTrue(
+            tracker.shouldSkipController(host),
+            "CDVViewController fixture must be classified as a skipped wrapper host"
+        )
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    host,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        struct EmittedMixedEvent {
+            let name: String
+            let isAutoPageView: Bool
+            let mintedId: String?
+            let controller: UIViewController
+        }
+        var emitted: [EmittedMixedEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: snapshot)
+            emitted.append(
+                EmittedMixedEvent(
+                    name: name,
+                    isAutoPageView: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId,
+                    controller: controller
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/cart",
+            routeKey: "/cart",
+            attributes: ["items": 2],
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["/cart"])
+        let firstCartId = emitted[0].mintedId
+        XCTAssertNotNil(firstCartId)
+
+        let nativeModal = SampleDismissableSheetController()
+        #if !os(tvOS)
+        nativeModal.modalPresentationStyle = .pageSheet
+        #else
+        nativeModal.modalPresentationStyle = .overCurrentContext
+        #endif
+        nativeModal.view.frame = window.bounds
+        window.addSubview(nativeModal.view)
+        host.stubbedPresentedController = nativeModal
+        nativeModal.stubbedPresenting = host
+        tracker.handleViewDidAppear(nativeModal)
+        drainMainQueue(description: "native modal presented over wrapper host")
+
+        XCTAssertEqual(emitted.map(\.name), ["/cart", "SampleDismissableSheetController"])
+        let modalId = emitted[1].mintedId
+        XCTAssertNotNil(modalId)
+        XCTAssertNotEqual(modalId, firstCartId)
+
+        host.stubbedPresentedController = nil
+        nativeModal.stubbedPresenting = nil
+        nativeModal.view.removeFromSuperview()
+        nativeModal.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(nativeModal)
+        drainMainQueue(description: "native modal dismissed returning to wrapper host")
+
+        XCTAssertEqual(emitted.map(\.name), ["/cart", "SampleDismissableSheetController", "/cart"])
+        XCTAssertEqual(emitted[2].isAutoPageView, true)
+        XCTAssertTrue(emitted[2].controller === host)
+        let returnedCartId = emitted[2].mintedId
+        XCTAssertNotNil(returnedCartId)
+        XCTAssertNotEqual(returnedCartId, firstCartId)
+        XCTAssertNotEqual(returnedCartId, modalId)
+        XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), returnedCartId)
+
+        // Subsequent settle on the wrapper host does not duplicate.
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.count, 3)
+    }
+
+    func testAutoScreenEnabledObserverNotifiesOnStateChangesAndSupportsRemovalInsideCallback() {
+        let tracker = MPAutoScreenTracker()
+        var isOptedOut = false
+        tracker.configureCallbacks(isOptedOut: { isOptedOut }, isManualLatched: { false })
+
+        XCTAssertFalse(tracker.isAutoScreenTrackingActive)
+
+        var observedStates: [Bool] = []
+        let observerHandle = tracker.addAutoScreenEnabledObserver { active in
+            observedStates.append(active)
+        }
+        var oneShotStates: [Bool] = []
+        var oneShotHandle: Any?
+        oneShotHandle = tracker.addAutoScreenEnabledObserver { active in
+            oneShotStates.append(active)
+            tracker.removeAutoScreenEnabledObserver(oneShotHandle)
+        }
+
+        // Redundant disable emits nothing.
+        tracker.setEnabled(false, installSwizzles: false)
+        XCTAssertEqual(observedStates, [])
+
+        // Enable notifies both observers; repeated enable does not duplicate.
+        tracker.setEnabled(true, installSwizzles: false)
+        XCTAssertTrue(tracker.isAutoScreenTrackingActive)
+        tracker.setEnabled(true, installSwizzles: false)
+        XCTAssertEqual(observedStates, [true])
+        XCTAssertEqual(oneShotStates, [true])
+
+        // Opt-out + resetAllState notifies active -> false; removed one-shot observer is silent.
+        isOptedOut = true
+        tracker.resetAllState()
+        XCTAssertFalse(tracker.isAutoScreenTrackingActive)
+        XCTAssertEqual(observedStates, [true, false])
+        XCTAssertEqual(oneShotStates, [true])
+
+        // Removing primary observer stops further notifications.
+        tracker.removeAutoScreenEnabledObserver(observerHandle)
+        isOptedOut = false
+        tracker.setEnabled(false, installSwizzles: false)
+        tracker.setEnabled(true, installSwizzles: false)
+        XCTAssertEqual(observedStates, [true, false])
+    }
+
+    func testWrapperRouteRequiresMainThreadAndIgnoresBackgroundCall() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emittedNames: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emittedNames.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let windowScene = window.windowScene
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            tracker.reportWrapperRoute(
+                name: "/checkout",
+                routeKey: "/checkout/1",
+                attributes: ["step": "shipping"],
+                controller: host,
+                scene: windowScene
+            )
+            done.signal()
+        }
+
+        XCTAssertEqual(done.wait(timeout: .now() + 2.0), .success)
+        drainMainQueue(description: "verify background wrapper route is not hopped to main")
+        XCTAssertTrue(emittedNames.isEmpty)
+
+        // Main-thread call with explicit host emits synchronously.
+        tracker.reportWrapperRoute(
+            name: "/checkout",
+            routeKey: "/checkout/1",
+            attributes: ["step": "shipping"],
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emittedNames, ["/checkout"])
+
+        // Same (routeKey, name) deduplicates.
+        tracker.reportWrapperRoute(
+            name: "/checkout",
+            routeKey: "/checkout/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emittedNames.count, 1)
+
+        tracker.reportWrapperRoute(
+            name: "/checkout",
+            routeKey: "/mutated/2",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emittedNames.count, 2)
+    }
+
+    func testAutoScreenEnabledObserverNotifiesOnProductionOptOutAndOptIn() {
+        let tracker = MPAutoScreenTracker.shared
+        let instance = MParticle.sharedInstance()
+        guard let stateMachine = instance.stateMachine as? MPStateMachinePRIVATE else {
+            XCTFail("Expected concrete MPStateMachinePRIVATE on MParticle.sharedInstance()")
+            return
+        }
+        let wasEnabled = tracker.isEnabled
+        let wasOptOut = instance.optOut
+        defer {
+            instance.optOut = wasOptOut
+            tracker.setEnabled(wasEnabled, installSwizzles: false)
+            tracker.resetAllState()
+        }
+
+        instance.optOut = false
+        tracker.resetAllState()
+        tracker.attach(stateMachine: stateMachine)
+        tracker.setEnabled(true, installSwizzles: false)
+        XCTAssertTrue(tracker.isAutoScreenTrackingActive)
+
+        var observed: [Bool] = []
+        let token = tracker.addAutoScreenEnabledObserver { active in
+            observed.append(active)
+        }
+        defer { tracker.removeAutoScreenEnabledObserver(token) }
+
+        instance.optOut = true
+        XCTAssertFalse(tracker.isAutoScreenTrackingActive)
+        instance.optOut = false
+        XCTAssertTrue(tracker.isAutoScreenTrackingActive)
+        XCTAssertEqual(observed, [false, true])
+    }
+
+    func testQueuedBackgroundWrapperRouteRejectedAfterFullReset() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let windowScene = window.windowScene
+        let queued = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            tracker.reportWrapperRoute(
+                name: "/stale-pre-reset",
+                routeKey: "/stale/1",
+                attributes: ["workspace": "workspace-a"],
+                controller: host,
+                scene: windowScene
+            )
+            queued.signal()
+        }
+        XCTAssertEqual(queued.wait(timeout: .now() + 2.0), .success)
+
+        // Full reset (e.g. opt-out or workspace switch) occurs before main queue drains.
+        tracker.resetAllState()
+        drainMainQueue(description: "drain stale pre-reset wrapper route")
+
+        XCTAssertTrue(emitted.isEmpty)
+    }
+
+    func testQueuedBackgroundWrapperRouteDiscardedWhenExplicitHostDeallocates() {
+        let tracker = MPAutoScreenTracker()
+        let visibleHost = FlutterViewController()
+        let window = makeTestWindow(rootViewController: visibleHost)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let windowScene = window.windowScene
+        let queued = DispatchSemaphore(value: 0)
+        autoreleasepool {
+            let transientHost = FlutterViewController()
+            weak var weakHost = transientHost
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let host = weakHost else {
+                    XCTFail("Expected transientHost to remain alive until background call completes")
+                    queued.signal()
+                    return
+                }
+                tracker.reportWrapperRoute(
+                    name: "/orphaned",
+                    routeKey: "/orphaned/1",
+                    attributes: nil,
+                    controller: host,
+                    scene: windowScene
+                )
+                queued.signal()
+            }
+            XCTAssertEqual(queued.wait(timeout: .now() + 2.0), .success)
+        }
+        drainMainQueue(description: "drain report whose explicit host deallocated")
+
+        XCTAssertTrue(emitted.isEmpty)
+    }
+
+    func testWrapperRouteWithDetachedExplicitHostDoesNotEmitImmediately() {
+        let tracker = MPAutoScreenTracker()
+        let visibleHost = FlutterViewController()
+        let detachedHost = FlutterViewController()
+        _ = detachedHost.view
+        let window = makeTestWindow(rootViewController: visibleHost)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/hidden",
+            routeKey: "/hidden/1",
+            attributes: nil,
+            controller: detachedHost,
+            scene: window.windowScene
+        )
+        XCTAssertTrue(emitted.isEmpty)
+    }
+
+    func testWrapperRouteNoTrackInvalidatesCachedRouteAcrossSessionReset() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(name: "/route-a", routeKey: "/a", attributes: nil, controller: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/route-a"])
+
+        tracker.setNoTrack(true, for: host)
+        tracker.reportWrapperRoute(name: "/route-b", routeKey: "/b", attributes: nil, controller: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/route-a"])
+
+        tracker.resetSessionState()
+        tracker.setNoTrack(false, for: host)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/route-a"], "Old route A must not replay after route B superseded it under no-track")
+    }
+
+    func testWrapperRouteDuplicateWhileSceneIneligibleDoesNotReEmitOnReactivation() throws {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer {
+            MPAutoScreenTracker.isWindowSceneEligibleOverride = nil
+            teardownWindow(window)
+        }
+        guard let scene = window.windowScene else {
+            throw XCTSkip("Requires a UIWindowScene-backed test host to exercise scene ineligibility transitions")
+        }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/feed",
+            routeKey: "/feed/1",
+            attributes: nil,
+            controller: host,
+            scene: scene
+        )
+        XCTAssertEqual(emitted, ["/feed"])
+
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = { _ in false }
+        tracker.reportWrapperRoute(
+            name: "/feed",
+            routeKey: "/feed/1",
+            attributes: nil,
+            controller: host,
+            scene: scene
+        )
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = nil
+        tracker.evaluateVisibleScreenNow(root: host, scene: scene)
+        XCTAssertEqual(
+            emitted,
+            ["/feed"],
+            "Duplicate report while scene ineligible must not re-emit on activation"
+        )
+    }
+
+    func testWrapperRouteTakesPrecedenceOverCustomTrackableHostOnSessionReset() {
+        let tracker = MPAutoScreenTracker()
+        let host = SampleCustomWrapperHostViewController()
+        XCTAssertFalse(tracker.shouldSkipController(host))
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/custom-home",
+            routeKey: "/home",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/custom-home"])
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/custom-home", "/custom-home"])
+
+        // Repeated evaluations of the unchanged custom host must keep the wrapper visit authoritative
+        // and must not log the native class name or re-emit the wrapper route.
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertEqual(emitted, ["/custom-home", "/custom-home"])
+    }
+
+    func testWrapperRoutePendingUnderUntrackedSheetReEvaluatesOnDismissal() {
+        let tracker = MPAutoScreenTracker()
+        let host = CDVViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(name: "/step-1", routeKey: "/1", attributes: nil, controller: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/step-1"])
+
+        let untrackedSheet = SampleDismissableSheetController()
+        tracker.setNoTrack(true, for: untrackedSheet)
+        untrackedSheet.view.frame = window.bounds
+        window.addSubview(untrackedSheet.view)
+        host.stubbedPresentedController = untrackedSheet
+        untrackedSheet.stubbedPresenting = host
+
+        // Route changes beneath the untracked sheet: deferred because modal covers host.
+        tracker.reportWrapperRoute(name: "/step-2", routeKey: "/2", attributes: nil, controller: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/step-1"])
+
+        // Dismiss the untracked sheet without host appearing again.
+        host.stubbedPresentedController = nil
+        untrackedSheet.stubbedPresenting = nil
+        untrackedSheet.view.removeFromSuperview()
+        untrackedSheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(untrackedSheet)
+        drainMainQueue(description: "untracked sheet dismissal reevaluates pending wrapper route")
+
+        XCTAssertEqual(emitted, ["/step-1", "/step-2"])
+    }
+
+    func testWrapperRouteReplayStripsCallerScreenViewId() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emittedScreenViewIds: [String?] = []
+        tracker.configureWrapperEmitCallback { _, attrs, _, _, completion in
+            emittedScreenViewIds.append(attrs["screen_view_id"] as? String)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/item",
+            routeKey: "/item/1",
+            attributes: ["screen_view_id": "caller-id-123"],
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+
+        XCTAssertEqual(emittedScreenViewIds.count, 2)
+        XCTAssertEqual(emittedScreenViewIds[0], "caller-id-123")
+        XCTAssertNil(emittedScreenViewIds[1])
+    }
+
+    func testWrapperRouteSplitViewTwoVisibleColumnsRespectsSecondColumnExclusionAndAmbiguity() {
+        let tracker = MPAutoScreenTracker()
+        let split = UISplitViewController()
+        let primary = SamplePartnerHomeViewController()
+        let secondaryWrapper = FlutterViewController()
+        split.viewControllers = [primary, secondaryWrapper]
+        let window = makeTestWindow(rootViewController: split)
+        defer { teardownWindow(window) }
+        split.view.layoutIfNeeded()
+        for (idx, child) in [primary, secondaryWrapper].enumerated() {
+            if child.parent == nil {
+                split.addChild(child)
+            }
+            let halfWidth = max(split.view.bounds.width/2.0, 100.0)
+            child.view.frame = CGRect(
+                x: CGFloat(idx) * halfWidth,
+                y: 0,
+                width: halfWidth,
+                height: max(split.view.bounds.height, 100.0)
+            )
+            if child.view.window == nil {
+                split.view.addSubview(child.view)
+            }
+        }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // Opted-out wrapper in second column must suppress its route.
+        tracker.setNoTrack(true, for: secondaryWrapper)
+        tracker.reportWrapperRoute(
+            name: "/split-opted-out",
+            routeKey: "/s1",
+            attributes: nil,
+            controller: secondaryWrapper,
+            scene: window.windowScene
+        )
+        XCTAssertTrue(emitted.isEmpty)
+    }
+
+    func testWrapperRouteTwoPageSpreadRespectsSecondPageExclusion() {
+        let tracker = MPAutoScreenTracker()
+        let pageVC = UIPageViewController(
+            transitionStyle: .pageCurl,
+            navigationOrientation: .horizontal,
+            options: [.spineLocation: NSNumber(value: UIPageViewController.SpineLocation.mid.rawValue)]
+        )
+        pageVC.isDoubleSided = true
+        let page1 = SamplePartnerHomeViewController()
+        let page2Wrapper = FlutterViewController()
+        pageVC.setViewControllers([page1, page2Wrapper], direction: .forward, animated: false)
+        let window = makeTestWindow(rootViewController: pageVC)
+        defer { teardownWindow(window) }
+        pageVC.view.layoutIfNeeded()
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // Excluded wrapper on the second page must suppress the report.
+        tracker.setNoTrack(true, for: page2Wrapper)
+        tracker.reportWrapperRoute(
+            name: "/spread-excluded",
+            routeKey: "/p1",
+            attributes: nil,
+            controller: page2Wrapper,
+            scene: window.windowScene
+        )
+        XCTAssertTrue(emitted.isEmpty)
+    }
+
+    func testWrapperRouteSuppressedWhileNoTrackAlertPresentedOverWrapper() {
+        let tracker = MPAutoScreenTracker()
+        let host = CDVViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let alert = UIAlertController(title: "Notice", message: "Sensitive", preferredStyle: .alert)
+        tracker.setNoTrack(true, for: alert)
+        host.stubbedPresentedController = alert
+
+        tracker.reportWrapperRoute(
+            name: "/under-alert",
+            routeKey: "/a1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertTrue(
+            emitted.isEmpty,
+            "Route must not emit while a no-track alert is visible over the wrapper"
+        )
+
+        host.stubbedPresentedController = nil
+    }
+
+    func testWrapperRouteRetainsScreenViewIdUntilFirstSuccessfulEmission() {
+        let tracker = MPAutoScreenTracker()
+        let host = CDVViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        // 1. Immediate emission fails first, then succeeds on reevaluation.
+        var failNext = true
+        var receivedIds: [String?] = []
+        tracker.configureWrapperEmitCallback { _, attrs, _, _, completion in
+            receivedIds.append(attrs["screen_view_id"] as? String)
+            if failNext {
+                failNext = false
+                completion(false)
+            } else {
+                completion(true)
+            }
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/checkout",
+            routeKey: "/c1",
+            attributes: ["screen_view_id": "caller-visit-1"],
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(receivedIds, ["caller-visit-1"])
+
+        // Retry after failed immediate emission must still carry the caller-supplied visit ID.
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(receivedIds, ["caller-visit-1", "caller-visit-1"])
+
+        // Subsequent visit after successful emission must strip the visit ID.
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(receivedIds, ["caller-visit-1", "caller-visit-1", nil])
+
+        // 2. Deferred emission path (covered by modal, then dismissed) fails first, then succeeds.
+        receivedIds.removeAll()
+        let sheet = SampleDismissableSheetController()
+        host.stubbedPresentedController = sheet
+        tracker.reportWrapperRoute(
+            name: "/checkout-deferred",
+            routeKey: "/c2",
+            attributes: ["screen_view_id": "caller-visit-2"],
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertTrue(receivedIds.isEmpty)
+
+        host.stubbedPresentedController = nil
+        failNext = true
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(receivedIds, ["caller-visit-2"])
+
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(receivedIds, ["caller-visit-2", "caller-visit-2"])
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(receivedIds, ["caller-visit-2", "caller-visit-2", nil])
+    }
+
+    func testWrapperRouteResolvesTopmostOfThreeStackedWrapperModals() {
+        let tracker = MPAutoScreenTracker()
+        let root = RNSScreen()
+        let modal1 = RNSScreen()
+        let modal2 = RNSScreen()
+        let modal3 = RNSScreen()
+        let window = makeTestWindow(rootViewController: root)
+        defer {
+            root.stubbedPresentedController = nil
+            modal1.stubbedPresentingController = nil
+            modal1.stubbedPresentedController = nil
+            modal2.stubbedPresentingController = nil
+            modal2.stubbedPresentedController = nil
+            modal3.stubbedPresentingController = nil
+            teardownWindow(window)
+        }
+
+        for modal in [modal1, modal2, modal3] {
+            modal.view.frame = window.bounds
+            window.addSubview(modal.view)
+        }
+        root.stubbedPresentedController = modal1
+        modal1.stubbedPresentingController = root
+        modal1.stubbedPresentedController = modal2
+        modal2.stubbedPresentingController = modal1
+        modal2.stubbedPresentedController = modal3
+        modal3.stubbedPresentingController = modal2
+
+        var emittedNames: [String] = []
+        var emittedControllers: [UIViewController?] = []
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emittedNames.append(name)
+            emittedControllers.append(controller)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/modal-3",
+            routeKey: "/m3",
+            attributes: nil,
+            controller: modal3,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emittedNames, ["/modal-3"])
+        XCTAssertTrue(emittedControllers.first ?? nil === modal3)
+    }
+
+    func testWrapperRouteFromSheetSuspendsAndRestoresSwiftUIClaimOnDismissalWithoutReappear() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer {
+            home.stubbedPresentedController = nil
+            teardownWindow(window)
+        }
+
+        var nativeEvents: [(name: String, section: String?)] = []
+        tracker.configureCallbacks(emit: { name, attrs, completion in
+            nativeEvents.append((name, attrs["section"] as? String))
+            completion(true)
+        })
+        var wrapperNames: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperNames.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // Settle a SwiftUI .mpScreen claim on the underlying controller.
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home-under-wrapper-sheet",
+            attributes: ["section": "featured"],
+            controller: home,
+            scene: window.windowScene
+        )
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "settle Home claim before wrapper sheet")
+        XCTAssertTrue(nativeEvents.isEmpty)
+
+        // Present a non-fullscreen wrapper sheet that leaves the underlying SwiftUI view appeared.
+        let sheet = RNSScreen()
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overFullScreen
+        #endif
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        home.stubbedPresentedController = sheet
+        sheet.stubbedPresentingController = home
+
+        tracker.reportWrapperRoute(
+            name: "/wrapper-sheet",
+            routeKey: "/sheet/1",
+            attributes: nil,
+            controller: sheet,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperNames, ["/wrapper-sheet"])
+
+        // Dismiss the sheet without a second SwiftUI appearance callback; Home and its attributes must restore.
+        home.stubbedPresentedController = nil
+        sheet.stubbedPresentingController = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "restore Home claim after wrapper sheet dismissal")
+
+        XCTAssertEqual(nativeEvents.map(\.name), ["Home"])
+        XCTAssertEqual(nativeEvents.map(\.section), ["featured"])
+    }
+
+    func testWrapperRouteHeldFirstCompletionDoesNotReuseCallerScreenViewIdOnReturnFromNativeScreen() {
+        let tracker = MPAutoScreenTracker()
+        let host = CDVViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer {
+            host.stubbedPresentedController = nil
+            teardownWindow(window)
+        }
+
+        var nativeNames: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            nativeNames.append(name)
+            completion(true)
+        })
+
+        var wrapperIds: [String?] = []
+        var heldFirstCompletion: ((Bool) -> Void)?
+        tracker.configureWrapperEmitCallback { _, attrs, _, _, completion in
+            wrapperIds.append(attrs["screen_view_id"] as? String)
+            if heldFirstCompletion == nil {
+                heldFirstCompletion = completion
+            } else {
+                completion(true)
+            }
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // First visit supplies a caller screen_view_id, but its logging completion is held.
+        tracker.reportWrapperRoute(
+            name: "/checkout",
+            routeKey: "/checkout/1",
+            attributes: ["screen_view_id": "caller-visit-held"],
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperIds, ["caller-visit-held"])
+        XCTAssertNotNil(heldFirstCompletion)
+
+        // Visit a native screen while the first completion is still in flight.
+        let nativeModal = SamplePartnerDetailViewController()
+        nativeModal.view.frame = window.bounds
+        window.addSubview(nativeModal.view)
+        host.stubbedPresentedController = nativeModal
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(nativeNames, ["SamplePartnerDetailViewController"])
+
+        // Return to the wrapper before the first completion fires; replay must NOT reuse the caller ID.
+        host.stubbedPresentedController = nil
+        nativeModal.view.removeFromSuperview()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(wrapperIds, ["caller-visit-held", nil])
+
+        // Even if the held first completion later fails or succeeds, it must not restore the stale caller ID.
+        heldFirstCompletion?(false)
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(wrapperIds, ["caller-visit-held", nil, nil])
+    }
+
+    func testWrapperRouteFromUnattachedNewHostEmitsOnceHostEntersWindowWhileAttachedHiddenHostIsDropped() {
+        let tracker = MPAutoScreenTracker()
+        let firstHost = FlutterViewController()
+        let window = makeTestWindow(rootViewController: firstHost)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/first",
+            routeKey: "/first/1",
+            attributes: nil,
+            controller: firstHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/first"])
+
+        // Attached-but-hidden host must not overwrite the live route on firstHost.
+        let hiddenHost = FlutterViewController()
+        hiddenHost.view.frame = window.bounds
+        hiddenHost.view.isHidden = true
+        firstHost.addChild(hiddenHost)
+        firstHost.view.addSubview(hiddenHost.view)
+        hiddenHost.didMove(toParent: firstHost)
+        tracker.reportWrapperRoute(
+            name: "/attached-hidden",
+            routeKey: "/attached-hidden/1",
+            attributes: nil,
+            controller: hiddenHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/first"])
+        hiddenHost.view.isHidden = false
+        tracker.evaluateVisibleScreenNow(root: firstHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/first"])
+        hiddenHost.willMove(toParent: nil)
+        hiddenHost.view.removeFromSuperview()
+        hiddenHost.removeFromParent()
+
+        // Two unattached hosts (no window yet) each keep their own pending route until they enter the window.
+        let nextHost = FlutterViewController()
+        let thirdHost = FlutterViewController()
+        _ = nextHost.view
+        _ = thirdHost.view
+        tracker.reportWrapperRoute(
+            name: "/second",
+            routeKey: "/second/1",
+            attributes: nil,
+            controller: nextHost,
+            scene: window.windowScene
+        )
+        tracker.reportWrapperRoute(
+            name: "/third",
+            routeKey: "/third/1",
+            attributes: nil,
+            controller: thirdHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/first"])
+
+        window.rootViewController = nextHost
+        nextHost.view.frame = window.bounds
+        nextHost.view.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: nextHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/first", "/second"])
+
+        window.rootViewController = thirdHost
+        thirdHost.view.frame = window.bounds
+        thirdHost.view.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: thirdHost, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/first", "/second", "/third"])
+    }
+
+    func testWrapperRouteReportedWhileUnattachedWithoutEligibleSceneAdoptsWhenHostAttaches() throws {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        _ = host.view
+        let window = makeTestWindow(rootViewController: nil)
+        defer {
+            MPAutoScreenTracker.connectedWindowScenesOverride = nil
+            teardownWindow(window)
+        }
+        guard let scene = window.windowScene else {
+            throw XCTSkip("Requires a UIWindowScene-backed test host to exercise key-0 scene adoption")
+        }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        // With no eligible scene and an unattached host, the route is stored under scene key 0.
+        MPAutoScreenTracker.connectedWindowScenesOverride = { _ in [] }
+        tracker.reportWrapperRoute(
+            name: "/deferred-unscoped",
+            routeKey: "/deferred-unscoped/1",
+            attributes: nil,
+            controller: host,
+            scene: nil
+        )
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Once a real scene is eligible and the host attaches, evaluation adopts and emits the key-0 route.
+        MPAutoScreenTracker.connectedWindowScenesOverride = nil
+        window.rootViewController = host
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: host, scene: scene)
+        XCTAssertEqual(emitted, ["/deferred-unscoped"])
+    }
+
+    func testWrapperRouteUnchangedReReportWhileDetachedDoesNotDuplicateOnReattach() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/a",
+            routeKey: "/a/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/a"])
+
+        // Detach host (e.g. covered by an untracked full-screen overlay) and re-report the same route.
+        window.rootViewController = nil
+        host.view.removeFromSuperview()
+        XCTAssertNil(host.viewIfLoaded?.window)
+
+        tracker.reportWrapperRoute(
+            name: "/a",
+            routeKey: "/a/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+
+        window.rootViewController = host
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/a"])
+
+        // Detach again, store a pending different route, then revert to the already-emitted route while detached.
+        window.rootViewController = nil
+        host.view.removeFromSuperview()
+        XCTAssertNil(host.viewIfLoaded?.window)
+
+        tracker.reportWrapperRoute(
+            name: "/b",
+            routeKey: "/b/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.reportWrapperRoute(
+            name: "/a",
+            routeKey: "/a/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+
+        window.rootViewController = host
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/a"])
+
+        // If another wrapper host emits while host is detached, host's pending route still replays on return.
+        window.rootViewController = nil
+        host.view.removeFromSuperview()
+        XCTAssertNil(host.viewIfLoaded?.window)
+
+        tracker.reportWrapperRoute(
+            name: "/a",
+            routeKey: "/a/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let modalHost = FlutterViewController()
+        window.rootViewController = modalHost
+        modalHost.view.frame = window.bounds
+        modalHost.view.layoutIfNeeded()
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/a", "/modal"])
+
+        window.rootViewController = host
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/a", "/modal", "/a"])
     }
 }
