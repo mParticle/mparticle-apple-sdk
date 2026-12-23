@@ -339,7 +339,7 @@ public final class MPStateMachinePRIVATE: NSObject,
             snapshot = MPScreenViewIdManager.snapshot(
                 for: controller,
                 scene: scene,
-                autoTrackingEnabled: enableAutoLogPageView
+                autoTrackingEnabled: enableAutoLogPageView && !isManualScreenLoggingLatched()
             )
         } else {
             snapshot = nil

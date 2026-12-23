@@ -281,6 +281,24 @@ private final class SampleDismissableSheetController: UIViewController {
     }
 }
 
+private final class RoktOverlayDismissableController: UIViewController {
+    var stubbedIsBeingDismissed = false
+    weak var stubbedPresenting: UIViewController?
+    var stubbedPresentedController: UIViewController?
+
+    override var isBeingDismissed: Bool {
+        stubbedIsBeingDismissed
+    }
+
+    override var presentingViewController: UIViewController? {
+        stubbedPresenting ?? super.presentingViewController
+    }
+
+    override var presentedViewController: UIViewController? {
+        stubbedPresentedController ?? super.presentedViewController
+    }
+}
+
 private final class SampleDismissableNavController: UINavigationController {
     var stubbedIsBeingDismissed = false
     weak var stubbedPresenting: UIViewController?
@@ -4728,5 +4746,1170 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         )
         XCTAssertNotNil(mintedId)
         XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), mintedId)
+    }
+
+    func testSuspendedClaimDoesNotRestoreBehindWindowCoveringNoTrackModalFromNarrowSplitColumn() {
+        final class UncollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { false }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let split = UncollapsedSplitViewController()
+        let sidebar = SamplePresentingViewController()
+        let detail = SamplePartnerDetailViewController()
+        split.viewControllers = [sidebar, detail]
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(split)
+        split.view.frame = host.view.bounds
+        host.view.addSubview(split.view)
+        split.didMove(toParent: host)
+        split.view.layoutIfNeeded()
+        let splitSize = split.view.bounds.size
+        if sidebar.parent == nil { split.addChild(sidebar) }
+        if detail.parent == nil { split.addChild(detail) }
+        sidebar.view.frame = CGRect(x: 0, y: 0, width: splitSize.width * 0.3, height: splitSize.height)
+        detail.view.frame = CGRect(
+            x: splitSize.width * 0.3,
+            y: 0,
+            width: splitSize.width * 0.7,
+            height: splitSize.height
+        )
+        if sidebar.view.window == nil { split.view.addSubview(sidebar.view) }
+        if detail.view.window == nil { split.view.addSubview(detail.view) }
+        window.layoutIfNeeded()
+        XCTAssertNotNil(sidebar.view.window)
+        XCTAssertLessThan(sidebar.view.frame.width, split.view.bounds.width * 0.5)
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-split-modal-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        func presentAndDismissSheet(claimId: String, description: String) {
+            let sheet = SampleDismissableSheetController()
+            sheet.view.frame = window.bounds
+            window.addSubview(sheet.view)
+            host.stubbedPresentedController = sheet
+            sheet.stubbedPresenting = host
+            tracker.claimSwiftUIScreen(
+                name: "Sheet",
+                claimId: claimId,
+                controller: sheet,
+                scene: window.windowScene
+            )
+            host.stubbedPresentedController = nil
+            sheet.stubbedPresenting = nil
+            sheet.view.removeFromSuperview()
+            sheet.stubbedIsBeingDismissed = true
+            tracker.handleViewDidDisappear(sheet)
+            drainMainQueue(description: description)
+        }
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = window.bounds
+        window.addSubview(coveringOverlay.view)
+        sidebar.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = sidebar
+
+        // Same covering overlay without opt-out is nonblocking and allows restoration.
+        presentAndDismissSheet(
+            claimId: "claim-split-modal-sheet-1",
+            description: "split sheet dismissed with non-opted-out covering overlay"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+
+        // Same covering overlay with opt-out placed behind the host does not veto restoration.
+        tracker.setNoTrack(true, for: coveringOverlay)
+        window.sendSubviewToBack(coveringOverlay.view)
+        presentAndDismissSheet(
+            claimId: "claim-split-modal-sheet-2",
+            description: "split sheet dismissed with opted-out overlay behind host"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main"])
+
+        // Same covering overlay with opt-out brought in front vetoes restoration.
+        window.bringSubviewToFront(coveringOverlay.view)
+        presentAndDismissSheet(
+            claimId: "claim-split-modal-sheet-3",
+            description: "split sheet dismissed behind opted-out covering overlay"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main"])
+
+        sidebar.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        drainMainQueue(description: "narrow-column covering overlay dismissed")
+
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main", "Main"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+    }
+
+    func testDetailColumnClaimDoesNotRestoreBehindSidebarCoveringNoTrackOverlay() {
+        final class UncollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { false }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let split = UncollapsedSplitViewController()
+        let sidebar = SamplePresentingViewController()
+        let detail = SamplePresentingViewController()
+        split.viewControllers = [sidebar, detail]
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(split)
+        split.view.frame = host.view.bounds
+        host.view.addSubview(split.view)
+        split.didMove(toParent: host)
+        let splitSize = split.view.bounds.size
+        if sidebar.parent == nil { split.addChild(sidebar) }
+        if detail.parent == nil { split.addChild(detail) }
+        sidebar.view.frame = CGRect(x: 0, y: 0, width: splitSize.width * 0.3, height: splitSize.height)
+        detail.view.frame = CGRect(
+            x: splitSize.width * 0.3,
+            y: 0,
+            width: splitSize.width * 0.7,
+            height: splitSize.height
+        )
+        if sidebar.view.window == nil { split.view.addSubview(sidebar.view) }
+        if detail.view.window == nil { split.view.addSubview(detail.view) }
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Detail",
+            claimId: "claim-detail-owner",
+            controller: detail,
+            scene: window.windowScene
+        )
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        detail.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = detail
+        tracker.claimSwiftUIScreen(
+            name: "DetailSheet",
+            claimId: "claim-detail-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = window.bounds
+        window.addSubview(coveringOverlay.view)
+        sidebar.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = sidebar
+        tracker.setNoTrack(true, for: coveringOverlay)
+
+        detail.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "detail sheet dismissed behind sidebar covering overlay")
+
+        XCTAssertTrue(emitted.isEmpty)
+
+        sidebar.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        drainMainQueue(description: "sidebar covering overlay dismissed")
+
+        XCTAssertEqual(emitted.map(\.name), ["Detail"])
+    }
+
+    func testNarrowColumnNonblockingOverlayChainToCoveringNoTrackOverlayBlocksRestoration() {
+        final class UncollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { false }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let split = UncollapsedSplitViewController()
+        let sidebar = SamplePresentingViewController()
+        let detail = SamplePartnerDetailViewController()
+        split.viewControllers = [sidebar, detail]
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(split)
+        split.view.frame = host.view.bounds
+        host.view.addSubview(split.view)
+        split.didMove(toParent: host)
+        let splitSize = split.view.bounds.size
+        if sidebar.parent == nil { split.addChild(sidebar) }
+        if detail.parent == nil { split.addChild(detail) }
+        sidebar.view.frame = CGRect(x: 0, y: 0, width: splitSize.width * 0.3, height: splitSize.height)
+        detail.view.frame = CGRect(
+            x: splitSize.width * 0.3,
+            y: 0,
+            width: splitSize.width * 0.7,
+            height: splitSize.height
+        )
+        if sidebar.view.window == nil { split.view.addSubview(sidebar.view) }
+        if detail.view.window == nil { split.view.addSubview(detail.view) }
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-chain-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let firstOverlay = RoktOverlayDismissableController()
+        firstOverlay.modalPresentationStyle = .custom
+        firstOverlay.view.frame = window.bounds
+        window.addSubview(firstOverlay.view)
+        sidebar.stubbedPresentedController = firstOverlay
+        firstOverlay.stubbedPresenting = sidebar
+
+        let firstSheet = SampleDismissableSheetController()
+        firstSheet.view.frame = window.bounds
+        window.addSubview(firstSheet.view)
+        host.stubbedPresentedController = firstSheet
+        firstSheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet1",
+            claimId: "claim-chain-sheet-1",
+            controller: firstSheet,
+            scene: window.windowScene
+        )
+        host.stubbedPresentedController = nil
+        firstSheet.stubbedPresenting = nil
+        firstSheet.view.removeFromSuperview()
+        firstSheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(firstSheet)
+        drainMainQueue(description: "nonblocking overlay with no successor allows restoration")
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = window.bounds
+        window.addSubview(coveringOverlay.view)
+        firstOverlay.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = firstOverlay
+        tracker.setNoTrack(true, for: coveringOverlay)
+
+        let secondSheet = SampleDismissableSheetController()
+        secondSheet.view.frame = window.bounds
+        window.addSubview(secondSheet.view)
+        host.stubbedPresentedController = secondSheet
+        secondSheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet2",
+            claimId: "claim-chain-sheet-2",
+            controller: secondSheet,
+            scene: window.windowScene
+        )
+        host.stubbedPresentedController = nil
+        secondSheet.stubbedPresenting = nil
+        secondSheet.view.removeFromSuperview()
+        secondSheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(secondSheet)
+        drainMainQueue(description: "covering opted-out successor vetoes restoration")
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+
+        firstOverlay.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        drainMainQueue(description: "covering opted-out successor dismissed")
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main"])
+    }
+
+    func testOptedOutAndHiddenNarrowNavigationColumnTopChildCoveringModalBlocksRestoration() {
+        final class UncollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { false }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let split = UncollapsedSplitViewController()
+        let sidebarRoot = SamplePresentingViewController()
+        let sidebarNav = SampleDismissableNavController(rootViewController: sidebarRoot)
+        let detail = SamplePartnerDetailViewController()
+        split.viewControllers = [sidebarNav, detail]
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(split)
+        split.view.frame = host.view.bounds
+        host.view.addSubview(split.view)
+        split.didMove(toParent: host)
+        let splitSize = split.view.bounds.size
+        if sidebarNav.parent == nil { split.addChild(sidebarNav) }
+        if detail.parent == nil { split.addChild(detail) }
+        sidebarNav.view.frame = CGRect(x: 0, y: 0, width: splitSize.width * 0.3, height: splitSize.height)
+        detail.view.frame = CGRect(
+            x: splitSize.width * 0.3,
+            y: 0,
+            width: splitSize.width * 0.7,
+            height: splitSize.height
+        )
+        if sidebarNav.view.window == nil { split.view.addSubview(sidebarNav.view) }
+        if detail.view.window == nil { split.view.addSubview(detail.view) }
+        sidebarNav.view.layoutIfNeeded()
+        sidebarRoot.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-nav-col-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = window.bounds
+        window.addSubview(coveringOverlay.view)
+        sidebarRoot.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = sidebarRoot
+        tracker.setNoTrack(true, for: coveringOverlay)
+
+        // Opted-out narrow navigation column whose top child owns the covering overlay.
+        tracker.setNoTrack(true, for: sidebarNav)
+        let firstSheet = SampleDismissableSheetController()
+        firstSheet.view.frame = window.bounds
+        window.addSubview(firstSheet.view)
+        host.stubbedPresentedController = firstSheet
+        firstSheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet1",
+            claimId: "claim-nav-col-sheet-1",
+            controller: firstSheet,
+            scene: window.windowScene
+        )
+        host.stubbedPresentedController = nil
+        firstSheet.stubbedPresenting = nil
+        firstSheet.view.removeFromSuperview()
+        firstSheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(firstSheet)
+        drainMainQueue(description: "sheet dismissed behind opted-out nav column top-child overlay")
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Hidden narrow navigation column whose top child owns the covering overlay.
+        tracker.setNoTrack(false, for: sidebarNav)
+        sidebarNav.view.isHidden = true
+        let secondSheet = SampleDismissableSheetController()
+        secondSheet.view.frame = window.bounds
+        window.addSubview(secondSheet.view)
+        host.stubbedPresentedController = secondSheet
+        secondSheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet2",
+            claimId: "claim-nav-col-sheet-2",
+            controller: secondSheet,
+            scene: window.windowScene
+        )
+        host.stubbedPresentedController = nil
+        secondSheet.stubbedPresenting = nil
+        secondSheet.view.removeFromSuperview()
+        secondSheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(secondSheet)
+        drainMainQueue(description: "sheet dismissed behind hidden nav column top-child overlay")
+        XCTAssertTrue(emitted.isEmpty)
+
+        sidebarRoot.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        sidebarNav.view.isHidden = false
+        drainMainQueue(description: "nav column top-child covering overlay dismissed")
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+    }
+
+    #if !os(tvOS)
+    func testTwoPageSpreadBlocksCoveringNoTrackPresentationWhileAllowingBareHalfWidthOptOut() {
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let pageVC = UIPageViewController(
+            transitionStyle: .pageCurl,
+            navigationOrientation: .horizontal,
+            options: [.spineLocation: UIPageViewController.SpineLocation.mid.rawValue]
+        )
+        pageVC.isDoubleSided = true
+        let leftPage = SamplePresentingViewController()
+        let rightPage = SamplePartnerDetailViewController()
+        pageVC.setViewControllers([leftPage, rightPage], direction: .forward, animated: false)
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(pageVC)
+        pageVC.view.frame = host.view.bounds
+        host.view.addSubview(pageVC.view)
+        pageVC.didMove(toParent: host)
+        pageVC.view.layoutIfNeeded()
+        let pageSize = pageVC.view.bounds.size
+        leftPage.view.frame = CGRect(x: 0, y: 0, width: pageSize.width * 0.5, height: pageSize.height)
+        rightPage.view.frame = CGRect(
+            x: pageSize.width * 0.5,
+            y: 0,
+            width: pageSize.width * 0.5,
+            height: pageSize.height
+        )
+        if leftPage.view.window == nil { pageVC.view.addSubview(leftPage.view) }
+        if rightPage.view.window == nil { pageVC.view.addSubview(rightPage.view) }
+        window.layoutIfNeeded()
+        XCTAssertNotNil(leftPage.view.window)
+        XCTAssertNotNil(rightPage.view.window)
+        XCTAssertLessThanOrEqual(leftPage.view.frame.width, pageVC.view.bounds.width * 0.55)
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Reader",
+            claimId: "claim-spread-modal-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        func presentAndDismissSheet(claimId: String, description: String) {
+            let sheet = SampleDismissableSheetController()
+            sheet.view.frame = window.bounds
+            window.addSubview(sheet.view)
+            host.stubbedPresentedController = sheet
+            sheet.stubbedPresenting = host
+            tracker.claimSwiftUIScreen(
+                name: "Sheet",
+                claimId: claimId,
+                controller: sheet,
+                scene: window.windowScene
+            )
+            host.stubbedPresentedController = nil
+            sheet.stubbedPresenting = nil
+            sheet.view.removeFromSuperview()
+            sheet.stubbedIsBeingDismissed = true
+            tracker.handleViewDidDisappear(sheet)
+            drainMainQueue(description: description)
+        }
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = window.bounds
+        window.addSubview(coveringOverlay.view)
+        leftPage.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = leftPage
+
+        // Same covering overlay without opt-out marker permits restoration.
+        presentAndDismissSheet(
+            claimId: "claim-spread-modal-sheet-0",
+            description: "spread sheet dismissed with non-opted-out covering overlay"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Reader"])
+
+        // Same covering overlay with opt-out marker vetoes restoration.
+        tracker.setNoTrack(true, for: coveringOverlay)
+        presentAndDismissSheet(
+            claimId: "claim-spread-modal-sheet-1",
+            description: "spread sheet dismissed behind opted-out covering overlay"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Reader"])
+
+        leftPage.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        drainMainQueue(description: "half-page covering overlay dismissed")
+
+        XCTAssertEqual(emitted.map(\.name), ["Reader", "Reader"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+
+        tracker.setNoTrack(true, for: leftPage)
+        presentAndDismissSheet(
+            claimId: "claim-spread-modal-sheet-2",
+            description: "spread sheet dismissed with bare opted-out half page"
+        )
+
+        XCTAssertEqual(emitted.map(\.name), ["Reader", "Reader", "Reader"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+        tracker.setNoTrack(false, for: leftPage)
+    }
+
+    func testTwoPageSpreadHiddenPageNavigationChildCoveringModalBlocksRestoration() {
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let pageVC = UIPageViewController(
+            transitionStyle: .pageCurl,
+            navigationOrientation: .horizontal,
+            options: [.spineLocation: UIPageViewController.SpineLocation.mid.rawValue]
+        )
+        pageVC.isDoubleSided = true
+        let leftRoot = SamplePresentingViewController()
+        let leftNav = SampleDismissableNavController(rootViewController: leftRoot)
+        let rightPage = SamplePartnerDetailViewController()
+        pageVC.setViewControllers([leftNav, rightPage], direction: .forward, animated: false)
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(pageVC)
+        pageVC.view.frame = host.view.bounds
+        host.view.addSubview(pageVC.view)
+        pageVC.didMove(toParent: host)
+        pageVC.view.layoutIfNeeded()
+        let pageSize = pageVC.view.bounds.size
+        leftNav.view.frame = CGRect(x: 0, y: 0, width: pageSize.width * 0.5, height: pageSize.height)
+        rightPage.view.frame = CGRect(
+            x: pageSize.width * 0.5,
+            y: 0,
+            width: pageSize.width * 0.5,
+            height: pageSize.height
+        )
+        if leftNav.view.window == nil { pageVC.view.addSubview(leftNav.view) }
+        if rightPage.view.window == nil { pageVC.view.addSubview(rightPage.view) }
+        leftNav.view.layoutIfNeeded()
+        leftRoot.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Reader",
+            claimId: "claim-hidden-page-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = window.bounds
+        window.addSubview(coveringOverlay.view)
+        leftRoot.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = leftRoot
+        tracker.setNoTrack(true, for: coveringOverlay)
+        leftNav.view.isHidden = true
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        host.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-hidden-page-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        host.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "sheet dismissed behind hidden page nav-child covering overlay")
+        XCTAssertTrue(emitted.isEmpty)
+
+        leftRoot.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        leftNav.view.isHidden = false
+        drainMainQueue(description: "hidden page nav-child covering overlay dismissed")
+        XCTAssertEqual(emitted.map(\.name), ["Reader"])
+    }
+    #endif
+
+    func testDetachedNavigationHostOptOutToggleEmitsFreshVisitOnReattach() {
+        let tracker = MPAutoScreenTracker()
+        let rootPage = SamplePartnerHomeViewController()
+        let nav = UINavigationController(rootViewController: rootPage)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        XCTAssertNotNil(window.windowScene)
+
+        nav.view.layoutIfNeeded()
+        rootPage.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveFromRoot(
+                    nav,
+                    scene: window.windowScene,
+                    autoTrackingEnabled: true
+                )
+            }
+        )
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, scene, completion in
+            let snapshot = MPScreenViewIdManager.snapshot(
+                for: controller,
+                scene: scene,
+                autoTrackingEnabled: true
+            )
+            let mintedId = idManager.mintOrAdoptScreenViewId(
+                callerId: nil,
+                optOut: false,
+                snapshot: snapshot
+            )
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: mintedId
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.name), ["SamplePartnerHomeViewController"])
+        let firstId = emitted.last?.mintedId
+        XCTAssertNotNil(firstId)
+
+        window.rootViewController = nil
+        nav.view.removeFromSuperview()
+        XCTAssertNil(nav.viewIfLoaded?.window)
+
+        tracker.setNoTrack(true, for: nav)
+        tracker.setNoTrack(false, for: nav)
+
+        window.rootViewController = nav
+        nav.view.layoutIfNeeded()
+        rootPage.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.handleViewDidAppear(rootPage)
+        drainMainQueue(description: "reattached nav host emits fresh visit")
+
+        XCTAssertEqual(
+            emitted.map(\.name),
+            ["SamplePartnerHomeViewController", "SamplePartnerHomeViewController"]
+        )
+        let secondId = emitted.last?.mintedId
+        XCTAssertNotNil(secondId)
+        XCTAssertNotEqual(secondId, firstId)
+    }
+
+    func testSplitSubviewOptedOutModalBelowPanesAllowsRestoreAndAbovePanesVetoes() {
+        final class UncollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { false }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let split = UncollapsedSplitViewController()
+        let sidebar = SamplePresentingViewController()
+        let detail = SamplePartnerDetailViewController()
+        split.viewControllers = [sidebar, detail]
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(split)
+        split.view.frame = host.view.bounds
+        host.view.addSubview(split.view)
+        split.didMove(toParent: host)
+        let splitSize = split.view.bounds.size
+        if sidebar.parent == nil { split.addChild(sidebar) }
+        if detail.parent == nil { split.addChild(detail) }
+        sidebar.view.frame = CGRect(x: 0, y: 0, width: splitSize.width * 0.3, height: splitSize.height)
+        sidebar.view.backgroundColor = .white
+        detail.view.frame = CGRect(
+            x: splitSize.width * 0.3,
+            y: 0,
+            width: splitSize.width * 0.7,
+            height: splitSize.height
+        )
+        detail.view.backgroundColor = .white
+        if sidebar.view.window == nil { split.view.addSubview(sidebar.view) }
+        if detail.view.window == nil { split.view.addSubview(detail.view) }
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-split-subview-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        func presentAndDismissSheet(claimId: String, description: String) {
+            let sheet = SampleDismissableSheetController()
+            sheet.view.frame = window.bounds
+            window.addSubview(sheet.view)
+            host.stubbedPresentedController = sheet
+            sheet.stubbedPresenting = host
+            tracker.claimSwiftUIScreen(
+                name: "Sheet",
+                claimId: claimId,
+                controller: sheet,
+                scene: window.windowScene
+            )
+            host.stubbedPresentedController = nil
+            sheet.stubbedPresenting = nil
+            sheet.view.removeFromSuperview()
+            sheet.stubbedIsBeingDismissed = true
+            tracker.handleViewDidDisappear(sheet)
+            drainMainQueue(description: description)
+        }
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = split.view.bounds
+        split.view.insertSubview(coveringOverlay.view, at: 0)
+        sidebar.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = sidebar
+        tracker.setNoTrack(true, for: coveringOverlay)
+
+        // Modal inserted behind both opaque split panes must not veto restoration.
+        presentAndDismissSheet(
+            claimId: "claim-split-subview-sheet-1",
+            description: "sheet dismissed with opted-out modal behind both split panes"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+
+        // Intermediate stacking: modal above detail and below sidebar.
+        // With the 30% sidebar onscreen in front, only 70% (< 80%) of the modal is visible,
+        // so restoration is still allowed.
+        split.view.insertSubview(coveringOverlay.view, aboveSubview: detail.view)
+        split.view.bringSubviewToFront(sidebar.view)
+        presentAndDismissSheet(
+            claimId: "claim-split-subview-sheet-intermediate-full-sidebar",
+            description: "sheet dismissed with opted-out modal above detail and below full sidebar"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main"])
+
+        // Sliding the foreground sidebar until only 1 point remains onscreen leaves > 80%
+        // of the modal visible, so restoration must be vetoed.
+        let originalSidebarFrame = sidebar.view.frame
+        sidebar.view.frame = CGRect(
+            x: -originalSidebarFrame.width + 1,
+            y: 0,
+            width: originalSidebarFrame.width,
+            height: originalSidebarFrame.height
+        )
+        window.layoutIfNeeded()
+        presentAndDismissSheet(
+            claimId: "claim-split-subview-sheet-intermediate-sliver-sidebar",
+            description: "sheet dismissed with opted-out modal above detail and below 1pt sidebar sliver"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main"])
+        sidebar.view.frame = originalSidebarFrame
+        window.layoutIfNeeded()
+
+        // Same modal brought above both split panes must veto restoration.
+        split.view.bringSubviewToFront(coveringOverlay.view)
+        presentAndDismissSheet(
+            claimId: "claim-split-subview-sheet-2",
+            description: "sheet dismissed with opted-out modal above both split panes"
+        )
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main"])
+
+        sidebar.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        drainMainQueue(description: "split subview modal dismissed")
+        XCTAssertEqual(emitted.map(\.name), ["Main", "Main", "Main"])
+    }
+
+    func testNavigationHostClaimRestoresWhenTopChildNonblockingOverlayPresentsSmallPopover() {
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let topChild = SamplePresentingViewController()
+        let nav = UINavigationController(rootViewController: topChild)
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(nav)
+        nav.view.frame = host.view.bounds
+        host.view.addSubview(nav.view)
+        nav.didMove(toParent: host)
+        nav.view.layoutIfNeeded()
+        topChild.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-nav-overlay-popover-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let nonblockingOverlay = RoktOverlayDismissableController()
+        nonblockingOverlay.modalPresentationStyle = .custom
+        nonblockingOverlay.view.frame = CGRect(x: 0, y: 0, width: 120, height: 120)
+        window.addSubview(nonblockingOverlay.view)
+        topChild.stubbedPresentedController = nonblockingOverlay
+        nonblockingOverlay.stubbedPresenting = topChild
+
+        let smallPopover = UIViewController()
+        smallPopover.modalPresentationStyle = .custom
+        smallPopover.view.frame = CGRect(x: 20, y: 20, width: 100, height: 80)
+        window.addSubview(smallPopover.view)
+        nonblockingOverlay.stubbedPresentedController = smallPopover
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        host.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-nav-overlay-popover-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        host.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "nav host sheet dismissed with nonblocking overlay popover chain")
+
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+
+        nonblockingOverlay.stubbedPresentedController = nil
+        smallPopover.view.removeFromSuperview()
+        topChild.stubbedPresentedController = nil
+        nonblockingOverlay.stubbedPresenting = nil
+        nonblockingOverlay.view.removeFromSuperview()
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testCollapsedSplitSwiftUISheetReemitsOnNewSessionWhileCoveringHost() {
+        final class CollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { true }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let split = CollapsedSplitViewController()
+        let mainHost = SamplePresentingViewController()
+        let nav = UINavigationController(rootViewController: mainHost)
+        split.viewControllers = [nav]
+        let window = makeTestWindow(rootViewController: split)
+        defer { teardownWindow(window) }
+
+        if nav.parent == nil {
+            split.addChild(nav)
+        }
+        nav.view.frame = split.view.bounds
+        if nav.view.superview == nil {
+            split.view.addSubview(nav.view)
+        }
+        nav.didMove(toParent: split)
+        split.view.layoutIfNeeded()
+        nav.view.layoutIfNeeded()
+        mainHost.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [(String, [String: Any])] = []
+        tracker.configureCallbacks(emit: { name, attrs, completion in
+            emitted.append((name, attrs))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-collapsed-split-main",
+            controller: mainHost,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: split, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+
+        let sheet = UIHostingController(rootView: AnyView(Text("Sheet")))
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overFullScreen
+        sheet.view.backgroundColor = .clear
+        #endif
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        sheet.view.layoutIfNeeded()
+        mainHost.stubbedPresentedController = sheet
+
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-collapsed-split-sheet",
+            attributes: ["sheet_id": "checkout-summary"],
+            controller: sheet,
+            scene: window.windowScene
+        )
+        tracker.evaluateVisibleScreenNow(root: split, scene: window.windowScene)
+        XCTAssertTrue(emitted.isEmpty)
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: split, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Sheet"])
+        guard let sheetEvent = emitted.first else {
+            return
+        }
+        XCTAssertEqual(sheetEvent.1["sheet_id"] as? String, "checkout-summary")
+        XCTAssertNil(sheetEvent.1["is_auto_page_view"])
+
+        tracker.evaluateVisibleScreenNow(root: split, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Sheet"])
+
+        mainHost.stubbedPresentedController = nil
+        sheet.view.removeFromSuperview()
+        tracker.evaluateVisibleScreenNow(root: split, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["Sheet", "Main"])
+        guard let hostEvent = emitted.dropFirst().first else {
+            return
+        }
+        XCTAssertNil(hostEvent.1["is_auto_page_view"])
+    }
+
+    func testCollapsedSplitCoveredLeafSuppressesAutoEmissionBehindOptedOutModalChain() {
+        final class CollapsedSplitViewController: UISplitViewController {
+            var stubbedColumns: [UIViewController] = []
+            override var isCollapsed: Bool { true }
+            override var viewControllers: [UIViewController] {
+                get { stubbedColumns }
+                set { stubbedColumns = newValue }
+            }
+        }
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let split = CollapsedSplitViewController()
+        let trackableLeaf = SamplePresentingViewController()
+        let nav = UINavigationController(rootViewController: trackableLeaf)
+        split.viewControllers = [nav]
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(split)
+        split.view.frame = host.view.bounds
+        host.view.addSubview(split.view)
+        split.didMove(toParent: host)
+        if nav.parent == nil {
+            split.addChild(nav)
+        }
+        nav.view.frame = split.view.bounds
+        if nav.view.superview == nil {
+            split.view.addSubview(nav.view)
+        }
+        nav.didMove(toParent: split)
+        split.view.layoutIfNeeded()
+        nav.view.layoutIfNeeded()
+        trackableLeaf.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-collapsed-split-covered-leaf-main",
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let nonblockingOverlay = RoktOverlayDismissableController()
+        nonblockingOverlay.modalPresentationStyle = .custom
+        nonblockingOverlay.view.frame = window.bounds
+        window.addSubview(nonblockingOverlay.view)
+        trackableLeaf.stubbedPresentedController = nonblockingOverlay
+        nonblockingOverlay.stubbedPresenting = trackableLeaf
+
+        let coveringOverlay = RoktOverlayDismissableController()
+        coveringOverlay.modalPresentationStyle = .custom
+        coveringOverlay.view.frame = window.bounds
+        window.addSubview(coveringOverlay.view)
+        nonblockingOverlay.stubbedPresentedController = coveringOverlay
+        coveringOverlay.stubbedPresenting = nonblockingOverlay
+        tracker.setNoTrack(true, for: coveringOverlay)
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        host.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-collapsed-split-covered-leaf-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        host.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "sheet dismissed while collapsed-split leaf is covered by opted-out modal")
+
+        // While the opted-out modal covers the resolved leaf, neither "Main" nor an automatic
+        // emission for the underlying trackable leaf may fire.
+        XCTAssertTrue(emitted.isEmpty)
+
+        nonblockingOverlay.stubbedPresentedController = nil
+        coveringOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(coveringOverlay)
+        coveringOverlay.stubbedPresenting = nil
+        coveringOverlay.view.removeFromSuperview()
+        tracker.setNoTrack(false, for: coveringOverlay)
+        drainMainQueue(description: "opted-out modal dismissed above collapsed-split leaf")
+
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        guard let restoredEvent = emitted.first else {
+            return
+        }
+        XCTAssertFalse(restoredEvent.isAuto)
+
+        trackableLeaf.stubbedPresentedController = nil
+        nonblockingOverlay.stubbedPresenting = nil
+        nonblockingOverlay.view.removeFromSuperview()
     }
 }

@@ -317,6 +317,66 @@ final class MPStateMachineTests: XCTestCase {
         XCTAssertNotNil(postLatchId)
         XCTAssertNotEqual(postLatchId, homeId)
     }
+
+    func testManualLatchUsesManualModeForExplicitSnapshotOnExpandedSDKController() {
+        let connector = MutableMpIdConnectorMock()
+        let userDefaults = CountingUserDefaults(connector: connector)
+        defer { userDefaults.resetDefaults() }
+        let state = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+
+        let didomiVC = Didomi.ConsentNoticeViewController()
+        state.enableAutoLogPageView = true
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+
+        let autoSnapshot = MPScreenViewIdManager.snapshot(
+            for: didomiVC,
+            scene: nil,
+            autoTrackingEnabled: true
+        )
+        XCTAssertTrue(autoSnapshot.isOverlay)
+        XCTAssertNil(
+            state.mintOrAdoptScreenViewId(
+                callerId: nil,
+                controller: didomiVC,
+                scene: nil
+            )
+        )
+
+        state.recordNativeManualScreenLogging()
+        XCTAssertTrue(state.isManualScreenLoggingLatched())
+
+        let mintedId = state.mintOrAdoptScreenViewId(
+            callerId: nil,
+            controller: didomiVC,
+            scene: nil
+        )
+        XCTAssertNotNil(mintedId)
+
+        let manualSnapshot = MPScreenViewIdManager.snapshot(
+            for: didomiVC,
+            scene: nil,
+            autoTrackingEnabled: false
+        )
+        XCTAssertFalse(manualSnapshot.isOverlay)
+        XCTAssertEqual(
+            state.screenViewIdManager.resolvePlacementScreenViewId(
+                optOut: false,
+                snapshot: manualSnapshot
+            ),
+            mintedId
+        )
+    }
+}
+
+private enum Didomi {
+    final class ConsentNoticeViewController: UIViewController {}
 }
 
 private final class MutableMpIdConnectorMock: MPUserDefaultsConnectorMock {

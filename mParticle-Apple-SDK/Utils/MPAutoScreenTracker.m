@@ -771,13 +771,17 @@ static BOOL MPIsControllerVisiblyPresentedAbove(__unsafe_unretained UIViewContro
     return MPIsControllerPresentedAbove(candidate, leaf);
 }
 
+static BOOL MPIsBlockingPresentation(__unsafe_unretained MPAutoScreenTracker *t,
+                                     __unsafe_unretained UIViewController * _Nullable presented) {
+    return presented != nil && !presented.isBeingDismissed &&
+           (!MPIsOverlayOrAlert(presented) || MPIsOpaqueFullScreen(presented) || MPHasNoTrack(t, presented));
+}
+
 static BOOL MPIsAnyModalPresentedAbove(__unsafe_unretained MPAutoScreenTracker *t,
                                        __unsafe_unretained UIViewController *vc) {
     UIViewController *anchor = vc;
     for (NSInteger depth = 0; anchor && depth < 32; anchor = anchor.parentViewController, depth++) {
-        UIViewController *presented = anchor.presentedViewController;
-        if (presented && !presented.isBeingDismissed &&
-            (!MPIsOverlayOrAlert(presented) || MPIsOpaqueFullScreen(presented) || MPHasNoTrack(t, presented))) {
+        if (MPIsBlockingPresentation(t, anchor.presentedViewController)) {
             return YES;
         }
     }
@@ -795,28 +799,184 @@ static BOOL MPChildCoversContainer(__unsafe_unretained UIViewController *child,
     return MPCoversSize(MPClippedRect(cv, pv), size, 0.8);
 }
 
-static BOOL MPHasNoTrackOnVisiblePath(__unsafe_unretained MPAutoScreenTracker *t,
-                                      __unsafe_unretained UIViewController *vc,
-                                      NSInteger depth) {
-    if (depth >= 32) return YES;
-    if (MPHasNoTrack(t, vc)) return YES;
-    if (depth > 0) {
-        UIViewController *presented = vc.presentedViewController;
-        if (presented && !presented.isBeingDismissed &&
-            (!MPIsOverlayOrAlert(presented) || MPIsOpaqueFullScreen(presented) || MPHasNoTrack(t, presented))) {
-            return YES;
-        }
+static BOOL MPPresentedCoversContainer(__unsafe_unretained UIViewController *presented,
+                                       __unsafe_unretained UIViewController *container) {
+    if (!presented || presented.isBeingDismissed || !presented.isViewLoaded || !container.isViewLoaded) return NO;
+    UIView *pv = presented.view;
+    UIView *cv = container.view;
+    UIWindow *w = pv.window;
+    if (!pv || !cv || !w || cv.window != w || w.isHidden ||
+        !MPIsViewVisible(pv, w) || !MPIsViewVisible(cv, w) ||
+        !MPIsViewInFront(pv, cv)) return NO;
+    CGRect pvWin = MPClippedRect(pv, w);
+    CGRect cvWin = MPClippedRect(cv, w);
+    if (CGRectIsNull(pvWin) || CGRectIsEmpty(pvWin) ||
+        CGRectIsNull(cvWin) || CGRectIsEmpty(cvWin)) return NO;
+    CGRect initialCover = CGRectIntersection(pvWin, cvWin);
+    if (!MPCoversSize(initialCover, cvWin.size, 0.8)) return NO;
+    NSArray<UIViewController *> *panes = nil;
+    if ([container isKindOfClass:[UISplitViewController class]]) {
+        panes = ((UISplitViewController *)container).viewControllers;
     }
+#if !TARGET_OS_TV
+    if (!panes && [container isKindOfClass:[UIPageViewController class]]) {
+        panes = ((UIPageViewController *)container).viewControllers;
+    }
+#endif
+    if (panes.count == 0) return YES;
+
+    // Requires a single unobscured rectangle covering at least 80% of the container in both dimensions.
+    enum { kMaxVisibleRects = 64 };
+    CGRect visibleRects[kMaxVisibleRects];
+    NSUInteger visibleCount = 1;
+    visibleRects[0] = initialCover;
+
+    for (UIViewController *pane in panes) {
+        if (pane == container || !MPIsControllerVisible(pane)) continue;
+        UIView *paneView = pane.view;
+        if (!paneView || paneView.window != w || MPIsViewInFront(pv, paneView)) continue;
+        CGRect paneWin = MPClippedRect(paneView, w);
+        if (CGRectIsNull(paneWin) || CGRectIsEmpty(paneWin)) continue;
+
+        CGRect nextRects[kMaxVisibleRects];
+        NSUInteger nextCount = 0;
+        for (NSUInteger i = 0; i < visibleCount; i++) {
+            CGRect r = visibleRects[i];
+            CGRect ov = CGRectIntersection(r, paneWin);
+            if (CGRectIsNull(ov) || CGRectIsEmpty(ov)) {
+                if (nextCount < kMaxVisibleRects) {
+                    nextRects[nextCount++] = r;
+                }
+                continue;
+            }
+            CGRect candidates[4] = {
+                CGRectMake(CGRectGetMinX(r), CGRectGetMinY(r), CGRectGetMinX(ov) - CGRectGetMinX(r), CGRectGetHeight(r)),
+                CGRectMake(CGRectGetMaxX(ov), CGRectGetMinY(r), CGRectGetMaxX(r) - CGRectGetMaxX(ov), CGRectGetHeight(r)),
+                CGRectMake(CGRectGetMinX(r), CGRectGetMinY(r), CGRectGetWidth(r), CGRectGetMinY(ov) - CGRectGetMinY(r)),
+                CGRectMake(CGRectGetMinX(r), CGRectGetMaxY(ov), CGRectGetWidth(r), CGRectGetMaxY(r) - CGRectGetMaxY(ov)),
+            };
+            for (NSUInteger c = 0; c < 4; c++) {
+                CGRect sub = candidates[c];
+                if (sub.size.width <= 0 || sub.size.height <= 0 ||
+                    !MPCoversSize(sub, cvWin.size, 0.8)) continue;
+                BOOL dominated = NO;
+                for (NSUInteger j = 0; j < nextCount; j++) {
+                    if (CGRectContainsRect(nextRects[j], sub)) {
+                        dominated = YES;
+                        break;
+                    }
+                }
+                if (!dominated && nextCount < kMaxVisibleRects) {
+                    nextRects[nextCount++] = sub;
+                }
+            }
+        }
+        if (nextCount == 0) return NO;
+        for (NSUInteger k = 0; k < nextCount; k++) {
+            visibleRects[k] = nextRects[k];
+        }
+        visibleCount = nextCount;
+    }
+    return visibleCount > 0;
+}
+
+static UIViewController * _Nullable MPCoveringBlockingPresentationInChain(
+    __unsafe_unretained MPAutoScreenTracker *t,
+    __unsafe_unretained UIViewController * _Nullable startPresented,
+    __unsafe_unretained UIViewController *container) {
+    UIViewController *cur = startPresented;
+    for (NSInteger pDepth = 0; cur && !cur.isBeingDismissed && pDepth < 32; pDepth++) {
+        if (MPIsBlockingPresentation(t, cur) && MPPresentedCoversContainer(cur, container)) {
+            return cur;
+        }
+        cur = cur.presentedViewController;
+    }
+    return nil;
+}
+
+static BOOL MPIsSplitOrPageContainer(__unsafe_unretained UIViewController *vc) {
+#if !TARGET_OS_TV
+    if ([vc isKindOfClass:[UIPageViewController class]]) return YES;
+#endif
+    return [vc isKindOfClass:[UISplitViewController class]];
+}
+
+static UIViewController * _Nullable MPCoveringBlockingPresentationOnDescendantPath(
+    __unsafe_unretained MPAutoScreenTracker *t,
+    __unsafe_unretained UIViewController *vc,
+    __unsafe_unretained UIViewController *container,
+    NSInteger depth) {
+    if (!vc || depth >= 32) return nil;
+    UIViewController *covering = MPCoveringBlockingPresentationInChain(
+        t, vc.presentedViewController, container);
+    if (covering) return covering;
     if ([vc isKindOfClass:[UINavigationController class]]) {
         UIViewController *child = ((UINavigationController *)vc).topViewController;
         if (child && child != vc) {
-            return MPHasNoTrackOnVisiblePath(t, child, depth + 1);
+            return MPCoveringBlockingPresentationOnDescendantPath(t, child, container, depth + 1);
+        }
+        return nil;
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        UIViewController *selected = ((UITabBarController *)vc).selectedViewController;
+        if (selected && selected != vc) {
+            return MPCoveringBlockingPresentationOnDescendantPath(t, selected, container, depth + 1);
+        }
+        return nil;
+    }
+    if ([vc isKindOfClass:[UISplitViewController class]]) {
+        NSArray<UIViewController *> *vcs = ((UISplitViewController *)vc).viewControllers;
+        for (NSUInteger i = vcs.count; i > 0; ) {
+            UIViewController *child = vcs[--i];
+            if (child == vc) continue;
+            covering = MPCoveringBlockingPresentationOnDescendantPath(t, child, container, depth + 1);
+            if (covering) return covering;
+        }
+        return nil;
+    }
+#if !TARGET_OS_TV
+    if ([vc isKindOfClass:[UIPageViewController class]]) {
+        NSArray<UIViewController *> *pages = ((UIPageViewController *)vc).viewControllers;
+        for (UIViewController *page in pages) {
+            if (page == vc) continue;
+            covering = MPCoveringBlockingPresentationOnDescendantPath(t, page, container, depth + 1);
+            if (covering) return covering;
+        }
+        return nil;
+    }
+#endif
+    for (UIViewController *child in vc.childViewControllers) {
+        if (child == vc) continue;
+        covering = MPCoveringBlockingPresentationOnDescendantPath(t, child, container, depth + 1);
+        if (covering) return covering;
+    }
+    return nil;
+}
+
+static BOOL MPHasNoTrackOnVisiblePath(
+    __unsafe_unretained MPAutoScreenTracker *t,
+    __unsafe_unretained UIViewController *vc,
+    NSInteger depth,
+    __unsafe_unretained UIViewController * _Nullable * _Nullable outBlockingPresented) {
+    if (depth >= 32) return YES;
+    if (depth > 0) {
+        UIViewController *presented = vc.presentedViewController;
+        if (MPIsBlockingPresentation(t, presented)) {
+            if (outBlockingPresented) *outBlockingPresented = presented;
+            return YES;
+        }
+    }
+    if (MPHasNoTrack(t, vc)) return YES;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UIViewController *child = ((UINavigationController *)vc).topViewController;
+        if (child && child != vc) {
+            return MPHasNoTrackOnVisiblePath(t, child, depth + 1, outBlockingPresented);
         }
     }
     if ([vc isKindOfClass:[UITabBarController class]]) {
         UIViewController *selected = ((UITabBarController *)vc).selectedViewController;
         if (selected && selected != vc) {
-            return MPHasNoTrackOnVisiblePath(t, selected, depth + 1);
+            return MPHasNoTrackOnVisiblePath(t, selected, depth + 1, outBlockingPresented);
         }
     }
     if ([vc isKindOfClass:[UISplitViewController class]]) {
@@ -826,15 +986,23 @@ static BOOL MPHasNoTrackOnVisiblePath(__unsafe_unretained MPAutoScreenTracker *t
         BOOL allVisibleOptedOut = YES;
         for (NSUInteger i = vcs.count; i > 0; ) {
             UIViewController *child = vcs[--i];
-            if (child != vc && MPIsControllerVisible(child)) {
-                sawVisible = YES;
-                BOOL childOptedOut = MPHasNoTrackOnVisiblePath(t, child, depth + 1);
-                if (childOptedOut && MPChildCoversContainer(child, split)) {
-                    return YES;
-                }
-                if (!childOptedOut) {
-                    allVisibleOptedOut = NO;
-                }
+            if (child == vc) continue;
+            UIViewController *covering = MPCoveringBlockingPresentationOnDescendantPath(
+                t, child, split, depth + 1);
+            if (covering) {
+                if (outBlockingPresented) *outBlockingPresented = covering;
+                return YES;
+            }
+            if (!MPIsControllerVisible(child)) continue;
+            sawVisible = YES;
+            __unsafe_unretained UIViewController *blockingPresented = nil;
+            BOOL childOptedOut = MPHasNoTrackOnVisiblePath(t, child, depth + 1, &blockingPresented);
+            if (childOptedOut && MPChildCoversContainer(child, split)) {
+                if (blockingPresented && outBlockingPresented) *outBlockingPresented = blockingPresented;
+                return YES;
+            }
+            if (!childOptedOut) {
+                allVisibleOptedOut = NO;
             }
         }
         return sawVisible && allVisibleOptedOut;
@@ -846,15 +1014,23 @@ static BOOL MPHasNoTrackOnVisiblePath(__unsafe_unretained MPAutoScreenTracker *t
         BOOL sawVisible = NO;
         BOOL allVisibleOptedOut = YES;
         for (UIViewController *page in pages) {
-            if (page != vc && MPIsControllerVisible(page)) {
-                sawVisible = YES;
-                BOOL pageOptedOut = MPHasNoTrackOnVisiblePath(t, page, depth + 1);
-                if (pageOptedOut && MPChildCoversContainer(page, pageVC)) {
-                    return YES;
-                }
-                if (!pageOptedOut) {
-                    allVisibleOptedOut = NO;
-                }
+            if (page == vc) continue;
+            UIViewController *covering = MPCoveringBlockingPresentationOnDescendantPath(
+                t, page, pageVC, depth + 1);
+            if (covering) {
+                if (outBlockingPresented) *outBlockingPresented = covering;
+                return YES;
+            }
+            if (!MPIsControllerVisible(page)) continue;
+            sawVisible = YES;
+            __unsafe_unretained UIViewController *blockingPresented = nil;
+            BOOL pageOptedOut = MPHasNoTrackOnVisiblePath(t, page, depth + 1, &blockingPresented);
+            if (pageOptedOut && MPChildCoversContainer(page, pageVC)) {
+                if (blockingPresented && outBlockingPresented) *outBlockingPresented = blockingPresented;
+                return YES;
+            }
+            if (!pageOptedOut) {
+                allVisibleOptedOut = NO;
             }
         }
         return sawVisible && allVisibleOptedOut;
@@ -862,7 +1038,7 @@ static BOOL MPHasNoTrackOnVisiblePath(__unsafe_unretained MPAutoScreenTracker *t
 #endif
     UIViewController *fullChild = MPFullBoundsChild(vc);
     if (fullChild && fullChild != vc) {
-        return MPHasNoTrackOnVisiblePath(t, fullChild, depth + 1);
+        return MPHasNoTrackOnVisiblePath(t, fullChild, depth + 1, outBlockingPresented);
     }
     return NO;
 }
@@ -2281,6 +2457,7 @@ static void MPInstallHooksOnce(void) {
             }
         }
         if (s) {
+            key = s->_key;
             active = s->_activeController;
             stClaim = s->_committedClaim ?: s->_activeClaim;
             BOOL ownsActiveOrClaim =
@@ -2555,7 +2732,7 @@ static void MPInstallHooksOnce(void) {
         if (hasTrackableLeaf && MPIsControllerVisiblyPresentedAbove(owner, leaf)) {
             uint8_t f = 2;
             hasVisiblyAbove = YES;
-            BOOL ownerOptedOut = MPHasNoTrack(self, owner) || MPHasNoTrackOnVisiblePath(self, owner, 0);
+            BOOL ownerOptedOut = MPHasNoTrack(self, owner) || MPHasNoTrackOnVisiblePath(self, owner, 0, NULL);
             if (!ownerOptedOut) {
                 for (UIViewController *anc = owner.parentViewController; anc; anc = anc.parentViewController) {
                     if (MPHasNoTrack(self, anc)) {
@@ -2576,6 +2753,7 @@ static void MPInstallHooksOnce(void) {
     uint64_t restorableSuspendedToken = 0;
     BOOL restorableSuspendedPresentedAboveLeaf = NO;
     BOOL hasStaleSuspended = NO;
+    BOOL leafCoveredByBlockingModal = NO;
     for (NSInteger i = (NSInteger)snapshotSuspendedClaims.count - 1; i >= 0; i--) {
         MPAutoScreenClaimRecord *rec = snapshotSuspendedClaims[(NSUInteger)i];
         UIViewController *claimVC = rec->_controller;
@@ -2586,15 +2764,37 @@ static void MPInstallHooksOnce(void) {
         if (restorableSuspendedToken != 0) continue;
         if (!MPIsControllerVisible(claimVC) || MPHasNoTrack(self, claimVC)) continue;
         BOOL ancestorOptedOut = NO;
+        UIViewController *ancestorCovering = nil;
         for (UIViewController *anc = claimVC.parentViewController; anc; anc = anc.parentViewController) {
             if (MPHasNoTrack(self, anc)) {
                 ancestorOptedOut = YES;
                 break;
             }
+            if (MPIsSplitOrPageContainer(anc)) {
+                UIViewController *covering = MPCoveringBlockingPresentationOnDescendantPath(self, anc, claimVC, 0);
+                if (covering != nil) {
+                    ancestorOptedOut = YES;
+                    ancestorCovering = covering;
+                    break;
+                }
+            }
             if (anc == root) break;
         }
-        if (ancestorOptedOut) continue;
-        if (MPHasNoTrackOnVisiblePath(self, claimVC, 0)) continue;
+        if (ancestorOptedOut) {
+            if (ancestorCovering != nil && hasTrackableLeaf &&
+                MPPresentedCoversContainer(ancestorCovering, leaf)) {
+                leafCoveredByBlockingModal = YES;
+            }
+            continue;
+        }
+        __unsafe_unretained UIViewController *blockingPresented = nil;
+        if (MPHasNoTrackOnVisiblePath(self, claimVC, 0, &blockingPresented)) {
+            if (blockingPresented != nil && hasTrackableLeaf &&
+                MPPresentedCoversContainer(blockingPresented, leaf)) {
+                leafCoveredByBlockingModal = YES;
+            }
+            continue;
+        }
         UIViewController *claimSup = rec->_suppressionController;
         if (claimSup && claimSup != claimVC) {
             BOOL supOptedOut = MPHasNoTrack(self, claimSup);
@@ -2914,6 +3114,10 @@ static void MPInstallHooksOnce(void) {
         }
     }
     if (!shouldEmit) {
+        if (leafCoveredByBlockingModal) {
+            [_lock unlock];
+            return;
+        }
         if (s->_activeController == leaf && [s->_activeScreenName isEqualToString:name]) {
             MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
             [_lock unlock];
