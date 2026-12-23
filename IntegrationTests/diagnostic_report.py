@@ -3,8 +3,9 @@ r"""
 Write a small diagnostic report of an integration test run.
 
 The CI script calls this before WireMock stops, so a failed run keeps the evidence of what
-the application sent. The report holds counts, fixture names, field names, message types
-and timings only. It never holds a request body, a header, an identifier or a value.
+the application sent. The report holds counts, fixture names, field names, message types,
+timings and fixed allow-listed test outcome markers only. It never holds a request body,
+a header, an identifier or a value.
 
 Usage:
     python3 diagnostic_report.py --admin-url http://localhost:8080 \
@@ -35,6 +36,43 @@ OPTIONAL_PLACEHOLDER = "${json-unit.ignore-element}"
 JOURNAL_TIMEOUT_SECONDS = 10
 COMMAND_TIMEOUT_SECONDS = 30
 SAFE_PATH_SEGMENT = re.compile(r"v[0-9]+|[a-z][a-z_]*")
+OUTCOME_LINE = re.compile(r"^INTEGRATION_OUTCOME ([a-z0-9_]+)=([a-z0-9_]+)$")
+ALLOWED_OUTCOME_KEYS = frozenset(
+    {"identity", "audience", "audience_attempt_1", "audience_attempt_2", "audience_attempt_3"}
+)
+ALLOWED_OUTCOME_VALUES = frozenset(
+    {
+        "success",
+        "failed",
+        "timeout",
+        "no_current_user",
+        "disabled_202",
+        "forbidden_403",
+        "no_response_0",
+        "transport_or_queue_error",
+        "empty_audiences",
+    }
+)
+
+
+def read_app_outcomes(path: str) -> Dict[str, Any]:
+    """Streams the app outcomes file and keeps only fixed, allow-listed test-side outcome markers."""
+    if not path:
+        return {"available": False, "reason": "no app output path supplied", "markers": {}}
+    outcomes: Dict[str, str] = {}
+    try:
+        with Path(path).open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                match = OUTCOME_LINE.fullmatch(line.strip())
+                if match and match.group(1) in ALLOWED_OUTCOME_KEYS and match.group(2) in ALLOWED_OUTCOME_VALUES:
+                    outcomes[match.group(1)] = match.group(2)
+    except OSError as error:
+        return {
+            "available": False,
+            "reason": f"app output could not be read ({type(error).__name__})",
+            "markers": {},
+        }
+    return {"available": True, "reason": None, "markers": outcomes}
 
 
 def is_placeholder(value: Any) -> bool:
@@ -359,6 +397,7 @@ def build_report(arguments: argparse.Namespace, marks: Dict[str, int]) -> Dict[s
         "journal": {"available": served is not None, "reason": unavailable},
         "environment": environment(arguments.device_name, arguments.device_id),
         "timeline": timeline(marks, served, origin_ms),
+        "app_outcomes": read_app_outcomes(arguments.app_output),
         "unreadable_fixtures": [mapping["name"] for mapping in mappings if mapping.get("unreadable")],
     }
     if served is None:
@@ -417,6 +456,15 @@ def print_summary(report: Dict[str, Any], out: str) -> None:
     points = [(key[: -len("_ms")], value) for key, value in marks.items() if key.endswith("_ms")]
     points.sort(key=lambda point: (point[1] is None, point[1] or 0))
     print("  Timeline: " + ", ".join(f"{name} {seconds(value)}" for name, value in points))
+    app_outcomes = report.get("app_outcomes") or {}
+    if not app_outcomes.get("available"):
+        print(f"  App outcomes: unavailable ({app_outcomes.get('reason') or 'unknown'})")
+    else:
+        markers = app_outcomes.get("markers") or {}
+        if markers:
+            print("  App outcomes: " + ", ".join(f"{key}={markers[key]}" for key in sorted(markers)))
+        else:
+            print("  App outcomes: none")
     env = report["environment"]
     simulator = env["simulator"]
     facts = [
@@ -450,6 +498,7 @@ def main() -> int:
     parser.add_argument("--stage", required=True)
     parser.add_argument("--device-name", default="")
     parser.add_argument("--device-id", default="")
+    parser.add_argument("--app-output", default="")
     parser.add_argument("--mark", action="append", default=[])
     arguments = parser.parse_args()
 

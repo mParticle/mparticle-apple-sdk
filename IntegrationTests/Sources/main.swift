@@ -15,7 +15,7 @@ func pump(_ seconds: TimeInterval, until done: DispatchSemaphore? = nil) -> Bool
         }
         RunLoop.main.run(until: min(deadline, Date().addingTimeInterval(0.1)))
     }
-    return false
+    return done?.wait(timeout: .now()) == .success
 }
 
 func wait(timeout: UInt32 = 5) {
@@ -119,30 +119,95 @@ func testRoktSelectPlacement(mparticle: MParticle) {
     wait()
 }
 
+enum AudienceOutcome: String {
+    case noCurrentUser = "no_current_user"
+    case disabled202 = "disabled_202"
+    case forbidden403 = "forbidden_403"
+    case noResponse0 = "no_response_0"
+    case transportOrQueueError = "transport_or_queue_error"
+    case emptyAudiences = "empty_audiences"
+    case timeout
+    case success
+}
+
+let outcomesFileURL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("integration-outcomes.log")
+
+func emitOutcome(_ key: String, _ value: String) {
+    let line = "INTEGRATION_OUTCOME \(key)=\(value)\n"
+    print(line, terminator: "")
+    fflush(stdout)
+    guard let data = line.data(using: .utf8) else { return }
+    if let handle = try? FileHandle(forWritingTo: outcomesFileURL) {
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: data)
+    } else {
+        try? data.write(to: outcomesFileURL, options: .atomic)
+    }
+}
+
+func fetchUserAudiencesOnce(
+    user: MParticleUser,
+    timeout: TimeInterval
+) -> (outcome: AudienceOutcome, retryableTransport: Bool) {
+    let semaphore = DispatchSemaphore(value: 0)
+    var outcome: AudienceOutcome = .timeout
+    var retryableTransport = false
+
+    user.getAudiencesWithCompletionHandler { audiences, error in
+        if let nsError = error as NSError? {
+            if nsError.domain == "mParticle Audience", nsError.code == 202 {
+                outcome = .disabled202
+            } else if nsError.domain == "mParticle Audiences", nsError.code == 403 {
+                outcome = .forbidden403
+            } else if nsError.domain == "mParticle Audiences", nsError.code == 0 {
+                outcome = .noResponse0
+                retryableTransport = true
+            } else {
+                outcome = .transportOrQueueError
+            }
+        } else if audiences.isEmpty {
+            outcome = .emptyAudiences
+        } else {
+            outcome = .success
+        }
+        semaphore.signal()
+    }
+
+    if !pump(timeout, until: semaphore) {
+        return (.timeout, false)
+    }
+    return (outcome, retryableTransport)
+}
+
 // Test 6: Get User Audiences
 // Based on ViewController.m getAudience method
 // Tests retrieving audience memberships for the current user via Identity API
 func testGetUserAudiences(mparticle: MParticle) {
-    let semaphore = DispatchSemaphore(value: 0)
-    // Get audiences for current user
-    if let currentUser = mparticle.identity.currentUser {
-        currentUser.getAudiencesWithCompletionHandler { audiences, error in
-            if let error = error {
-                print("Failed to retrieve Audience: \(error)")
-            } else {
-                print("Successfully retrieved Audience for user: \(currentUser.userId) with audiences: \(audiences)")
-            }
-            semaphore.signal()
-        }
-    } else {
-        print("No current user available")
-        semaphore.signal()
+    guard let currentUser = mparticle.identity.currentUser else {
+        emitOutcome("audience", AudienceOutcome.noCurrentUser.rawValue)
+        return
     }
 
-    // Wait for async completion (timeout 10 seconds)
-    if !pump(10, until: semaphore) {
-        print("Warning: getAudiencesWithCompletionHandler timed out")
+    // Exceed MPConnector's 11 s semaphore timeout (10 s request timeout + 1 s) so a transport
+    // timeout reports its error rather than racing the test wait. Retry up to twice with a short
+    // backoff only on a no-response transport error (code 0) to outlast transient simulator stalls.
+    let attemptTimeout: TimeInterval = 15
+    let maxAttempts = 3
+    let retryDelay: TimeInterval = 3
+    var finalOutcome: AudienceOutcome = .timeout
+
+    for attempt in 1...maxAttempts {
+        let result = fetchUserAudiencesOnce(user: currentUser, timeout: attemptTimeout)
+        emitOutcome("audience_attempt_\(attempt)", result.outcome.rawValue)
+        finalOutcome = result.outcome
+        if !result.retryableTransport || attempt == maxAttempts {
+            break
+        }
+        pump(retryDelay)
     }
+    emitOutcome("audience", finalOutcome.rawValue)
 }
 
 // Test 7: Log Timed Event
@@ -424,9 +489,11 @@ identityRequest.customerId = "123456"
 options.identifyRequest = identityRequest
 
 let identified = DispatchSemaphore(value: 0)
-options.onIdentifyComplete = { apiResult, _ in
-    if let apiResult {
+var identifySucceeded = false
+options.onIdentifyComplete = { apiResult, apiError in
+    if apiError == nil, let apiResult {
         apiResult.user.setUserAttribute("example attribute key", value: "example attribute value")
+        identifySucceeded = true
     }
     identified.signal()
 }
@@ -440,12 +507,16 @@ networkOptions.pinningDisabled = true
 
 options.networkOptions = networkOptions
 
+try? Data().write(to: outcomesFileURL, options: .atomic)
+
 let mparticle = MParticle.sharedInstance()
 mparticle.start(with: options)
 
 // The first upload's mapping expects the attribute set above, so start once identify completes.
 if !pump(30, until: identified) {
-    print("Warning: identify did not complete")
+    emitOutcome("identity", "timeout")
+} else {
+    emitOutcome("identity", identifySucceeded ? "success" : "failed")
 }
 
 // Run tests

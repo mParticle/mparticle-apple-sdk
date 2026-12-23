@@ -304,6 +304,7 @@ The report holds:
 - for each request, its method, its path with keys and IDs masked, the fixture it matched, its body's field names and its message types;
 - for an unmatched request, the fixtures that expect each of its messages, and the messages and fields the closest fixture expected but did not get;
 - a timeline of WireMock readiness, app launch, the first identify, config and upload requests, and the end of the wait;
+- fixed, allow-listed app outcome markers for the identity and user-audiences steps;
 - the runner, Xcode, Java, WireMock and simulator versions.
 
 It never holds a request body, a header, an identifier or a value. If WireMock's request journal cannot be read, the report says so and leaves the counts empty rather than reporting zero.

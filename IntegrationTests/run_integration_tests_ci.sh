@@ -272,6 +272,14 @@ write_diagnostic_report() {
 		return 0
 	fi
 	DIAGNOSTICS_WRITTEN=true
+	local APP_OUTCOMES_FILE=""
+	if [[ -n ${DEVICE_ID} ]]; then
+		local APP_DATA_CONTAINER
+		APP_DATA_CONTAINER=$(xcrun simctl get_app_container "${DEVICE_ID}" "${BUNDLE_ID}" data 2>/dev/null || true)
+		if [[ -n ${APP_DATA_CONTAINER} ]]; then
+			APP_OUTCOMES_FILE="${APP_DATA_CONTAINER}/tmp/integration-outcomes.log"
+		fi
+	fi
 	python3 "${SCRIPT_DIR}/diagnostic_report.py" \
 		--admin-url "http://localhost:${HTTP_PORT}" \
 		--mappings-dir "${MAPPINGS_DIR}/mappings" \
@@ -279,6 +287,7 @@ write_diagnostic_report() {
 		--stage "${STAGE}" \
 		--device-name "${DEVICE_NAME}" \
 		--device-id "${DEVICE_ID}" \
+		--app-output "${APP_OUTCOMES_FILE}" \
 		"${DIAGNOSTIC_MARKS[@]}" ||
 		echo "⚠️  Could not write the diagnostic report"
 }
@@ -389,6 +398,7 @@ trap cleanup EXIT INT TERM
 trap error_handler ERR
 
 # === Main execution flow ===
+python3 -m unittest discover -s "${SCRIPT_DIR}" -p 'test_*.py' -v
 build_application
 find_app_path
 reset_simulators
