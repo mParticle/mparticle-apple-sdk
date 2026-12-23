@@ -20,6 +20,25 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 ##### Added
 
+## [9.11.0] - 2026-12-23
+
+### Core
+
+#### Added
+
+- Add wrapper route SPI and flag observer
+
+#### Fixed
+
+- Guard latch reset in DEBUG and expand SwiftUI sheet tests
+- Re-log screen when second iPad scene closes
+- Preserve modal veto, detached opt-out key, and manual latch snapshot
+- Stabilize audience integration test
+
+#### Changed
+
+- Align SwiftUI docs and excluded-screen test
+
 ## [9.10.1] - 2026-12-22
 
 ### Core
@@ -3178,7 +3197,8 @@ This release updates MPIdentityApiRequest by removing the copyUserAttributes set
 - Added support to the new iOS 9 application:openURL:options: app delegate method
 - Fixed a bug migrating data when the database structure changes
 
-[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.10.1...HEAD
+[unreleased]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.11.0...HEAD
+[9.11.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.10.1...v9.11.0
 [9.10.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.1...v9.10.1
 [9.10.0]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.1...v9.10.0
 [9.9.1]: https://github.com/mParticle/mparticle-apple-sdk/compare/v9.9.0...v9.9.1

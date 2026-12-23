@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
     s.name             = "mParticle-OneTrust"
-    s.version          = "9.10.1"
+    s.version          = "9.11.0"
     s.summary          = "OneTrust integration for mParticle"
     s.description      = <<-DESC
                        This is the OneTrust integration for mParticle.

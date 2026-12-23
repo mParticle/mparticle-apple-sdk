@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
     s.name             = "mParticle-Braze-18"
     s.module_name      = 'mParticle_Braze'
-    s.version          = "9.10.1"
+    s.version          = "9.11.0"
     s.summary          = "Braze integration for mParticle"
     s.description      = <<-DESC
                        This is the Braze integration for mParticle.
