@@ -101,6 +101,7 @@ static const char *const kUnnamedHostingRootsCSV =
     uint64_t _emissionId;
     BOOL _hasEmitted;
     BOOL _needsReemit;
+    BOOL _didRetryOnFailure;
 }
 @end
 
@@ -152,6 +153,7 @@ static const char *const kUnnamedHostingRootsCSV =
     NSMutableArray<MPAutoScreenClaimRecord *> *_presentedClaims;
     NSMutableArray<MPAutoScreenClaimRecord *> *_suspendedClaims;
     MPAutoScreenWrapperRouteRecord * _Nullable _wrapperRoute;
+    NSMutableArray<MPAutoScreenWrapperRouteRecord *> *_suspendedWrapperRoutes;
     MPAutoScreenSceneState * _Nullable _next;
 }
 @end
@@ -162,6 +164,7 @@ static const char *const kUnnamedHostingRootsCSV =
     if ((self = [super init])) {
         _presentedClaims = [[NSMutableArray alloc] init];
         _suspendedClaims = [[NSMutableArray alloc] init];
+        _suspendedWrapperRoutes = [[NSMutableArray alloc] init];
     }
     return self;
 }
@@ -1033,6 +1036,31 @@ static UIViewController * _Nullable MPCoveringBlockingPresentationOnDescendantPa
     return nil;
 }
 
+static BOOL MPControllerOrFullChildHasNoTrack(__unsafe_unretained MPAutoScreenTracker *t,
+                                              __unsafe_unretained UIViewController *vc) {
+    if (MPHasNoTrack(t, vc)) return YES;
+    int childDepth = 0;
+    for (UIViewController *child = MPFullBoundsChild(vc); child && childDepth < 32; child = MPFullBoundsChild(child), childDepth++) {
+        if (MPHasNoTrack(t, child)) return YES;
+    }
+    return NO;
+}
+
+static UIViewController * _Nullable MPFirstNoTrackPresentedInChain(__unsafe_unretained MPAutoScreenTracker *t,
+                                                                   __unsafe_unretained UIViewController * _Nullable vc) {
+    UIViewController *anchor = vc;
+    for (NSInteger anchorDepth = 0; anchor && anchorDepth < 32; anchor = anchor.parentViewController, anchorDepth++) {
+        UIViewController *presented = anchor.presentedViewController;
+        for (NSInteger depth = 0; presented && depth < 32; depth++) {
+            if (!presented.isBeingDismissed && MPControllerOrFullChildHasNoTrack(t, presented)) {
+                return presented;
+            }
+            presented = presented.presentedViewController;
+        }
+    }
+    return nil;
+}
+
 static BOOL MPHasNoTrackOnVisiblePath(
     __unsafe_unretained MPAutoScreenTracker *t,
     __unsafe_unretained UIViewController *vc,
@@ -1044,6 +1072,14 @@ static BOOL MPHasNoTrackOnVisiblePath(
         if (MPIsBlockingPresentation(t, presented)) {
             if (outBlockingPresented) *outBlockingPresented = presented;
             return YES;
+        }
+        for (NSInteger pDepth = 0; presented && pDepth < 32; pDepth++) {
+            if (presented.isBeingDismissed) break;
+            if (MPControllerOrFullChildHasNoTrack(t, presented)) {
+                if (outBlockingPresented) *outBlockingPresented = presented;
+                return YES;
+            }
+            presented = presented.presentedViewController;
         }
     }
     if (MPHasNoTrack(t, vc)) return YES;
@@ -1528,6 +1564,25 @@ static NSDictionary<NSString *, id> * _Nullable MPWrapperAttributesWithoutScreen
     return copy.count > 0 ? [copy copy] : nil;
 }
 
+static void MPSaveSuspendedWrapperRouteLocked(__unsafe_unretained MPAutoScreenSceneState *s,
+                                              __unsafe_unretained MPAutoScreenWrapperRouteRecord * _Nullable route) {
+    if (!route || !route->_hadHostController || !route->_hostController || route->_name.length == 0) return;
+    if (route->_hasEmitted) {
+        route->_attributes = MPWrapperAttributesWithoutScreenViewId(route->_attributes);
+    }
+    route->_hasEmitted = NO;
+    route->_needsReemit = YES;
+    route->_didRetryOnFailure = NO;
+    UIViewController *owner = route->_hostController;
+    for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+        MPAutoScreenWrapperRouteRecord *existing = s->_suspendedWrapperRoutes[(NSUInteger)i];
+        if (!existing->_hostController || existing->_hostController == owner) {
+            [s->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+    [s->_suspendedWrapperRoutes addObject:route];
+}
+
 static MPAutoScreenDeferredSettle * _Nullable MPInvalidateSceneStateLocked(
     __unsafe_unretained MPAutoScreenSceneState *cur,
     uint64_t activityOrder
@@ -1560,6 +1615,19 @@ static MPAutoScreenDeferredSettle * _Nullable MPInvalidateSceneStateLocked(
                 cur->_wrapperRoute->_attributes = MPWrapperAttributesWithoutScreenViewId(cur->_wrapperRoute->_attributes);
             }
             cur->_wrapperRoute->_needsReemit = YES;
+            cur->_wrapperRoute->_didRetryOnFailure = NO;
+        }
+    }
+    for (NSInteger i = (NSInteger)cur->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+        MPAutoScreenWrapperRouteRecord *rec = cur->_suspendedWrapperRoutes[(NSUInteger)i];
+        if (rec->_hadHostController && rec->_hostController == nil) {
+            [cur->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+        } else {
+            if (rec->_hasEmitted) {
+                rec->_attributes = MPWrapperAttributesWithoutScreenViewId(rec->_attributes);
+            }
+            rec->_needsReemit = YES;
+            rec->_didRetryOnFailure = NO;
         }
     }
     if (suppressedOrder >= activityOrder && (scene != nil || (cur->_key == 0 && window != nil))) {
@@ -1613,6 +1681,12 @@ static BOOL MPStateOwnsControllerLocked(__unsafe_unretained MPAutoScreenSceneSta
     }
     for (NSUInteger i = 0, n = cur->_suspendedClaims.count; i < n; i++) {
         UIViewController *owner = cur->_suspendedClaims[i]->_controller;
+        if (owner && MPIsSameOrParentDescendant(owner, vc)) return YES;
+    }
+    if (cur->_wrapperRoute && cur->_wrapperRoute->_hostController != nil &&
+        MPIsSameOrParentDescendant(cur->_wrapperRoute->_hostController, vc)) return YES;
+    for (NSUInteger i = 0, n = cur->_suspendedWrapperRoutes.count; i < n; i++) {
+        UIViewController *owner = cur->_suspendedWrapperRoutes[i]->_hostController;
         if (owner && MPIsSameOrParentDescendant(owner, vc)) return YES;
     }
     return NO;
@@ -1700,16 +1774,32 @@ static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t,
         }
         if (!preserveWrapperRoutes) {
             cur->_wrapperRoute = nil;
-        } else if (cur->_wrapperRoute != nil) {
-            if (cur->_wrapperRoute->_hadHostController && cur->_wrapperRoute->_hostController == nil) {
-                cur->_wrapperRoute = nil;
-            } else {
-                cur->_wrapperRoute->_attributes = MPWrapperAttributesWithoutScreenViewId(cur->_wrapperRoute->_attributes);
-                cur->_wrapperRoute->_hasEmitted = NO;
-                cur->_wrapperRoute->_needsReemit = YES;
+            [cur->_suspendedWrapperRoutes removeAllObjects];
+        } else {
+            if (cur->_wrapperRoute != nil) {
+                if (cur->_wrapperRoute->_hadHostController && cur->_wrapperRoute->_hostController == nil) {
+                    cur->_wrapperRoute = nil;
+                } else {
+                    cur->_wrapperRoute->_attributes = MPWrapperAttributesWithoutScreenViewId(cur->_wrapperRoute->_attributes);
+                    cur->_wrapperRoute->_hasEmitted = NO;
+                    cur->_wrapperRoute->_needsReemit = YES;
+                    cur->_wrapperRoute->_didRetryOnFailure = NO;
+                }
+            }
+            for (NSInteger i = (NSInteger)cur->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+                MPAutoScreenWrapperRouteRecord *rec = cur->_suspendedWrapperRoutes[(NSUInteger)i];
+                if (rec->_hadHostController && rec->_hostController == nil) {
+                    [cur->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+                } else {
+                    rec->_attributes = MPWrapperAttributesWithoutScreenViewId(rec->_attributes);
+                    rec->_hasEmitted = NO;
+                    rec->_needsReemit = YES;
+                    rec->_didRetryOnFailure = NO;
+                }
             }
         }
-        if (cur->_activeClaim != nil || cur->_presentedClaims.count > 0 || cur->_suspendedClaims.count > 0 || cur->_wrapperRoute != nil) {
+        if (cur->_activeClaim != nil || cur->_presentedClaims.count > 0 || cur->_suspendedClaims.count > 0 ||
+            cur->_wrapperRoute != nil || cur->_suspendedWrapperRoutes.count > 0) {
             cur->_next = keptHead;
             keptHead = cur;
         } else {
@@ -1848,21 +1938,7 @@ static NSDictionary<NSString *, id> * _Nullable MPDeepCopyWrapperAttributes(
 
 static BOOL MPPresentedChainHasNoTrack(__unsafe_unretained MPAutoScreenTracker *t,
                                        __unsafe_unretained UIViewController * _Nullable vc) {
-    UIViewController *anchor = vc;
-    for (NSInteger anchorDepth = 0; anchor && anchorDepth < 32; anchor = anchor.parentViewController, anchorDepth++) {
-        UIViewController *presented = anchor.presentedViewController;
-        for (NSInteger depth = 0; presented && depth < 32; depth++) {
-            if (!presented.isBeingDismissed) {
-                if (MPHasNoTrack(t, presented)) return YES;
-                int childDepth = 0;
-                for (UIViewController *child = MPFullBoundsChild(presented); child && childDepth < 32; child = MPFullBoundsChild(child), childDepth++) {
-                    if (MPHasNoTrack(t, child)) return YES;
-                }
-            }
-            presented = presented.presentedViewController;
-        }
-    }
-    return NO;
+    return MPFirstNoTrackPresentedInChain(t, vc) != nil;
 }
 
 static BOOL MPIsBlockedByPresentedController(__unsafe_unretained MPAutoScreenTracker *t,
@@ -1921,6 +1997,11 @@ static uint64_t MPBeginPendingAutoEmissionLocked(__unsafe_unretained MPAutoScree
     return activityOrder;
 }
 
+static void MPScheduleSettleForWindow(__unsafe_unretained MPAutoScreenTracker *t,
+                                      __unsafe_unretained UIWindow * _Nullable window,
+                                      __unsafe_unretained UIWindowScene * _Nullable scene,
+                                      __unsafe_unretained UIViewController * _Nullable fallbackRoot);
+
 static void MPRollbackWrapperEmission(__unsafe_unretained MPAutoScreenTracker *t,
                                       uintptr_t key,
                                       uint64_t emitId,
@@ -1929,6 +2010,12 @@ static void MPRollbackWrapperEmission(__unsafe_unretained MPAutoScreenTracker *t
                                       uint64_t activityOrder,
                                       uint64_t prevActivityOrder,
                                       NSDictionary<NSString *, id> * _Nullable rollbackAttributes) {
+    BOOL canTrack = MPCanTrackNow(t);
+    BOOL shouldRetry = NO;
+    UIWindowScene *retryScene = nil;
+    UIWindow *retryWindow = nil;
+    UIViewController *retryHost = nil;
+    UIWindow *retryHostWindow = nil;
     [t->_lock lock];
     for (NSInteger i = (NSInteger)t->_pendingAutoEmissions.count - 1; i >= 0; i--) {
         if (t->_pendingAutoEmissions[(NSUInteger)i]->_activityOrder == activityOrder) {
@@ -1945,8 +2032,30 @@ static void MPRollbackWrapperEmission(__unsafe_unretained MPAutoScreenTracker *t
             if (s->_wrapperRoute && s->_wrapperRoute->_emissionId == emitId) {
                 s->_wrapperRoute->_hasEmitted = NO;
                 s->_wrapperRoute->_needsReemit = YES;
-                if (s->_emissionId == emitId && rollbackAttributes != nil) {
-                    s->_wrapperRoute->_attributes = rollbackAttributes;
+                if (s->_emissionId == emitId) {
+                    if (rollbackAttributes != nil) {
+                        s->_wrapperRoute->_attributes = rollbackAttributes;
+                    }
+                    if (canTrack && t->_enabled &&
+                        !s->_wrapperRoute->_didRetryOnFailure &&
+                        s->_wrapperRoute->_hostController != nil) {
+                        shouldRetry = YES;
+                        retryScene = s->_scene;
+                        retryWindow = s->_window;
+                        retryHost = s->_wrapperRoute->_hostController;
+                    }
+                }
+            } else {
+                for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+                    MPAutoScreenWrapperRouteRecord *suspended = s->_suspendedWrapperRoutes[(NSUInteger)i];
+                    if (suspended->_emissionId == emitId) {
+                        suspended->_hasEmitted = NO;
+                        suspended->_needsReemit = YES;
+                        if (rollbackAttributes != nil) {
+                            suspended->_attributes = rollbackAttributes;
+                        }
+                        break;
+                    }
                 }
             }
             if (s->_emissionId == emitId) {
@@ -1966,6 +2075,24 @@ static void MPRollbackWrapperEmission(__unsafe_unretained MPAutoScreenTracker *t
     }
     MPClearStaleSuppressedReturnsLocked(t);
     [t->_lock unlock];
+    if (shouldRetry && retryHost != nil) {
+        retryHostWindow = retryHost.viewIfLoaded.window;
+        UIWindow *targetWindow = (retryHostWindow && !retryHostWindow.isHidden) ? retryHostWindow :
+            ((retryWindow && !retryWindow.isHidden) ? retryWindow : nil);
+        if (targetWindow != nil) {
+            [t->_lock lock];
+            MPAutoScreenSceneState *s = MPFindStateLocked(t, key);
+            if (s && s->_wrapperRoute && s->_wrapperRoute->_emissionId == emitId && !s->_wrapperRoute->_didRetryOnFailure) {
+                s->_wrapperRoute->_didRetryOnFailure = YES;
+            } else {
+                targetWindow = nil;
+            }
+            [t->_lock unlock];
+            if (targetWindow != nil) {
+                MPScheduleSettleForWindow(t, targetWindow, retryScene ?: targetWindow.windowScene, retryHost);
+            }
+        }
+    }
 }
 
 static const NSUInteger kMPMaxWrapperRouteScreenViewIds = 64;
@@ -2027,6 +2154,10 @@ static void MPDispatchWrapperEmission(
                     }
                 }
                 if (matched && strongSelf->_enabled && strongSelf->_stateGeneration == evalGen) {
+                    MPAutoScreenSceneState *state = MPFindStateLocked(strongSelf, key);
+                    if (state && state->_wrapperRoute && state->_wrapperRoute->_emissionId == emitId) {
+                        state->_wrapperRoute->_didRetryOnFailure = NO;
+                    }
                     toSettle = MPInvalidateOtherScenesLocked(strongSelf, key, activityOrder);
                 }
                 if (matched) {
@@ -2435,6 +2566,21 @@ static void MPEvaluateInitialIfNeeded(__unsafe_unretained MPAutoScreenTracker * 
             }
         }
         [t->_lock unlock];
+        BOOL ambiguousConnectedScenes = NO;
+        if (hasWindowScene && targetScene == nil) {
+            NSInteger eligCount = 0;
+            BOOL (^override)(UIWindowScene *) = sIsWindowSceneEligibleOverride;
+            for (UIWindowScene *ws in MPConnectedWindowScenes(app)) {
+                if (override) {
+                    if (override(ws)) eligCount++;
+                } else if ([ws.session.role isEqualToString:UIWindowSceneSessionRoleApplication] &&
+                           (ws.activationState == UISceneActivationStateForegroundActive ||
+                            ws.activationState == UISceneActivationStateForegroundInactive)) {
+                    eligCount++;
+                }
+            }
+            ambiguousConnectedScenes = (eligCount > 1);
+        }
         UIWindowScene *matchedScene = nil;
         UIViewController *matchedRoot = nil;
         NSInteger matchedCount = 0;
@@ -2448,6 +2594,7 @@ static void MPEvaluateInitialIfNeeded(__unsafe_unretained MPAutoScreenTracker * 
             if (w == nil) continue;
             if (targetRoot != nil && hostVC != nil && MPIsInRootHierarchy(hostVC, targetRoot)) continue;
             if (sc != nil) {
+                if (ambiguousConnectedScenes || (targetScene != nil && sc != targetScene)) continue;
                 if (!MPIsEligibleScene(sc) || w.windowScene != sc) continue;
                 if (sc == targetScene && MPWindowsContain(sc.windows, w)) continue;
             } else {
@@ -2903,11 +3050,19 @@ static void MPInstallHooksOnce(void) {
         [_lock lock];
         [_pendingUnattachedWrapperRoutes removeObjectForKey:resolvedController];
         MPAutoScreenSceneState *s = MPFindStateLocked(self, key);
-        if (s && s->_wrapperRoute != nil &&
-            (!s->_wrapperRoute->_hadHostController ||
-             s->_wrapperRoute->_hostController == nil ||
-             s->_wrapperRoute->_hostController == resolvedController)) {
-            s->_wrapperRoute = nil;
+        if (s) {
+            for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+                UIViewController *owner = s->_suspendedWrapperRoutes[(NSUInteger)i]->_hostController;
+                if (!owner || MPIsSameOrParentDescendant(owner, resolvedController)) {
+                    [s->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+                }
+            }
+            if (s->_wrapperRoute != nil &&
+                (!s->_wrapperRoute->_hadHostController ||
+                 s->_wrapperRoute->_hostController == nil ||
+                 s->_wrapperRoute->_hostController == resolvedController)) {
+                s->_wrapperRoute = nil;
+            }
         }
         [_lock unlock];
         return;
@@ -2926,19 +3081,29 @@ static void MPInstallHooksOnce(void) {
          MPIsControllerVisible(resolvedController) &&
          (hostWindowRoot == nil || MPIsInRootHierarchy(resolvedController, hostWindowRoot)));
 
-    MPAutoScreenClaimRecord *snapshotCommittedClaim = nil;
+    MPAutoScreenClaimRecord *snapshotClaim = nil;
+    MPAutoScreenWrapperRouteRecord *snapshotExistingWrapper = nil;
     [_lock lock];
     MPAutoScreenSceneState *snapState = MPFindStateLocked(self, key);
-    snapshotCommittedClaim = snapState ? snapState->_committedClaim : nil;
+    snapshotClaim = snapState ? (snapState->_committedClaim ?: snapState->_activeClaim) : nil;
+    snapshotExistingWrapper = snapState ? snapState->_wrapperRoute : nil;
     [_lock unlock];
 
-    BOOL wrapperSuspendsCommittedClaim = NO;
-    if (snapshotCommittedClaim != nil && snapshotCommittedClaim->_name.length > 0) {
-        UIViewController *committedOwner = snapshotCommittedClaim->_controller;
-        if (committedOwner && committedOwner != resolvedController &&
-            MPIsControllerPresentedAbove(resolvedController, committedOwner)) {
-            wrapperSuspendsCommittedClaim = YES;
+    BOOL wrapperSuspendsClaim = NO;
+    if (snapshotClaim != nil && snapshotClaim->_name.length > 0) {
+        UIViewController *claimOwner = snapshotClaim->_controller;
+        if (claimOwner && claimOwner != resolvedController &&
+            MPIsControllerPresentedAbove(resolvedController, claimOwner)) {
+            wrapperSuspendsClaim = YES;
         }
+    }
+    BOOL wrapperSuspendsExistingRoute = NO;
+    if (snapshotExistingWrapper != nil &&
+        snapshotExistingWrapper->_hadHostController &&
+        snapshotExistingWrapper->_hostController != nil &&
+        snapshotExistingWrapper->_hostController != resolvedController &&
+        MPIsControllerPresentedAbove(resolvedController, snapshotExistingWrapper->_hostController)) {
+        wrapperSuspendsExistingRoute = YES;
     }
 
     [_lock lock];
@@ -2991,6 +3156,15 @@ static void MPInstallHooksOnce(void) {
         stored->_hadHostController = YES;
         stored->_hasEmitted = NO;
         stored->_needsReemit = YES;
+        for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+            MPAutoScreenWrapperRouteRecord *oldRec = s->_suspendedWrapperRoutes[(NSUInteger)i];
+            if (!oldRec->_hostController || oldRec->_hostController == resolvedController) {
+                [s->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+        if (wrapperSuspendsExistingRoute && s->_wrapperRoute == snapshotExistingWrapper) {
+            MPSaveSuspendedWrapperRouteLocked(s, s->_wrapperRoute);
+        }
         s->_wrapperRoute = stored;
         [_lock unlock];
         return;
@@ -3010,12 +3184,25 @@ static void MPInstallHooksOnce(void) {
     rec->_emissionId = emitId;
     rec->_hasEmitted = YES;
     rec->_needsReemit = NO;
+    for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+        MPAutoScreenWrapperRouteRecord *oldRec = s->_suspendedWrapperRoutes[(NSUInteger)i];
+        if (!oldRec->_hostController || oldRec->_hostController == resolvedController) {
+            [s->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+    if (wrapperSuspendsExistingRoute && s->_wrapperRoute == snapshotExistingWrapper) {
+        MPSaveSuspendedWrapperRouteLocked(s, s->_wrapperRoute);
+    }
     s->_wrapperRoute = rec;
     s->_activeController = resolvedController;
     s->_activeScreenName = copiedName;
     s->_emissionId = emitId;
-    if (wrapperSuspendsCommittedClaim && s->_committedClaim == snapshotCommittedClaim) {
-        MPSaveSuspendedClaimLocked(s, s->_committedClaim);
+    if (wrapperSuspendsClaim &&
+        (s->_committedClaim == snapshotClaim || s->_activeClaim == snapshotClaim)) {
+        MPSaveSuspendedClaimLocked(s, snapshotClaim);
+        if (s->_activeClaim == snapshotClaim) {
+            s->_activeClaim = nil;
+        }
     }
     s->_committedClaim = nil;
     _hasLoggedInitialScreenInSession = YES;
@@ -3575,6 +3762,19 @@ static void MPInstallHooksOnce(void) {
                 shouldReemitWrapper = YES;
             }
         }
+        if (!shouldReemitWrapper && wrapperState) {
+            for (NSInteger i = (NSInteger)wrapperState->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+                MPAutoScreenWrapperRouteRecord *suspendedRec = wrapperState->_suspendedWrapperRoutes[(NSUInteger)i];
+                UIViewController *host = suspendedRec->_hostController;
+                if (host != nil &&
+                    (suspendedRec->_needsReemit || !suspendedRec->_hasEmitted) &&
+                    suspendedRec->_name.length > 0 &&
+                    (host == viewController || MPIsSameOrParentDescendant(viewController, host))) {
+                    shouldReemitWrapper = YES;
+                    break;
+                }
+            }
+        }
         if (!shouldReemitWrapper) {
             for (UIViewController *host in _pendingUnattachedWrapperRoutes) {
                 MPAutoScreenWrapperRouteRecord *pendingRec = [_pendingUnattachedWrapperRoutes objectForKey:host];
@@ -3597,10 +3797,38 @@ static void MPInstallHooksOnce(void) {
     MPScheduleSettle(self, scene, window.rootViewController ?: viewController);
 }
 
+static NSArray<UIViewController *> *MPPresenterAncestryChain(__unsafe_unretained UIViewController * _Nullable presenter) {
+    if (!presenter) return @[];
+    NSMutableArray<UIViewController *> *chain = [[NSMutableArray alloc] init];
+    UIViewController *cur = presenter;
+    for (NSInteger depth = 0; cur && depth < 32; depth++) {
+        if ([chain indexOfObjectIdenticalTo:cur] != NSNotFound) break;
+        [chain addObject:cur];
+        UIViewController *top = MPTopParentAncestor(cur);
+        UIViewController *next = top.presentingViewController;
+        if (!next || next == cur || next == top) break;
+        cur = next;
+    }
+    return chain;
+}
+
+static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *host,
+                                        __unsafe_unretained NSArray<UIViewController *> *presenterChain) {
+    for (UIViewController *anchor in presenterChain) {
+        if (host == anchor ||
+            MPIsSameOrParentDescendant(host, anchor) ||
+            MPIsSameOrParentDescendant(anchor, host)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)handleViewDidDisappear:(UIViewController *)viewController {
     if (!MPCanTrackNow(self)) return;
     if (!MPIsBeingDismissedInParentChain(viewController)) return;
     UIViewController *presenter = viewController.presentingViewController;
+    NSArray<UIViewController *> *presenterChain = MPPresenterAncestryChain(presenter);
     UIWindow *vcWindow = viewController.viewIfLoaded.window;
     UIWindow *presenterWindow = presenter.viewIfLoaded.window;
     UIWindowScene *scene = vcWindow.windowScene ?: presenterWindow.windowScene;
@@ -3677,6 +3905,19 @@ static void MPInstallHooksOnce(void) {
                 [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
             }
         }
+        for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+            MPAutoScreenWrapperRouteRecord *rec = s->_suspendedWrapperRoutes[(NSUInteger)i];
+            UIViewController *owner = rec->_hostController;
+            if (!owner || MPIsSameOrParentDescendant(owner, viewController)) {
+                [s->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+        if (s->_wrapperRoute && s->_wrapperRoute->_hadHostController &&
+            s->_wrapperRoute->_hasEmitted && !s->_wrapperRoute->_needsReemit &&
+            s->_wrapperRoute->_hostController != nil &&
+            MPIsSameOrParentDescendant(s->_wrapperRoute->_hostController, viewController)) {
+            s->_wrapperRoute = nil;
+        }
         if (wasTrackedActive) {
             BOOL clearClaim = (s->_activeClaim != nil &&
                                ((s->_activeClaim->_controller != nil &&
@@ -3693,20 +3934,29 @@ static void MPInstallHooksOnce(void) {
          wrapperRec->_name.length > 0 &&
          (!wrapperRec->_hadHostController ||
           wrapperRec->_hostController == nil ||
-          presenter == nil ||
-          wrapperRec->_hostController == presenter ||
-          MPIsSameOrParentDescendant(wrapperRec->_hostController, presenter) ||
-          MPIsSameOrParentDescendant(presenter, wrapperRec->_hostController)));
+          presenterChain.count == 0 ||
+          MPHostMatchesPresenterChain(wrapperRec->_hostController, presenterChain)));
+    if (!hasPendingWrapperForUncoveredHost && s) {
+        for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+            MPAutoScreenWrapperRouteRecord *suspendedRec = s->_suspendedWrapperRoutes[(NSUInteger)i];
+            if (suspendedRec->_hostController != nil &&
+                (suspendedRec->_needsReemit || !suspendedRec->_hasEmitted) &&
+                suspendedRec->_name.length > 0 &&
+                (presenterChain.count == 0 ||
+                 MPHostMatchesPresenterChain(suspendedRec->_hostController, presenterChain))) {
+                hasPendingWrapperForUncoveredHost = YES;
+                break;
+            }
+        }
+    }
     if (!hasPendingWrapperForUncoveredHost) {
         for (UIViewController *host in _pendingUnattachedWrapperRoutes) {
             MPAutoScreenWrapperRouteRecord *pendingRec = [_pendingUnattachedWrapperRoutes objectForKey:host];
             if (pendingRec != nil &&
                 (pendingRec->_needsReemit || !pendingRec->_hasEmitted) &&
                 pendingRec->_name.length > 0 &&
-                (presenter == nil ||
-                 host == presenter ||
-                 MPIsSameOrParentDescendant(host, presenter) ||
-                 MPIsSameOrParentDescendant(presenter, host))) {
+                (presenterChain.count == 0 ||
+                 MPHostMatchesPresenterChain(host, presenterChain))) {
                 hasPendingWrapperForUncoveredHost = YES;
                 break;
             }
@@ -3757,6 +4007,9 @@ static void MPInstallHooksOnce(void) {
     NSArray<MPAutoScreenClaimRecord *> *snapshotSuspendedClaims =
         MPSnapshotPresentedClaimsLocked(snapshotState ? snapshotState->_suspendedClaims : nil);
     MPAutoScreenWrapperRouteRecord *snapshotWrapperRoute = snapshotState ? snapshotState->_wrapperRoute : nil;
+    MPAutoScreenWrapperRouteRecord *snapshotScopedWrapperRoute = snapshotWrapperRoute;
+    NSArray<MPAutoScreenWrapperRouteRecord *> *snapshotSuspendedWrapperRoutes =
+        snapshotState ? [snapshotState->_suspendedWrapperRoutes copy] : @[];
     NSMutableArray<MPAutoScreenWrapperRouteRecord *> *pendingUnattachedSnapshot = nil;
     for (UIViewController *host in _pendingUnattachedWrapperRoutes) {
         MPAutoScreenWrapperRouteRecord *pendingRec = [_pendingUnattachedWrapperRoutes objectForKey:host];
@@ -3771,7 +4024,9 @@ static void MPInstallHooksOnce(void) {
     BOOL hasPendingScopedWrapperRoute = (snapshotWrapperRoute != nil &&
                                          (snapshotWrapperRoute->_needsReemit || !snapshotWrapperRoute->_hasEmitted) &&
                                          snapshotWrapperRoute->_name.length > 0);
-    BOOL hasPendingWrapperRoute = hasPendingScopedWrapperRoute || (pendingUnattachedSnapshot.count > 0);
+    BOOL hasPendingWrapperRoute = hasPendingScopedWrapperRoute ||
+        (snapshotSuspendedWrapperRoutes.count > 0) ||
+        (pendingUnattachedSnapshot.count > 0);
     [_lock unlock];
 
     if (!hasTrackableLeaf && snapshotSuspendedClaims.count == 0 && !hasPendingWrapperRoute) {
@@ -3888,6 +4143,23 @@ static void MPInstallHooksOnce(void) {
             if (supOptedOut) continue;
         }
         if (!MPIsInRootHierarchy(claimVC, root) || MPIsAnyModalPresentedAbove(self, claimVC)) continue;
+        UIViewController *chainNoTrack = MPFirstNoTrackPresentedInChain(self, claimVC);
+        if (chainNoTrack != nil) {
+            if (hasTrackableLeaf) {
+                UIViewController *anchor = claimVC;
+                for (NSInteger aDepth = 0; anchor && aDepth < 32 && !leafCoveredByBlockingModal; anchor = anchor.parentViewController, aDepth++) {
+                    UIViewController *p = anchor.presentedViewController;
+                    for (NSInteger pDepth = 0; p && pDepth < 32; p = p.presentedViewController, pDepth++) {
+                        if (!p.isBeingDismissed && MPControllerOrFullChildHasNoTrack(self, p) &&
+                            MPPresentedCoversContainer(p, leaf)) {
+                            leafCoveredByBlockingModal = YES;
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         BOOL coveredByPresented = NO;
         for (NSUInteger pi = 0; pi < snapCount; pi++) {
             if (flags[pi].flags & 1) continue;
@@ -4014,15 +4286,64 @@ static void MPInstallHooksOnce(void) {
         }
     }
 
-    BOOL wrapperSuspendsCommittedClaim = NO;
-    if (wrapperHostValid && snapshotCommittedClaim != nil && snapshotCommittedClaim->_name.length > 0) {
-        UIViewController *wrapperCandidateController = wrapperHost ?: (leaf ?: root);
-        UIViewController *committedOwner = snapshotCommittedClaim->_controller;
-        if (wrapperCandidateController != nil && committedOwner != nil &&
-            committedOwner != wrapperCandidateController &&
-            MPIsControllerPresentedAbove(wrapperCandidateController, committedOwner)) {
-            wrapperSuspendsCommittedClaim = YES;
+    MPAutoScreenWrapperRouteRecord *promotedSuspendedWrapperRoute = nil;
+    BOOL currentWrapperRouteIsActive = (snapshotWrapperRoute != nil &&
+                                          snapshotWrapperRoute->_hasEmitted &&
+                                          !snapshotWrapperRoute->_needsReemit &&
+                                          snapshotWrapperRoute->_hostController != nil);
+    if (!wrapperHostValid && !currentWrapperRouteIsActive && snapshotSuspendedWrapperRoutes.count > 0) {
+        for (NSInteger i = (NSInteger)snapshotSuspendedWrapperRoutes.count - 1; i >= 0; i--) {
+            MPAutoScreenWrapperRouteRecord *candRec = snapshotSuspendedWrapperRoutes[(NSUInteger)i];
+            UIViewController *candHost = candRec->_hostController;
+            if (!candHost || candRec->_name.length == 0 || !(candRec->_needsReemit || !candRec->_hasEmitted)) continue;
+            BOOL candValid = NO;
+            BOOL candOwnsTrackableLeaf = NO;
+            if (!hasTrackableLeaf && restorableSuspendedToken == 0) {
+                candValid = (MPIsControllerVisible(candHost) &&
+                             !MPControllerOrAncestorHasNoTrack(self, candHost, root) &&
+                             MPIsInRootHierarchy(candHost, root) &&
+                             !MPIsBlockedByPresentedController(self, candHost));
+            } else if (hasTrackableLeaf &&
+                       pendingClaim == nil &&
+                       !presentedClaimSuppressesLeaf &&
+                       candHost == leaf) {
+                candValid = (MPIsControllerVisible(candHost) &&
+                             !MPControllerOrAncestorHasNoTrack(self, candHost, root) &&
+                             MPIsInRootHierarchy(candHost, root) &&
+                             !MPIsBlockedByPresentedController(self, candHost));
+                candOwnsTrackableLeaf = candValid;
+            }
+            if (candValid) {
+                snapshotWrapperRoute = candRec;
+                wrapperHost = candHost;
+                promotedSuspendedWrapperRoute = candRec;
+                wrapperHostValid = YES;
+                wrapperOwnsTrackableLeaf = candOwnsTrackableLeaf;
+                break;
+            }
         }
+    }
+
+    MPAutoScreenClaimRecord *wrapperSnapshotClaim = snapshotCommittedClaim ?: pendingClaim;
+    BOOL wrapperSuspendsClaim = NO;
+    BOOL wrapperSuspendsExistingRoute = NO;
+    if (wrapperHostValid && wrapperSnapshotClaim != nil && wrapperSnapshotClaim->_name.length > 0) {
+        UIViewController *wrapperCandidateController = wrapperHost ?: (leaf ?: root);
+        UIViewController *claimOwner = wrapperSnapshotClaim->_controller;
+        if (wrapperCandidateController != nil && claimOwner != nil &&
+            claimOwner != wrapperCandidateController &&
+            MPIsControllerPresentedAbove(wrapperCandidateController, claimOwner)) {
+            wrapperSuspendsClaim = YES;
+        }
+    }
+    if (adoptedUnattachedHost != nil && wrapperHostValid &&
+        snapshotScopedWrapperRoute != nil &&
+        snapshotScopedWrapperRoute != snapshotWrapperRoute &&
+        snapshotScopedWrapperRoute->_hadHostController &&
+        snapshotScopedWrapperRoute->_hostController != nil &&
+        snapshotScopedWrapperRoute->_hostController != adoptedUnattachedHost &&
+        MPIsControllerPresentedAbove(adoptedUnattachedHost, snapshotScopedWrapperRoute->_hostController)) {
+        wrapperSuspendsExistingRoute = YES;
     }
 
     [_lock lock];
@@ -4094,8 +4415,31 @@ static void MPInstallHooksOnce(void) {
                         [_lock unlock];
                         return;
                     }
+                    for (NSInteger i = (NSInteger)s->_suspendedWrapperRoutes.count - 1; i >= 0; i--) {
+                        MPAutoScreenWrapperRouteRecord *oldRec = s->_suspendedWrapperRoutes[(NSUInteger)i];
+                        if (!oldRec->_hostController || oldRec->_hostController == adoptedUnattachedHost) {
+                            [s->_suspendedWrapperRoutes removeObjectAtIndex:(NSUInteger)i];
+                        }
+                    }
+                    if (wrapperSuspendsExistingRoute && s->_wrapperRoute == snapshotScopedWrapperRoute) {
+                        MPSaveSuspendedWrapperRouteLocked(s, s->_wrapperRoute);
+                    }
                     s->_wrapperRoute = pendingRec;
                     wrapperRec = pendingRec;
+                } else {
+                    wrapperRec = nil;
+                }
+            } else if (promotedSuspendedWrapperRoute != nil) {
+                BOOL currentIsPendingForOtherHost = (s->_wrapperRoute != nil &&
+                                                     s->_wrapperRoute->_hadHostController &&
+                                                     s->_wrapperRoute->_hostController != nil &&
+                                                     s->_wrapperRoute->_hostController != promotedSuspendedWrapperRoute->_hostController &&
+                                                     (!s->_wrapperRoute->_hasEmitted || s->_wrapperRoute->_needsReemit));
+                NSUInteger idx = [s->_suspendedWrapperRoutes indexOfObjectIdenticalTo:promotedSuspendedWrapperRoute];
+                if (idx != NSNotFound && !currentIsPendingForOtherHost) {
+                    [s->_suspendedWrapperRoutes removeObjectAtIndex:idx];
+                    s->_wrapperRoute = promotedSuspendedWrapperRoute;
+                    wrapperRec = promotedSuspendedWrapperRoute;
                 } else {
                     wrapperRec = nil;
                 }
@@ -4139,8 +4483,12 @@ static void MPInstallHooksOnce(void) {
             s->_activeController = resolvedWrapperController;
             s->_activeScreenName = [wrapperRec->_name copy];
             s->_emissionId = emitId;
-            if (wrapperSuspendsCommittedClaim && s->_committedClaim == snapshotCommittedClaim) {
-                MPSaveSuspendedClaimLocked(s, s->_committedClaim);
+            if (wrapperSuspendsClaim &&
+                (s->_committedClaim == wrapperSnapshotClaim || s->_activeClaim == wrapperSnapshotClaim)) {
+                MPSaveSuspendedClaimLocked(s, wrapperSnapshotClaim);
+                if (s->_activeClaim == wrapperSnapshotClaim) {
+                    s->_activeClaim = nil;
+                }
             }
             s->_committedClaim = nil;
             _hasLoggedInitialScreenInSession = YES;
@@ -4178,6 +4526,9 @@ static void MPInstallHooksOnce(void) {
         s->_emissionId = emitId;
         s->_committedClaim = suspended;
         s->_activeClaim = nil;
+        if (s->_wrapperRoute != nil) {
+            s->_wrapperRoute->_needsReemit = YES;
+        }
         emitName = suspended->_name;
         emitController = suspended->_controller;
         emitAttributes = suspended->_attributes;

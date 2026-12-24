@@ -7330,4 +7330,561 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
         XCTAssertEqual(emitted, ["/a", "/modal", "/a"])
     }
+
+    func testWrapperRoutePendingUnderTwoLevelModalChainReEvaluatesOnTopDismissal() {
+        let tracker = MPAutoScreenTracker()
+        let host = CDVViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/step-1",
+            routeKey: "/step-1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/step-1"])
+
+        let overlay = RoktOverlayDismissableController()
+        overlay.modalPresentationStyle = .custom
+        overlay.view.frame = window.bounds
+        window.addSubview(overlay.view)
+        host.stubbedPresentedController = overlay
+        overlay.stubbedPresenting = host
+
+        let blocker = RoktOverlayDismissableController()
+        blocker.modalPresentationStyle = .custom
+        blocker.view.frame = window.bounds
+        window.addSubview(blocker.view)
+        overlay.stubbedPresentedController = blocker
+        blocker.stubbedPresenting = overlay
+        tracker.setNoTrack(true, for: blocker)
+
+        tracker.reportWrapperRoute(
+            name: "/step-2",
+            routeKey: "/step-2",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/step-1"])
+
+        overlay.stubbedPresentedController = nil
+        blocker.view.removeFromSuperview()
+        blocker.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(blocker)
+        drainMainQueue(description: "top blocker dismissed over intermediate overlay above wrapper host")
+        blocker.stubbedPresenting = nil
+
+        XCTAssertEqual(emitted, ["/step-1", "/step-2"])
+
+        host.stubbedPresentedController = nil
+        overlay.stubbedPresenting = nil
+        overlay.view.removeFromSuperview()
+    }
+
+    func testWrapperRouteModalDismissalRestoresUnderlyingWrapperHostRoute() {
+        let tracker = MPAutoScreenTracker()
+        let hostA = CDVViewController()
+        let window = makeTestWindow(rootViewController: hostA)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: hostA,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home"])
+
+        let hostB = RNSScreen()
+        hostB.view.frame = window.bounds
+        window.addSubview(hostB.view)
+        hostA.stubbedPresentedController = hostB
+        hostB.stubbedPresentingController = hostA
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: hostB,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        hostA.stubbedPresentedController = nil
+        hostB.stubbedPresentingController = nil
+        hostB.view.removeFromSuperview()
+        hostB.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(hostB)
+        drainMainQueue(description: "wrapper modal dismissal restores underlying wrapper host route")
+
+        XCTAssertEqual(emitted, ["/home", "/modal", "/home"])
+    }
+
+    func testWrapperRouteModalDismissalRestoresTrackableWrapperHostRouteNotClassName() {
+        let tracker = MPAutoScreenTracker()
+        let hostA = SampleCustomWrapperHostViewController()
+        let window = makeTestWindow(rootViewController: hostA)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: hostA,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home"])
+
+        let hostB = RNSScreen()
+        hostB.view.frame = window.bounds
+        window.addSubview(hostB.view)
+        hostA.stubbedPresentedController = hostB
+        hostB.stubbedPresentingController = hostA
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: hostB,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        hostA.stubbedPresentedController = nil
+        hostB.stubbedPresentingController = nil
+        hostB.view.removeFromSuperview()
+        hostB.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(hostB)
+        drainMainQueue(description: "wrapper modal dismissal restores trackable wrapper host route")
+
+        XCTAssertEqual(emitted, ["/home", "/modal", "/home"])
+    }
+
+    #if canImport(SwiftUI)
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testWrapperRouteFromSheetSuspendsActiveClaimOnNonTrackableHostAndRestoresAfterReset() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        var wrapperNames: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperNames.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-non-trackable-wrapper-sheet",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "initial Home claim settles")
+
+        // resetSessionState moves _committedClaim to _activeClaim and clears _committedClaim.
+        emitted.removeAll()
+        tracker.resetSessionState()
+
+        let sheet = RNSScreen()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresentingController = nav
+
+        tracker.reportWrapperRoute(
+            name: "/wrapper-sheet",
+            routeKey: "/sheet/1",
+            attributes: nil,
+            controller: sheet,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperNames, ["/wrapper-sheet"])
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresentingController = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "wrapper sheet dismissed after reset restores active SwiftUI claim")
+
+        XCTAssertEqual(emitted.map(\.name), ["Home"])
+        XCTAssertEqual(emitted.first?.isAuto, false)
+
+        // Re-presenting the same retained wrapper sheet with the same routeKey must emit again.
+        sheet.stubbedIsBeingDismissed = false
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresentingController = nav
+
+        tracker.reportWrapperRoute(
+            name: "/wrapper-sheet",
+            routeKey: "/sheet/1",
+            attributes: nil,
+            controller: sheet,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperNames, ["/wrapper-sheet", "/wrapper-sheet"])
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresentingController = nil
+        sheet.view.removeFromSuperview()
+    }
+    #endif
+
+    func testWrapperRouteFailedEmissionRetriesOnceAutomaticallyAndStopsOnPersistentFailure() {
+        let tracker = MPAutoScreenTracker()
+        let host = CDVViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var failRemaining = 1
+        var receivedIds: [String?] = []
+        tracker.configureWrapperEmitCallback { _, attrs, _, _, completion in
+            receivedIds.append(attrs["screen_view_id"] as? String)
+            if failRemaining > 0 {
+                failRemaining -= 1
+                completion(false)
+            } else {
+                completion(true)
+            }
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/retry-transient",
+            routeKey: "/retry/1",
+            attributes: ["screen_view_id": "caller-retry-1"],
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(receivedIds, ["caller-retry-1"])
+
+        drainMainQueue(description: "failed wrapper emission schedules one automatic retry")
+        drainMainQueue(description: "successful retry does not loop")
+        XCTAssertEqual(receivedIds, ["caller-retry-1", "caller-retry-1"])
+
+        // Persistent failure must stop after one retry (initial + 1 retry).
+        receivedIds.removeAll()
+        failRemaining = 100
+        tracker.reportWrapperRoute(
+            name: "/retry-persistent",
+            routeKey: "/retry/2",
+            attributes: ["screen_view_id": "caller-retry-2"],
+            controller: host,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "persistent failure retries once")
+        drainMainQueue(description: "persistent failure does not spin indefinitely")
+        XCTAssertEqual(receivedIds, ["caller-retry-2", "caller-retry-2"])
+    }
+
+    func testPlainNavigationSuspendedClaimDoesNotRestoreBehindOverlayChainOptedOutModal() {
+        let tracker = MPAutoScreenTracker()
+        let leaf = SamplePresentingViewController()
+        let nav = UINavigationController(rootViewController: leaf)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if leaf.view.superview == nil {
+            leaf.view.frame = nav.view.bounds
+            nav.view.addSubview(leaf.view)
+        }
+        nav.view.layoutIfNeeded()
+        leaf.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-plain-nav-opted-out-chain-main",
+            controller: leaf,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "initial Main claim settles")
+        emitted.removeAll()
+
+        let nonblockingOverlay = RoktOverlayDismissableController()
+        nonblockingOverlay.modalPresentationStyle = .custom
+        nonblockingOverlay.view.frame = window.bounds
+        window.addSubview(nonblockingOverlay.view)
+        leaf.stubbedPresentedController = nonblockingOverlay
+        nonblockingOverlay.stubbedPresenting = leaf
+
+        let optedOutOverlay = RoktOverlayDismissableController()
+        optedOutOverlay.modalPresentationStyle = .custom
+        optedOutOverlay.view.frame = window.bounds
+        window.addSubview(optedOutOverlay.view)
+        nonblockingOverlay.stubbedPresentedController = optedOutOverlay
+        optedOutOverlay.stubbedPresenting = nonblockingOverlay
+        tracker.setNoTrack(true, for: optedOutOverlay)
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        leaf.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = leaf
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-plain-nav-opted-out-chain-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Sheet claim settles")
+        emitted.removeAll()
+
+        // Restore overlay chain and dismiss sheet while optedOutOverlay covers leaf.
+        leaf.stubbedPresentedController = nonblockingOverlay
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "sheet dismissed while opted-out overlay covers plain nav leaf")
+
+        XCTAssertTrue(emitted.isEmpty)
+
+        // Dismiss opted-out overlay -> suspended Main claim restores (non-auto).
+        nonblockingOverlay.stubbedPresentedController = nil
+        optedOutOverlay.view.removeFromSuperview()
+        optedOutOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(optedOutOverlay)
+        drainMainQueue(description: "opted-out overlay dismissed restores suspended Main claim")
+        optedOutOverlay.stubbedPresenting = nil
+        tracker.setNoTrack(false, for: optedOutOverlay)
+
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        XCTAssertEqual(emitted.first?.isAuto, false)
+
+        leaf.stubbedPresentedController = nil
+        nonblockingOverlay.stubbedPresenting = nil
+        nonblockingOverlay.view.removeFromSuperview()
+    }
+
+    func testNavigationHostSuspendedClaimDoesNotRestoreBehindTopChildOverlayChainOptedOutModal() {
+        let tracker = MPAutoScreenTracker()
+        let host = SamplePresentingViewController()
+        let topChild = SamplePresentingViewController()
+        let nav = UINavigationController(rootViewController: topChild)
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        host.addChild(nav)
+        nav.view.frame = host.view.bounds
+        host.view.addSubview(nav.view)
+        nav.didMove(toParent: host)
+        nav.view.layoutIfNeeded()
+        topChild.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var emitted: [EmittedAutoScreenRecord] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, _, _, completion in
+            emitted.append(
+                EmittedAutoScreenRecord(
+                    name: name,
+                    isAuto: (attrs["is_auto_page_view"] as? String) == "true",
+                    mintedId: nil
+                )
+            )
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Main",
+            claimId: "claim-nav-overlay-opted-out-main",
+            controller: host,
+            scene: window.windowScene
+        )
+        emitted.removeAll()
+
+        let nonblockingOverlay = RoktOverlayDismissableController()
+        nonblockingOverlay.modalPresentationStyle = .custom
+        nonblockingOverlay.view.frame = window.bounds
+        window.addSubview(nonblockingOverlay.view)
+        topChild.stubbedPresentedController = nonblockingOverlay
+        nonblockingOverlay.stubbedPresenting = topChild
+
+        let optedOutOverlay = RoktOverlayDismissableController()
+        optedOutOverlay.modalPresentationStyle = .custom
+        optedOutOverlay.view.frame = window.bounds
+        window.addSubview(optedOutOverlay.view)
+        nonblockingOverlay.stubbedPresentedController = optedOutOverlay
+        optedOutOverlay.stubbedPresenting = nonblockingOverlay
+        tracker.setNoTrack(true, for: optedOutOverlay)
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        host.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = host
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-nav-overlay-opted-out-sheet",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        emitted.removeAll()
+
+        host.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+        sheet.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(sheet)
+        drainMainQueue(description: "nav host sheet dismissed with opted-out overlay on top child")
+
+        XCTAssertTrue(emitted.isEmpty)
+
+        nonblockingOverlay.stubbedPresentedController = nil
+        optedOutOverlay.view.removeFromSuperview()
+        optedOutOverlay.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(optedOutOverlay)
+        drainMainQueue(description: "opted-out overlay dismissed on top child restores Main")
+        optedOutOverlay.stubbedPresenting = nil
+        tracker.setNoTrack(false, for: optedOutOverlay)
+
+        XCTAssertEqual(emitted.map(\.name), ["Main"])
+        XCTAssertEqual(emitted.last?.isAuto, false)
+
+        topChild.stubbedPresentedController = nil
+        nonblockingOverlay.stubbedPresenting = nil
+        nonblockingOverlay.view.removeFromSuperview()
+    }
+
+    func testSuspendedWrapperRoutePurgedOnNoTrackRefusalAndHostDismissal() {
+        let tracker = MPAutoScreenTracker()
+        let hostA = CDVViewController()
+        let window = makeTestWindow(rootViewController: hostA)
+        defer { teardownWindow(window) }
+
+        var emitted: [(name: String, tag: String?)] = []
+        tracker.configureWrapperEmitCallback { name, attrs, _, _, completion in
+            emitted.append((name: name, tag: attrs["tag"] as? String))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: ["tag": "home"],
+            controller: hostA,
+            scene: window.windowScene
+        )
+
+        let hostB = RNSScreen()
+        hostB.view.frame = window.bounds
+        window.addSubview(hostB.view)
+        hostA.stubbedPresentedController = hostB
+        hostB.stubbedPresentingController = hostA
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: ["tag": "stale-modal"],
+            controller: hostB,
+            scene: window.windowScene
+        )
+
+        let hostC = RNSScreen()
+        hostC.view.frame = window.bounds
+        window.addSubview(hostC.view)
+        hostB.stubbedPresentedController = hostC
+        hostC.stubbedPresentingController = hostB
+        tracker.reportWrapperRoute(
+            name: "/top",
+            routeKey: "/top/1",
+            attributes: ["tag": "top"],
+            controller: hostC,
+            scene: window.windowScene
+        )
+
+        // No-track refusal on suspended hostB must purge its suspended route and attributes.
+        tracker.setNoTrack(true, for: hostB)
+        tracker.reportWrapperRoute(
+            name: "/modal-refused",
+            routeKey: "/modal/refused",
+            attributes: ["tag": "refused"],
+            controller: hostB,
+            scene: window.windowScene
+        )
+
+        // Dismiss top modal hostC and opted-out hostB; stale modal route must not reappear, while hostA restores.
+        hostB.stubbedPresentedController = nil
+        hostC.view.removeFromSuperview()
+        hostC.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(hostC)
+        drainMainQueue(description: "top modal dismissed over no-tracked suspended hostB")
+
+        hostA.stubbedPresentedController = nil
+        hostB.view.removeFromSuperview()
+        hostB.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(hostB)
+        drainMainQueue(description: "no-tracked hostB dismissed restoring underlying hostA")
+        hostC.stubbedPresentingController = nil
+        hostB.stubbedPresentingController = nil
+        tracker.setNoTrack(false, for: hostB)
+
+        XCTAssertEqual(emitted.map(\.name), ["/home", "/modal", "/top", "/home"])
+        XCTAssertEqual(emitted.last?.tag, "home")
+        XCTAssertTrue(emitted.dropFirst(3).allSatisfy { $0.tag != "stale-modal" && $0.tag != "refused" })
+    }
 }
