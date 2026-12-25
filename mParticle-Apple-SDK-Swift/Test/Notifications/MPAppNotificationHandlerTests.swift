@@ -39,18 +39,53 @@ private final class FakeAppNotificationHost: NSObject, MPAppNotificationHost {
     var tracksNotifications = true
     var kitRespondsToSelector = true
 
-    private(set) var events: [String] = []
-    private(set) var forwards: [Forward] = []
-    private(set) var launchInfos: [MPLaunchInfo] = []
-    private(set) var respondsQueries: [String] = []
-    private(set) var loggedNotifications: [(userInfo: [AnyHashable: Any], actionIdentifier: String?)] = []
-    private(set) var forwardedNotificationCenterObjects: [AnyObject] = []
+    private let lock = NSLock()
+    private var _events: [String] = []
+    private var _forwards: [Forward] = []
+    private var _launchInfos: [MPLaunchInfo] = []
+    private var _respondsQueries: [String] = []
+    private var _loggedNotifications: [(userInfo: [AnyHashable: Any], actionIdentifier: String?)] = []
+    private var _forwardedNotificationCenterObjects: [AnyObject] = []
     private(set) lazy var controller = RecordingNotificationController { [unowned self] in record($0) }
 
     let logger = MPLog(logLevel: .none)
 
+    var events: [String] {
+        withLock { _events }
+    }
+
+    var forwards: [Forward] {
+        withLock { _forwards }
+    }
+
+    var launchInfos: [MPLaunchInfo] {
+        withLock { _launchInfos }
+    }
+
+    var respondsQueries: [String] {
+        withLock { _respondsQueries }
+    }
+
+    var loggedNotifications: [(userInfo: [AnyHashable: Any], actionIdentifier: String?)] {
+        withLock { _loggedNotifications }
+    }
+
+    var forwardedNotificationCenterObjects: [AnyObject] {
+        withLock { _forwardedNotificationCenterObjects }
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private func recordLocked(_ event: String) {
+        _events.append("\(event) on \(Thread.isMainThread ? "main" : "caller")")
+    }
+
     private func record(_ event: String) {
-        events.append("\(event) on \(Thread.isMainThread ? "main" : "caller")")
+        withLock { recordLocked(event) }
     }
 
     func optOut() -> Bool {
@@ -58,8 +93,10 @@ private final class FakeAppNotificationHost: NSObject, MPAppNotificationHost {
     }
 
     func setLaunchInfo(_ launchInfo: MPLaunchInfo) {
-        launchInfos.append(launchInfo)
-        record("setLaunchInfo")
+        withLock {
+            _launchInfos.append(launchInfo)
+            recordLocked("setLaunchInfo")
+        }
     }
 
     func forwardSDKCall(
@@ -68,16 +105,23 @@ private final class FakeAppNotificationHost: NSObject, MPAppNotificationHost {
         messageType: MPMessageTypeSwift,
         userInfo: [AnyHashable: Any]?
     ) {
+        let selectorName = NSStringFromSelector(selector)
         let values = (0..<Int(parameters.count)).map { parameters[$0] }
-        forwards.append(Forward(selector: NSStringFromSelector(selector), parameters: values,
-                                messageType: messageType, userInfo: userInfo))
-        record("forward \(NSStringFromSelector(selector))")
+        let forward = Forward(selector: selectorName, parameters: values,
+                              messageType: messageType, userInfo: userInfo)
+        withLock {
+            _forwards.append(forward)
+            recordLocked("forward \(selectorName)")
+        }
     }
 
     func registeredKitResponds(to selector: Selector) -> Bool {
-        respondsQueries.append(NSStringFromSelector(selector))
-        record("registeredKitResponds")
-        return kitRespondsToSelector
+        let selectorName = NSStringFromSelector(selector)
+        return withLock {
+            _respondsQueries.append(selectorName)
+            recordLocked("registeredKitResponds")
+            return kitRespondsToSelector
+        }
     }
 
     #if os(iOS)
@@ -94,23 +138,31 @@ private final class FakeAppNotificationHost: NSObject, MPAppNotificationHost {
     }
 
     func logNotificationReceived(userInfo: [AnyHashable: Any]) {
-        loggedNotifications.append((userInfo, nil))
-        record("logReceived")
+        withLock {
+            _loggedNotifications.append((userInfo, nil))
+            recordLocked("logReceived")
+        }
     }
 
     func logNotificationOpened(userInfo: [AnyHashable: Any], actionIdentifier: String?) {
-        loggedNotifications.append((userInfo, actionIdentifier))
-        record("logOpened")
+        withLock {
+            _loggedNotifications.append((userInfo, actionIdentifier))
+            recordLocked("logOpened")
+        }
     }
 
     func forwardUserNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) {
-        forwardedNotificationCenterObjects = [center, notification]
-        record("forwardWillPresent")
+        withLock {
+            _forwardedNotificationCenterObjects = [center, notification]
+            recordLocked("forwardWillPresent")
+        }
     }
 
     func forwardUserNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) {
-        forwardedNotificationCenterObjects = [center, response]
-        record("forwardDidReceive")
+        withLock {
+            _forwardedNotificationCenterObjects = [center, response]
+            recordLocked("forwardDidReceive")
+        }
     }
     #endif
 }
@@ -259,10 +311,36 @@ final class MPAppNotificationHandlerTests: XCTestCase {
         var restorationHandlerCalled = false
         var continued = false
 
-        callFromBackground { [handler] in
+        let mainBusy = DispatchSemaphore(value: 0)
+        let allowMain = DispatchSemaphore(value: 0)
+        let called = expectation(description: "called from a background queue")
+        var mainQueueHeld = false
+        var mainReleasedBeforeTimeout = false
+
+        // Hold the main queue so DispatchQueue.main.async is queued behind it and DispatchQueue.main.sync cannot pass.
+        DispatchQueue.main.async {
+            mainBusy.signal()
+            mainReleasedBeforeTimeout = allowMain.wait(timeout: .now() + 5) == .success
+        }
+        DispatchQueue.global().async { [handler] in
+            defer {
+                allowMain.signal()
+                called.fulfill()
+            }
+            mainQueueHeld = mainBusy.wait(timeout: .now() + 5) == .success
+            guard mainQueueHeld else { return }
             continued = handler?.continue(activity) { _ in restorationHandlerCalled = true } ?? false
         }
+        guard XCTWaiter.wait(for: [called], timeout: 10) == .completed else {
+            return XCTFail("continue(_:restorationHandler:) did not return from background queue")
+        }
 
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 5)
+
+        XCTAssertTrue(mainQueueHeld)
+        XCTAssertTrue(mainReleasedBeforeTimeout)
         XCTAssertTrue(continued)
         XCTAssertEqual(host.events, [
             "setLaunchInfo on caller",
