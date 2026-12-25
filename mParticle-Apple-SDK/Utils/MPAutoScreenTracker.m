@@ -71,6 +71,9 @@ static const NSTimeInterval kMPWrapperMissingRouteWarningDelay = 5.0;
 static NSString *const kMPWrapperMissingRouteWarning =
     @"Automatic screen tracking is enabled on a wrapper host, but no wrapper route has been reported. "
     @"Attach your wrapper SDK's navigation tracking helper (or report routes via mp_reportWrapperRoute) so screen views are logged.";
+static NSString *const kMPSwiftUIMissingScreenWarning =
+    @"Automatic screen tracking is enabled on a SwiftUI hosting controller, but no .mpScreen claim has been reported. "
+    @"Attach .mpScreen(...) to your SwiftUI views for accurate SwiftUI screen tracking.";
 
 static const char *const kExplicitSystemCSV =
     ",UIAlertController,SFSafariViewController,UIActivityViewController,"
@@ -144,6 +147,8 @@ static const char *const kUnnamedHostingRootsCSV =
     uint64_t _generation;
     uint64_t _activityOrder;
     uint64_t _prevActivityOrder;
+    __weak UIViewController * _Nullable _controller;
+    BOOL _tracksHostClaim;
 }
 @end
 
@@ -213,6 +218,11 @@ static const char *const kUnnamedHostingRootsCSV =
     uint64_t _missingRouteWarningSequence;
     uintptr_t _pendingMissingRouteWarningSceneKey;
     __weak UIViewController * _Nullable _pendingMissingRouteWarningHost;
+    BOOL _hasLoggedMissingSwiftUIScreenWarning;
+    BOOL _hasPendingMissingSwiftUIScreenWarning;
+    uint64_t _missingSwiftUIScreenWarningSequence;
+    uintptr_t _pendingMissingSwiftUIScreenWarningSceneKey;
+    __weak UIViewController * _Nullable _pendingMissingSwiftUIScreenWarningHost;
     BOOL _lastNotifiedActiveState;
     BOOL _notifyingObservers;
     BOOL _pendingObserverNotify;
@@ -1743,6 +1753,13 @@ static void MPCancelMissingRouteWarningLocked(__unsafe_unretained MPAutoScreenTr
     t->_pendingMissingRouteWarningHost = nil;
 }
 
+static void MPCancelMissingSwiftUIScreenWarningLocked(__unsafe_unretained MPAutoScreenTracker *t) {
+    t->_missingSwiftUIScreenWarningSequence += 1;
+    t->_hasPendingMissingSwiftUIScreenWarning = NO;
+    t->_pendingMissingSwiftUIScreenWarningSceneKey = 0;
+    t->_pendingMissingSwiftUIScreenWarningHost = nil;
+}
+
 static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t,
                                BOOL preserveClaims,
                                BOOL reemitPreservedClaims,
@@ -1750,6 +1767,7 @@ static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t,
     t->_stateGeneration += 1;
     t->_hasLoggedInitialScreenInSession = NO;
     MPCancelMissingRouteWarningLocked(t);
+    MPCancelMissingSwiftUIScreenWarningLocked(t);
     [t->_pendingSwiftUIClaims removeAllObjects];
     [t->_pendingAutoEmissions removeAllObjects];
     [t->_wrapperRouteScreenViewIds removeAllObjects];
@@ -2340,6 +2358,10 @@ static void MPScheduleSettle(__unsafe_unretained MPAutoScreenTracker *t, __unsaf
 static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoScreenTracker *t,
                                                     __unsafe_unretained UIWindowScene * _Nullable scene,
                                                     __unsafe_unretained UIViewController * _Nullable rootHint);
+static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained MPAutoScreenTracker *t,
+                                                            __unsafe_unretained UIWindowScene * _Nullable scene,
+                                                            __unsafe_unretained UIViewController * _Nullable rootHint);
+static BOOL MPIsSwiftUIHostingController(__unsafe_unretained UIViewController *vc);
 
 static void MPScheduleSettleForWindow(__unsafe_unretained MPAutoScreenTracker *t,
                                       __unsafe_unretained UIWindow * _Nullable window,
@@ -3333,6 +3355,7 @@ static void MPInstallHooksOnce(void) {
 - (void)resetSessionState {
     [_lock lock];
     _hasLoggedMissingRouteWrapperWarning = NO;
+    _hasLoggedMissingSwiftUIScreenWarning = NO;
     MPClearStateLocked(self, YES, YES, YES);
     [_lock unlock];
 }
@@ -3340,6 +3363,7 @@ static void MPInstallHooksOnce(void) {
 - (void)resetWorkspaceState {
     [_lock lock];
     _hasLoggedMissingRouteWrapperWarning = NO;
+    _hasLoggedMissingSwiftUIScreenWarning = NO;
     if (_hasStateMachine) {
         if (_stateMachine != nil) {
             [_retiredStateMachines addObject:_stateMachine];
@@ -3359,6 +3383,7 @@ static void MPInstallHooksOnce(void) {
 - (void)resetAllState {
     [_lock lock];
     _hasLoggedMissingRouteWrapperWarning = NO;
+    _hasLoggedMissingSwiftUIScreenWarning = NO;
     [_retiredStateMachines removeAllObjects];
     MPClearStateLocked(self, NO, NO, NO);
     [_lock unlock];
@@ -3624,6 +3649,14 @@ static void MPInstallHooksOnce(void) {
     }
     s->_committedClaim = nil;
     _hasLoggedInitialScreenInSession = YES;
+    if (_hasPendingMissingSwiftUIScreenWarning &&
+        _pendingMissingSwiftUIScreenWarningSceneKey == key &&
+        (!_pendingMissingSwiftUIScreenWarningHost ||
+         _pendingMissingSwiftUIScreenWarningHost == resolvedController ||
+         MPIsSameOrParentDescendant(_pendingMissingSwiftUIScreenWarningHost, resolvedController) ||
+         MPIsSameOrParentDescendant(resolvedController, _pendingMissingSwiftUIScreenWarningHost))) {
+        MPCancelMissingSwiftUIScreenWarningLocked(self);
+    }
     uint64_t prevActivityOrder = 0;
     uint64_t activityOrder = MPBeginPendingAutoEmissionLocked(self, s, emitId, evalGen, &prevActivityOrder);
 
@@ -3783,7 +3816,19 @@ static void MPInstallHooksOnce(void) {
     pending->_sceneKey = key;
     pending->_generation = _stateGeneration;
     pending->_activityOrder = activityOrder;
+    pending->_controller = resolvedController;
+    pending->_tracksHostClaim = (!isSmallChild && resolvedController != nil);
     [_pendingSwiftUIClaims addObject:pending];
+    if (!isSmallChild &&
+        _hasPendingMissingSwiftUIScreenWarning &&
+        _pendingMissingSwiftUIScreenWarningSceneKey == key &&
+        (!resolvedController ||
+         !_pendingMissingSwiftUIScreenWarningHost ||
+         _pendingMissingSwiftUIScreenWarningHost == resolvedController ||
+         MPIsSameOrParentDescendant(_pendingMissingSwiftUIScreenWarningHost, resolvedController) ||
+         MPIsSameOrParentDescendant(resolvedController, _pendingMissingSwiftUIScreenWarningHost))) {
+        MPCancelMissingSwiftUIScreenWarningLocked(self);
+    }
     if (!isSmallChild) {
         NSDictionary<NSString *, id> *copiedAttributes = attributes.count > 0 ? [attributes copy] : nil;
         NSString *copiedName = [name copy];
@@ -4031,6 +4076,11 @@ static void MPInstallHooksOnce(void) {
     MPAutoScreenClaimRecord *stClaim = nil;
     if (disabled) {
         [_noTrackCounts setObject:@(current + 1) forKey:viewController];
+        if (_hasPendingMissingSwiftUIScreenWarning &&
+            _pendingMissingSwiftUIScreenWarningHost != nil &&
+            MPIsSameOrParentDescendant(_pendingMissingSwiftUIScreenWarningHost, viewController)) {
+            MPCancelMissingSwiftUIScreenWarningLocked(self);
+        }
         MPAutoScreenSceneState *s = (scene || window) ? MPFindStateLocked(self, key) : nil;
         if (!s && !scene && !window) {
             for (MPAutoScreenSceneState *cur = _headState; cur; cur = cur->_next) {
@@ -4209,11 +4259,15 @@ static void MPInstallHooksOnce(void) {
         BOOL isWrapperAppearance = !MPHasNoTrack(self, viewController) &&
             (MPIsWrapperControllerClass(self, [viewController class]) ||
              (viewController.isViewLoaded && viewController.view && MPIsWrapperViewClass(self, [viewController.view class])));
+        BOOL isSwiftUIHostingAppearance = !MPHasNoTrack(self, viewController) &&
+            MPIsSwiftUIHostingController(viewController);
         if (MPIsResolvedPrimaryWindow(window)) {
             if (shouldReemitWrapper) {
                 MPScheduleSettle(self, scene, window.rootViewController ?: viewController);
             } else if (isWrapperAppearance) {
                 MPScheduleMissingRouteWarningEvaluation(self, scene, window.rootViewController ?: viewController);
+            } else if (isSwiftUIHostingAppearance) {
+                MPScheduleMissingSwiftUIScreenWarningEvaluation(self, scene, window.rootViewController ?: viewController);
             }
         }
         return;
@@ -4316,6 +4370,11 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
         (activeController != nil && MPIsSameOrParentDescendant(activeController, viewController)) ||
         (claimOwner != nil && MPIsSameOrParentDescendant(claimOwner, viewController));
     BOOL wasPresentedClaim = NO;
+    if (_hasPendingMissingSwiftUIScreenWarning &&
+        _pendingMissingSwiftUIScreenWarningHost != nil &&
+        MPIsSameOrParentDescendant(_pendingMissingSwiftUIScreenWarningHost, viewController)) {
+        MPCancelMissingSwiftUIScreenWarningLocked(self);
+    }
     if (s) {
         for (NSInteger i = (NSInteger)s->_presentedClaims.count - 1; i >= 0; i--) {
             UIViewController *owner = s->_presentedClaims[(NSUInteger)i]->_controller;
@@ -4390,7 +4449,11 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
     BOOL shouldReevaluate = wasTrackedActive || wasPresentedClaim || activeController == nil || hasPendingWrapperForUncoveredHost;
     [_lock unlock];
 
-    if (!shouldReevaluate) return;
+    BOOL dismissedWrapperHost = !shouldReevaluate &&
+        !MPHasNoTrack(self, viewController) &&
+        (MPIsWrapperControllerClass(self, [viewController class]) ||
+         (viewController.isViewLoaded && viewController.view && MPIsWrapperViewClass(self, [viewController.view class])));
+    if (!shouldReevaluate && !dismissedWrapperHost) return;
     UIWindowScene *resolvedScene = scene ?: stateScene;
     UIWindow *resolvedWindow = presenterWindow ?: stateWindow;
     if (resolvedWindow && resolvedWindow.isHidden) {
@@ -4409,7 +4472,11 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
     UIViewController *windowRoot = resolvedWindow.rootViewController;
     UIViewController *rootHint = presenterWindow.rootViewController ?: windowRoot ?: presenter;
     if (!resolvedScene && !rootHint) return;
-    MPScheduleSettle(self, resolvedScene, rootHint);
+    if (shouldReevaluate) {
+        MPScheduleSettle(self, resolvedScene, rootHint);
+    } else if (dismissedWrapperHost) {
+        MPScheduleMissingSwiftUIScreenWarningEvaluation(self, resolvedScene, rootHint);
+    }
 }
 
 static BOOL MPWrapperRouteMatchesHost(__unsafe_unretained MPAutoScreenWrapperRouteRecord * _Nullable rec,
@@ -4649,6 +4716,374 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
     });
 }
 
+static BOOL MPIsSwiftUIHostingController(__unsafe_unretained UIViewController *vc) {
+    Class rootStop = [UIViewController class];
+    Class nsObjectClass = [NSObject class];
+    for (Class cur = [vc class]; cur && cur != rootStop && cur != nsObjectClass; cur = class_getSuperclass(cur)) {
+        NSString *described = [MPStateMachine_PRIVATE mp_className:cur reflected:NO];
+        NSString *reflected = [MPStateMachine_PRIVATE mp_className:cur reflected:YES];
+        if (MPHasHostingName(reflected) || MPHasHostingName(described)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL MPClaimMatchesHost(__unsafe_unretained MPAutoScreenClaimRecord * _Nullable rec,
+                               __unsafe_unretained UIViewController *host) {
+    if (!rec || rec->_name.length == 0) return NO;
+    UIViewController *owner = rec->_controller;
+    UIViewController *sup = rec->_suppressionController;
+    if (owner != nil && (owner == host ||
+                         MPIsSameOrParentDescendant(owner, host) ||
+                         MPIsSameOrParentDescendant(host, owner))) {
+        return YES;
+    }
+    if (sup != nil && (sup == host ||
+                       MPIsSameOrParentDescendant(sup, host) ||
+                       MPIsSameOrParentDescendant(host, sup))) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL MPHasMatchingSwiftUIClaimLocked(__unsafe_unretained MPAutoScreenTracker *t,
+                                            __unsafe_unretained MPAutoScreenSceneState * _Nullable s,
+                                            __unsafe_unretained UIViewController *host,
+                                            uintptr_t sceneKey) {
+    if (s) {
+        if (MPClaimMatchesHost(s->_activeClaim, host) ||
+            MPClaimMatchesHost(s->_committedClaim, host)) {
+            return YES;
+        }
+        for (NSUInteger i = 0, n = s->_presentedClaims.count; i < n; i++) {
+            MPAutoScreenClaimRecord *rec = s->_presentedClaims[i];
+            if (!rec->_isReleasedSheetSuppression && MPClaimMatchesHost(rec, host)) return YES;
+        }
+        for (NSUInteger i = 0, n = s->_suspendedClaims.count; i < n; i++) {
+            if (MPClaimMatchesHost(s->_suspendedClaims[i], host)) return YES;
+        }
+    }
+    for (NSUInteger i = 0, n = t->_pendingSwiftUIClaims.count; i < n; i++) {
+        MPAutoScreenPendingClaim *pending = t->_pendingSwiftUIClaims[i];
+        if (!pending->_tracksHostClaim ||
+            pending->_sceneKey != sceneKey ||
+            pending->_generation != t->_stateGeneration) {
+            continue;
+        }
+        UIViewController *pendingVC = pending->_controller;
+        if (!pendingVC) continue;
+        if (pendingVC == host ||
+            MPIsSameOrParentDescendant(pendingVC, host) ||
+            MPIsSameOrParentDescendant(host, pendingVC)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static UIViewController * _Nullable MPFindVisibleSwiftUIHostingController(__unsafe_unretained MPAutoScreenTracker *t,
+                                                                          __unsafe_unretained UIViewController *root,
+                                                                          BOOL followPresented,
+                                                                          NSInteger depth,
+                                                                          uintptr_t sceneKey) {
+    if (!root || depth >= 32) return nil;
+    if (followPresented) {
+        UIViewController *presented = root.presentedViewController;
+        if (presented && !presented.isBeingDismissed) {
+            UIViewController *nested = MPFindVisibleSwiftUIHostingController(t, presented, YES, depth + 1, sceneKey);
+            if (nested) return nested;
+            if (MPHasNoTrackOnVisiblePath(t, presented, 0, NULL) ||
+                MPIsOpaqueFullScreen(presented) ||
+                MPIsBlockingPresentation(t, presented)) {
+                return nil;
+            }
+            return MPFindVisibleSwiftUIHostingController(t, root, NO, depth + 1, sceneKey);
+        }
+    }
+    NSInteger kind = MPClassifyController(t, root);
+    if (kind == 1 || kind == 2 || kind == 3 || kind == 8) return nil;
+    if (MPIsSwiftUIHostingController(root)) {
+        UIViewController *fullChild = MPFullBoundsChild(root);
+        if (fullChild) {
+            UIViewController *nested = MPFindVisibleSwiftUIHostingController(t, fullChild, followPresented, depth + 1, sceneKey);
+            if (nested) return nested;
+            NSInteger childKind = MPClassifyController(t, fullChild);
+            if (childKind == 1 || childKind == 2 || childKind == 3 || childKind == 8) return nil;
+        }
+        return MPIsControllerVisible(root) ? root : nil;
+    }
+    if ([root isKindOfClass:[UINavigationController class]]) {
+        UIViewController *child = ((UINavigationController *)root).topViewController;
+        return (child && child != root) ? MPFindVisibleSwiftUIHostingController(t, child, followPresented, depth + 1, sceneKey) : nil;
+    }
+    if ([root isKindOfClass:[UITabBarController class]]) {
+        UIViewController *selected = ((UITabBarController *)root).selectedViewController;
+        return (selected && selected != root) ? MPFindVisibleSwiftUIHostingController(t, selected, followPresented, depth + 1, sceneKey) : nil;
+    }
+    if ([root isKindOfClass:[UISplitViewController class]]) {
+        UISplitViewController *split = (UISplitViewController *)root;
+        NSArray<UIViewController *> *vcs = split.viewControllers;
+        UIViewController *fallbackHost = nil;
+        for (NSUInteger i = vcs.count; i > 0; ) {
+            UIViewController *child = vcs[--i];
+            if (child != root && MPIsControllerVisible(child) && !MPHasNoTrack(t, child)) {
+                UIViewController *nested = MPFindVisibleSwiftUIHostingController(t, child, followPresented, depth + 1, sceneKey);
+                if (nested) {
+                    [t->_lock lock];
+                    BOOL claimed = MPHasMatchingSwiftUIClaimLocked(t, MPFindStateLocked(t, sceneKey), nested, sceneKey);
+                    [t->_lock unlock];
+                    if (!claimed) return nested;
+                    if (!fallbackHost) fallbackHost = nested;
+                }
+            }
+        }
+        return fallbackHost;
+    }
+#if !TARGET_OS_TV
+    if ([root isKindOfClass:[UIPageViewController class]]) {
+        NSArray<UIViewController *> *pages = ((UIPageViewController *)root).viewControllers;
+        UIViewController *first = (pages.count == 1) ? pages.firstObject : nil;
+        return (first && first != root) ? MPFindVisibleSwiftUIHostingController(t, first, followPresented, depth + 1, sceneKey) : nil;
+    }
+#endif
+    UIViewController *fullChild = MPFullBoundsChild(root);
+    if (fullChild) {
+        return MPFindVisibleSwiftUIHostingController(t, fullChild, followPresented, depth + 1, sceneKey);
+    }
+    return nil;
+}
+
+static void MPScheduleMissingSwiftUIScreenWarning(__unsafe_unretained MPAutoScreenTracker *t,
+                                                  __unsafe_unretained UIViewController *hostingController,
+                                                  __unsafe_unretained UIViewController *root,
+                                                  __unsafe_unretained UIWindowScene * _Nullable scene,
+                                                  uintptr_t sceneKey) {
+    MParticle *mp = [MParticle sharedInstance];
+    if (!mp || mp.logLevel < MPILogLevelDebug || mp.logLevel == MPILogLevelNone) {
+        return;
+    }
+    [t->_lock lock];
+    if (t->_hasLoggedMissingSwiftUIScreenWarning || !t->_enabled) {
+        [t->_lock unlock];
+        return;
+    }
+    if (t->_hasPendingMissingSwiftUIScreenWarning &&
+        t->_pendingMissingSwiftUIScreenWarningHost == hostingController &&
+        t->_pendingMissingSwiftUIScreenWarningSceneKey == sceneKey) {
+        [t->_lock unlock];
+        return;
+    }
+    uint64_t gen = t->_stateGeneration;
+    if (++t->_missingSwiftUIScreenWarningSequence == 0) t->_missingSwiftUIScreenWarningSequence = 1;
+    uint64_t token = t->_missingSwiftUIScreenWarningSequence;
+    t->_hasPendingMissingSwiftUIScreenWarning = YES;
+    t->_pendingMissingSwiftUIScreenWarningSceneKey = sceneKey;
+    t->_pendingMissingSwiftUIScreenWarningHost = hostingController;
+    NSTimeInterval delay = sWrapperMissingRouteWarningDelayOverride >= 0.0
+        ? sWrapperMissingRouteWarningDelayOverride
+        : kMPWrapperMissingRouteWarningDelay;
+    [t->_lock unlock];
+
+    __weak MPAutoScreenTracker *weakSelf = t;
+    __weak UIViewController *weakHost = hostingController;
+    __weak UIViewController *weakRoot = root;
+    __weak UIWindowScene *weakScene = scene;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MPAutoScreenTracker *strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        [strongSelf->_lock lock];
+        BOOL stillCurrent = (strongSelf->_missingSwiftUIScreenWarningSequence == token &&
+                             strongSelf->_hasPendingMissingSwiftUIScreenWarning &&
+                             strongSelf->_stateGeneration == gen &&
+                             !strongSelf->_hasLoggedMissingSwiftUIScreenWarning &&
+                             strongSelf->_enabled);
+        if (stillCurrent) {
+            strongSelf->_hasPendingMissingSwiftUIScreenWarning = NO;
+            strongSelf->_pendingMissingSwiftUIScreenWarningSceneKey = 0;
+            strongSelf->_pendingMissingSwiftUIScreenWarningHost = nil;
+        }
+        [strongSelf->_lock unlock];
+
+        UIViewController *strongHost = weakHost;
+        UIViewController *strongRoot = weakRoot;
+        UIWindowScene *strongScene = weakScene;
+        if (!stillCurrent || !strongHost || !strongRoot) return;
+
+        if (!MPCanTrackNow(strongSelf)) return;
+        UIApplication *app = MPSharedApp();
+        BOOL sceneOk = strongScene
+            ? MPIsEligibleScene(strongScene)
+            : (MPConnectedWindowScenes(app).count == 0 && (!app || app.applicationState != UIApplicationStateBackground));
+        if (!sceneOk) return;
+        UIWindow *hostWindow = strongHost.viewIfLoaded.window;
+        if (!hostWindow || hostWindow.isHidden || !MPIsResolvedPrimaryWindow(hostWindow)) return;
+        if (strongScene && hostWindow.windowScene != strongScene) return;
+        if (MPControllerOrAncestorHasNoTrack(strongSelf, strongHost, nil)) return;
+        uintptr_t checkKey = MPSceneKey(strongScene ?: hostWindow.windowScene);
+        UIViewController *currentHostingController = MPFindVisibleSwiftUIHostingController(strongSelf, strongRoot, YES, 0, checkKey);
+        if (currentHostingController != strongHost) return;
+        UIViewController *currentWrapperHost = MPFindVisibleWrapperHost(strongSelf, strongRoot, YES, 0);
+        if (currentWrapperHost != nil && !MPIsControllerPresentedAbove(strongHost, currentWrapperHost)) return;
+        UIViewController *currentLeaf = MPResolveLeaf(strongSelf, strongRoot, YES, 0, NO);
+        BOOL currentHasTrackableLeaf = (currentLeaf != nil &&
+                                        !MPShouldSkip(strongSelf, currentLeaf) &&
+                                        MPScreenNameForVC(currentLeaf) != nil);
+        if (currentHasTrackableLeaf &&
+            !MPIsControllerPresentedAbove(strongHost, currentLeaf)) {
+            return;
+        }
+
+        MParticle *mp = [MParticle sharedInstance];
+        BOOL debugEnabled = (mp != nil && mp.logLevel >= MPILogLevelDebug && mp.logLevel != MPILogLevelNone);
+        if (!debugEnabled) return;
+
+        BOOL shouldLog = NO;
+        [strongSelf->_lock lock];
+        BOOL staleAfterChecks = (strongSelf->_missingSwiftUIScreenWarningSequence != token ||
+                                 strongSelf->_stateGeneration != gen ||
+                                 strongSelf->_hasLoggedMissingSwiftUIScreenWarning ||
+                                 !strongSelf->_enabled);
+        if (!staleAfterChecks) {
+            MPAutoScreenSceneState *s = MPFindStateLocked(strongSelf, checkKey);
+            BOOL hasMatchingWrapperRoute = (s && MPWrapperRouteMatchesHost(s->_wrapperRoute, strongHost)) ||
+                                           ([strongSelf->_pendingUnattachedWrapperRoutes objectForKey:strongHost] != nil);
+            BOOL hasMatchingClaim = MPHasMatchingSwiftUIClaimLocked(strongSelf, s, strongHost, checkKey);
+            if (!hasMatchingWrapperRoute && !hasMatchingClaim) {
+                strongSelf->_hasLoggedMissingSwiftUIScreenWarning = YES;
+                shouldLog = YES;
+            }
+        }
+        [strongSelf->_lock unlock];
+
+        if (shouldLog) {
+            MPILogDebug(@"%@", kMPSwiftUIMissingScreenWarning);
+        }
+    });
+}
+
+static void MPUpdateMissingSwiftUIScreenWarningForEvaluation(__unsafe_unretained MPAutoScreenTracker *t,
+                                                             __unsafe_unretained UIViewController *root,
+                                                             __unsafe_unretained UIViewController * _Nullable leaf,
+                                                             BOOL hasTrackableLeaf,
+                                                             __unsafe_unretained UIWindowScene * _Nullable resolvedScene,
+                                                             uintptr_t key) {
+    MParticle *mp = [MParticle sharedInstance];
+    BOOL debugEnabled = (mp != nil && mp.logLevel >= MPILogLevelDebug && mp.logLevel != MPILogLevelNone);
+    [t->_lock lock];
+    BOOL skip = (!debugEnabled || t->_hasLoggedMissingSwiftUIScreenWarning || !t->_enabled);
+    if (skip && t->_hasPendingMissingSwiftUIScreenWarning) {
+        MPCancelMissingSwiftUIScreenWarningLocked(t);
+    }
+    [t->_lock unlock];
+    if (skip) return;
+
+    UIViewController *hostingController = MPFindVisibleSwiftUIHostingController(t, root, YES, 0, key);
+    UIViewController *wrapperHost = MPFindVisibleWrapperHost(t, root, YES, 0);
+    if (wrapperHost != nil && (hostingController == nil || !MPIsControllerPresentedAbove(hostingController, wrapperHost))) {
+        [t->_lock lock];
+        if (t->_hasPendingMissingSwiftUIScreenWarning && t->_pendingMissingSwiftUIScreenWarningSceneKey == key) {
+            MPCancelMissingSwiftUIScreenWarningLocked(t);
+        }
+        [t->_lock unlock];
+        return;
+    }
+    if (hostingController == nil ||
+        (hasTrackableLeaf && leaf != nil &&
+         !MPIsControllerPresentedAbove(hostingController, leaf))) {
+        [t->_lock lock];
+        if (t->_hasPendingMissingSwiftUIScreenWarning && t->_pendingMissingSwiftUIScreenWarningSceneKey == key) {
+            MPCancelMissingSwiftUIScreenWarningLocked(t);
+        }
+        [t->_lock unlock];
+        return;
+    }
+    BOOL suppressed = NO;
+    [t->_lock lock];
+    MPAutoScreenSceneState *s = MPFindStateLocked(t, key);
+    BOOL hasMatchingWrapperRoute = (s && MPWrapperRouteMatchesHost(s->_wrapperRoute, hostingController)) ||
+                                   ([t->_pendingUnattachedWrapperRoutes objectForKey:hostingController] != nil);
+    BOOL hasMatchingClaim = MPHasMatchingSwiftUIClaimLocked(t, s, hostingController, key);
+    suppressed = hasMatchingWrapperRoute || hasMatchingClaim;
+    if (suppressed && t->_hasPendingMissingSwiftUIScreenWarning && t->_pendingMissingSwiftUIScreenWarningSceneKey == key) {
+        MPCancelMissingSwiftUIScreenWarningLocked(t);
+    }
+    [t->_lock unlock];
+    if (!suppressed) {
+        MPScheduleMissingSwiftUIScreenWarning(t, hostingController, root, resolvedScene, key);
+    }
+}
+
+static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained MPAutoScreenTracker *t,
+                                                            __unsafe_unretained UIWindowScene * _Nullable scene,
+                                                            __unsafe_unretained UIViewController * _Nullable rootHint) {
+    MParticle *mp = [MParticle sharedInstance];
+    BOOL debugEnabled = (mp != nil && mp.logLevel >= MPILogLevelDebug && mp.logLevel != MPILogLevelNone);
+    [t->_lock lock];
+    if (!debugEnabled || !t->_enabled || t->_hasLoggedMissingSwiftUIScreenWarning) {
+        if (t->_hasPendingMissingSwiftUIScreenWarning) {
+            MPCancelMissingSwiftUIScreenWarningLocked(t);
+        }
+        [t->_lock unlock];
+        return;
+    }
+    uint64_t gen = t->_stateGeneration;
+    [t->_lock unlock];
+
+    __weak MPAutoScreenTracker *weakSelf = t;
+    __weak UIWindowScene *weakScene = scene;
+    __weak UIViewController *weakHint = rootHint;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MPAutoScreenTracker *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        MParticle *currentMP = [MParticle sharedInstance];
+        BOOL currentDebugEnabled = (currentMP != nil && currentMP.logLevel >= MPILogLevelDebug && currentMP.logLevel != MPILogLevelNone);
+        [strongSelf->_lock lock];
+        BOOL sameGen = (currentDebugEnabled &&
+                        strongSelf->_stateGeneration == gen &&
+                        strongSelf->_enabled &&
+                        !strongSelf->_hasLoggedMissingSwiftUIScreenWarning);
+        if (!currentDebugEnabled && strongSelf->_hasPendingMissingSwiftUIScreenWarning) {
+            MPCancelMissingSwiftUIScreenWarningLocked(strongSelf);
+        }
+        [strongSelf->_lock unlock];
+        if (!sameGen || !MPCanTrackNow(strongSelf)) return;
+
+        UIWindowScene *strongScene = weakScene;
+        UIViewController *strongHint = weakHint;
+        UIApplication *app = MPSharedApp();
+        BOOL sceneOk = strongScene
+            ? MPIsEligibleScene(strongScene)
+            : (MPConnectedWindowScenes(app).count == 0 && (!app || app.applicationState != UIApplicationStateBackground));
+        if (!sceneOk) return;
+
+        UIViewController *resolvedRoot = nil;
+        if (strongScene) {
+            NSArray<UIWindow *> *sceneWindows = strongScene.windows;
+            UIWindow *hintWindow = strongHint.viewIfLoaded.window;
+            if (hintWindow && !MPWindowsContain(sceneWindows, hintWindow) &&
+                !hintWindow.isHidden && hintWindow.windowLevel == UIWindowLevelNormal &&
+                hintWindow.windowScene == strongScene) {
+                resolvedRoot = hintWindow.rootViewController ?: strongHint;
+            } else {
+                resolvedRoot = MPPrimaryWindow(sceneWindows).rootViewController;
+            }
+        } else {
+            NSArray<UIWindow *> *legacy = MPLegacyWindows(app);
+            UIWindow *hintWindow = strongHint.viewIfLoaded.window;
+            resolvedRoot = (legacy && hintWindow && MPWindowsContain(legacy, hintWindow))
+                ? MPPrimaryWindow(legacy).rootViewController : strongHint;
+        }
+        if (!resolvedRoot) return;
+        UIViewController *leaf = MPResolveLeaf(strongSelf, resolvedRoot, YES, 0, NO);
+        BOOL hasTrackableLeaf = (leaf != nil && !MPShouldSkip(strongSelf, leaf) && MPScreenNameForVC(leaf) != nil);
+        MPUpdateMissingSwiftUIScreenWarningForEvaluation(
+            strongSelf, resolvedRoot, hasTrackableLeaf ? leaf : nil, hasTrackableLeaf, strongScene, MPSceneKey(strongScene)
+        );
+    });
+}
+
 - (void)evaluateVisibleScreenNowWithRoot:(UIViewController *)root scene:(nullable UIWindowScene *)scene {
     if (!MPCanTrackNow(self) || (scene && !MPIsEligibleScene(scene))) return;
     UIViewController *leaf = MPResolveLeaf(self, root, YES, 0, NO);
@@ -4720,6 +5155,7 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
             [_lock unlock];
         }
         MPUpdateMissingRouteWarningForNonEmittedEvaluation(self, root, resolvedScene, key);
+        MPUpdateMissingSwiftUIScreenWarningForEvaluation(self, root, nil, NO, resolvedScene, key);
         return;
     }
     if (hasTrackableLeaf) {
@@ -5148,6 +5584,7 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
                 }
                 [_lock unlock];
                 MPUpdateMissingRouteWarningForNonEmittedEvaluation(self, root, resolvedScene, key);
+                MPUpdateMissingSwiftUIScreenWarningForEvaluation(self, root, leaf, hasTrackableLeaf, resolvedScene, key);
                 return;
             }
             if (++_emissionSequence == 0) _emissionSequence = 1;
@@ -5176,6 +5613,9 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
             }
             s->_committedClaim = nil;
             _hasLoggedInitialScreenInSession = YES;
+            if (_hasPendingMissingSwiftUIScreenWarning && _pendingMissingSwiftUIScreenWarningSceneKey == key) {
+                MPCancelMissingSwiftUIScreenWarningLocked(self);
+            }
             uint64_t prevActivityOrder = 0;
             uint64_t activityOrder = MPBeginPendingAutoEmissionLocked(self, s, emitId, evalGen, &prevActivityOrder);
             void (^emitWrapper)(NSString *, NSDictionary<NSString *, id> *, UIViewController * _Nullable, UIWindowScene * _Nullable, void (^)(BOOL)) = _emitWrapperScreen;
@@ -5244,6 +5684,9 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
                     !topOptedOut) {
                     MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
                 }
+                if (_hasPendingMissingSwiftUIScreenWarning && _pendingMissingSwiftUIScreenWarningSceneKey == key) {
+                    MPCancelMissingSwiftUIScreenWarningLocked(self);
+                }
                 [_lock unlock];
                 return;
             }
@@ -5276,6 +5719,9 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
             if (!reemit) {
                 if (claim->_name.length > 0 && !pendingClaimOwnerOptedOut) {
                     MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
+                }
+                if (_hasPendingMissingSwiftUIScreenWarning && _pendingMissingSwiftUIScreenWarningSceneKey == key) {
+                    MPCancelMissingSwiftUIScreenWarningLocked(self);
                 }
                 [_lock unlock];
                 return;
@@ -5320,6 +5766,7 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
                     MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
                 }
                 [_lock unlock];
+                MPUpdateMissingSwiftUIScreenWarningForEvaluation(self, root, leaf, hasTrackableLeaf, resolvedScene, key);
                 return;
             }
             for (NSUInteger i = 0, n = s->_presentedClaims.count; i < n; i++) {
@@ -5392,6 +5839,9 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
     }
     if (!shouldEmit) {
         if (leafCoveredByBlockingModal) {
+            if (_hasPendingMissingSwiftUIScreenWarning && _pendingMissingSwiftUIScreenWarningSceneKey == key) {
+                MPCancelMissingSwiftUIScreenWarningLocked(self);
+            }
             [_lock unlock];
             return;
         }
@@ -5405,6 +5855,7 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
               [s->_activeScreenName isEqualToString:s->_wrapperRoute->_name]))) {
             MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
             [_lock unlock];
+            MPUpdateMissingSwiftUIScreenWarningForEvaluation(self, root, leaf, hasTrackableLeaf, resolvedScene, key);
             return;
         }
         if (leafSuspendsCommittedClaim && s->_committedClaim == snapshotCommittedClaim) {
@@ -5455,6 +5906,15 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
     if (!MPCanTrackNow(self)) {
         MPRollbackEmission(self, key, emitId, evalGen, previousHasLogged, activityOrder, prevActivityOrder, leaf, presentedLeafBackups, rollbackClaim, rollbackPresentedClaim, rollbackSuspendedClaim, prevSuspendedSuppression, prevSuspendedDeferredFlag);
         return;
+    }
+    if (isSwiftUIClaimReemit) {
+        [_lock lock];
+        if (_hasPendingMissingSwiftUIScreenWarning && _pendingMissingSwiftUIScreenWarningSceneKey == key) {
+            MPCancelMissingSwiftUIScreenWarningLocked(self);
+        }
+        [_lock unlock];
+    } else {
+        MPUpdateMissingSwiftUIScreenWarningForEvaluation(self, root, leaf, hasTrackableLeaf, resolvedScene, key);
     }
     NSDictionary<NSString *, id> *attrs = isSwiftUIClaimReemit
         ? (emitAttributes ?: @{})
@@ -5551,6 +6011,9 @@ static void MPSettleRemainingActiveScene(__unsafe_unretained MPAutoScreenTracker
     if (_hasPendingMissingRouteWarning && _pendingMissingRouteWarningSceneKey == sceneKey) {
         MPCancelMissingRouteWarningLocked(self);
     }
+    if (_hasPendingMissingSwiftUIScreenWarning && _pendingMissingSwiftUIScreenWarningSceneKey == sceneKey) {
+        MPCancelMissingSwiftUIScreenWarningLocked(self);
+    }
     [_lock unlock];
     MPSettleRemainingActiveScene(self, scene);
 }
@@ -5561,6 +6024,9 @@ static void MPSettleRemainingActiveScene(__unsafe_unretained MPAutoScreenTracker
     uintptr_t key = MPSceneKey(scene);
 
     [_lock lock];
+    if (_hasPendingMissingSwiftUIScreenWarning && _pendingMissingSwiftUIScreenWarningSceneKey == key) {
+        MPCancelMissingSwiftUIScreenWarningLocked(self);
+    }
     MPAutoScreenSceneState *prev = nil;
     for (MPAutoScreenSceneState *cur = _headState; cur; prev = cur, cur = cur->_next) {
         if (cur->_key == key) {

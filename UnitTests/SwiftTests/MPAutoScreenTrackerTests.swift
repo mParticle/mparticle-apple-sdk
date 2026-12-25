@@ -9005,4 +9005,284 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(wrapperEmitted, ["/wrapper-modal", "/wrapper-modal"])
     }
     #endif
+
+    #if canImport(SwiftUI)
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testSwiftUIHostingControllerWithoutClaimLogsSingleDebugWarningAfterDelayAndResetsPerSession() {
+        let tracker = MPAutoScreenTracker()
+        let host = UIHostingController(rootView: AnyView(Text("Home")))
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let previousDelay = MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = previousDelay
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = 0.08
+        var debugWarnings: [String] = []
+        MParticle.sharedInstance().logLevel = .warning
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains(".mpScreen") {
+                debugWarnings.append(message)
+            }
+        }
+
+        tracker.configureCallbacks(isOptedOut: { false }, isManualLatched: { false })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        let warningLevelWait = expectation(description: "verify warning log level suppresses debug warning without latching")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            warningLevelWait.fulfill()
+        }
+        wait(for: [warningLevelWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        MParticle.sharedInstance().logLevel = .debug
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        let earlyWait = expectation(description: "verify warning waits for grace period")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            earlyWait.fulfill()
+        }
+        wait(for: [earlyWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        let firstWait = expectation(description: "wait for missing mpScreen debug warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            firstWait.fulfill()
+        }
+        wait(for: [firstWait], timeout: 2.0)
+
+        XCTAssertEqual(debugWarnings.count, 1)
+        XCTAssertTrue(debugWarnings.first?.contains(".mpScreen") == true)
+
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        let secondWait = expectation(description: "verify no duplicate SwiftUI warning in same session")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            secondWait.fulfill()
+        }
+        wait(for: [secondWait], timeout: 2.0)
+        XCTAssertEqual(debugWarnings.count, 1)
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        let resetWait = expectation(description: "wait for SwiftUI warning in new session")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            resetWait.fulfill()
+        }
+        wait(for: [resetWait], timeout: 2.0)
+        XCTAssertEqual(debugWarnings.count, 2)
+
+        tracker.resetAllState()
+        tracker.setEnabled(true, installSwizzles: false)
+        let namedHost = UIHostingController(rootView: SampleSwiftUIRootView())
+        let namedWindow = makeTestWindow(rootViewController: namedHost)
+        defer { teardownWindow(namedWindow) }
+        tracker.evaluateVisibleScreenNow(root: namedHost, scene: namedWindow.windowScene)
+        let namedWait = expectation(description: "verify named hosting controller without claim logs no SwiftUI warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            namedWait.fulfill()
+        }
+        wait(for: [namedWait], timeout: 2.0)
+        XCTAssertEqual(debugWarnings.count, 2)
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testSwiftUIHostingControllerMissingScreenWarningSuppressedByFlagClaimNoTrackManualLatchAndNavigation() {
+        let tracker = MPAutoScreenTracker()
+        let host = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = UINavigationController(rootViewController: host)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        let previousDelay = MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = previousDelay
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = 0.05
+        var debugWarnings: [String] = []
+        var manualLatched = false
+        MParticle.sharedInstance().logLevel = .debug
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains(".mpScreen") {
+                debugWarnings.append(message)
+            }
+        }
+
+        tracker.configureCallbacks(isOptedOut: { false }, isManualLatched: { manualLatched })
+
+        tracker.setEnabled(false, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        let disabledWait = expectation(description: "verify disabled flag suppresses SwiftUI warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            disabledWait.fulfill()
+        }
+        wait(for: [disabledWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        tracker.setEnabled(true, installSwizzles: false)
+        let committedToken = tracker.claimSwiftUIScreen(name: "Home", controller: host, scene: window.windowScene)
+        tracker.commitSwiftUIScreenClaim(token: committedToken, controller: host, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        let activeClaimWait = expectation(description: "verify committed claim suppresses SwiftUI warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            activeClaimWait.fulfill()
+        }
+        wait(for: [activeClaimWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        tracker.resetAllState()
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        tracker.claimSwiftUIScreen(name: "Home", controller: host, scene: window.windowScene)
+        let lateClaimWait = expectation(description: "verify claim arriving before delay cancels SwiftUI warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            lateClaimWait.fulfill()
+        }
+        wait(for: [lateClaimWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        tracker.resetAllState()
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        tracker.setNoTrack(true, for: host)
+        let noTrackWait = expectation(description: "verify noTrack suppresses SwiftUI warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            noTrackWait.fulfill()
+        }
+        wait(for: [noTrackWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        tracker.setNoTrack(false, for: host)
+        tracker.resetAllState()
+        manualLatched = false
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        manualLatched = true
+        let latchWait = expectation(description: "verify manual latch suppresses SwiftUI warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            latchWait.fulfill()
+        }
+        wait(for: [latchWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        manualLatched = false
+        tracker.resetAllState()
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        let detail = SamplePartnerDetailViewController()
+        nav.pushViewController(detail, animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        let navWait = expectation(description: "verify navigating away before delay cancels SwiftUI warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            navWait.fulfill()
+        }
+        wait(for: [navWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        nav.popViewController(animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.resetAllState()
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        let controlWait = expectation(description: "verify unclaimed host in navigation controller logs warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            controlWait.fulfill()
+        }
+        wait(for: [controlWait], timeout: 2.0)
+        XCTAssertEqual(debugWarnings.count, 1)
+    }
+    #endif
+
+    func testNativeViewControllerDoesNotTriggerSwiftUIMissingScreenWarning() {
+        let tracker = MPAutoScreenTracker()
+        let native = SamplePartnerHomeViewController()
+        let window = makeTestWindow(rootViewController: native)
+        defer { teardownWindow(window) }
+
+        let previousDelay = MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = previousDelay
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = 0.05
+        var debugWarnings: [String] = []
+        MParticle.sharedInstance().logLevel = .debug
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains(".mpScreen") || message.contains("no wrapper route has been reported") {
+                debugWarnings.append(message)
+            }
+        }
+
+        tracker.configureCallbacks(isOptedOut: { false }, isManualLatched: { false })
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: native, scene: window.windowScene)
+
+        let waitExpectation = expectation(description: "verify native controller does not trigger missing helper warnings")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            waitExpectation.fulfill()
+        }
+        wait(for: [waitExpectation], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+    }
+
+    func testWrapperHostLogsWrapperWarningWithoutSwiftUIMissingScreenWarning() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let previousDelay = MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = previousDelay
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = 0.05
+        var wrapperWarnings: [String] = []
+        var swiftUIWarnings: [String] = []
+        MParticle.sharedInstance().logLevel = .debug
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains("no wrapper route has been reported") {
+                wrapperWarnings.append(message)
+            }
+            if message.contains(".mpScreen") {
+                swiftUIWarnings.append(message)
+            }
+        }
+
+        tracker.configureCallbacks(isOptedOut: { false }, isManualLatched: { false })
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+
+        let waitExpectation = expectation(description: "verify wrapper host logs only wrapper warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            waitExpectation.fulfill()
+        }
+        wait(for: [waitExpectation], timeout: 2.0)
+        XCTAssertEqual(wrapperWarnings.count, 1)
+        XCTAssertTrue(swiftUIWarnings.isEmpty)
+    }
 }
