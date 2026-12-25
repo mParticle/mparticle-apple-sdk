@@ -338,7 +338,10 @@ static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenVi
                     onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent
                    routeKey:(NSString * _Nullable)routeKey {
     NSDictionary<NSString *, NSString *> *attributesSnapshot = [attributes copy];
-    NSString *routeKeySnapshot = [routeKey isKindOfClass:[NSString class]] && routeKey.length > 0 ? [routeKey copy] : nil;
+    NSString *routeKeySnapshot = ([routeKey isKindOfClass:[NSString class]] &&
+        [routeKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0)
+        ? [routeKey copy]
+        : nil;
     [self logRoktApiDiagnostic:@"SELECT_PLACEMENTS"];
     MPILogDebug(@"MPRokt selectPlacements (full) called - identifier: %@, attributes count: %lu, embeddedViews count: %lu, config: %@, onEvent: %@",
                 identifier,
@@ -374,7 +377,7 @@ static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenVi
         [queueParameters addParameter:config];
         [queueParameters addParameter:onEvent];
         [queueParameters addParameter:placementOptions];
-        BOOL attachRouteKey = (sameGeneration && routeKeySnapshot.length > 0 && callerScreenViewId.length == 0);
+        BOOL attachRouteKey = (sameGeneration && routeKeySnapshot.length > 0 && !MPRoktHasValidCallerScreenViewId(callerScreenViewId));
         if (effectiveScreenViewId != nil || attachRouteKey) {
             queueParameters.scopedScreenViewId = effectiveScreenViewId;
             queueParameters.scopedScreenViewIdGeneration = @(capturedGeneration);

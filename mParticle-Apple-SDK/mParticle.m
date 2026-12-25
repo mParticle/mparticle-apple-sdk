@@ -1216,22 +1216,21 @@ typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
         MPILogDebug(@"Ignoring wrapper route report: must be called on the main thread.");
         return;
     }
-    if (![hostController isKindOfClass:[UIViewController class]]) {
-        MPILogDebug(@"Ignoring wrapper route report: hostController is required.");
-        return;
-    }
-    if (self.isRetiring || ![screenName isKindOfClass:[NSString class]] || screenName.length == 0) {
+    if (self.isRetiring) {
         return;
     }
     MPStateMachine_PRIVATE *reportingStateMachine = (MPStateMachine_PRIVATE *)self.stateMachine;
-    if (reportingStateMachine == nil || reportingStateMachine.optOut) {
+    if (reportingStateMachine == nil) {
         return;
     }
+    UIWindowScene *scene = [hostController isKindOfClass:[UIViewController class]]
+        ? hostController.viewIfLoaded.window.windowScene
+        : nil;
     [[MPAutoScreenTracker shared] reportWrapperRouteWithName:screenName
                                                     routeKey:routeKey
                                                   attributes:attributes
                                                   controller:hostController
-                                                       scene:hostController.viewIfLoaded.window.windowScene
+                                                       scene:scene
                                                 stateMachine:reportingStateMachine];
 }
 

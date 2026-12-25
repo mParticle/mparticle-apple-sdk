@@ -20,6 +20,24 @@
 - (nullable NSDictionary *)launchConfigurationForKitCode:(nonnull NSNumber *)kitCode;
 @end
 
+@interface MParticle (MPRoktTests)
+- (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
+                                attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                                controller:(nullable UIViewController *)controller
+                                     scene:(nullable UIWindowScene *)scene
+                                completion:(nullable void (^)(BOOL))completion;
+@end
+
+@interface MPRoktModalHostViewController : UIViewController
+@property (nonatomic, strong, nullable) UIViewController *stubbedPresentedController;
+@end
+
+@implementation MPRoktModalHostViewController
+- (UIViewController *)presentedViewController {
+    return self.stubbedPresentedController ?: [super presentedViewController];
+}
+@end
+
 // Rokt kit identifier for testing
 static NSNumber * const kTestRoktKitId = @181;
 
@@ -2056,17 +2074,194 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
         }
         XCTAssertNil(capturedRouteKey);
 
-        // When AutoLogPageView is off, routeKey resolution returns nil so native resolves as today.
         [tracker setEnabled:NO installSwizzles:NO];
-        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:instance.stateMachine]);
+        MPWrapperRouteScreenViewIdStatus status = MPWrapperRouteScreenViewIdStatusResolved;
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusFallbackAllowed);
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/unknown" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusFallbackAllowed);
         [tracker setEnabled:YES installSwizzles:NO];
 
-        // Opt-out suppresses routeKey resolution.
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/unknown" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusUnknownRouteKey);
+
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusFallbackAllowed);
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"   " stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusFallbackAllowed);
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:nil stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusFallbackAllowed);
+
+        firstPlacementScreenViewId = nil;
+        capturedRouteKey = nil;
+        selectRouteIMP(self.rokt, selectWithRouteSelector, @"RoktLayout", @{@"screen_view_id": @"sv-caller-explicit"}, nil, nil, nil, @"/unknown");
+        XCTAssertEqualObjects(firstPlacementScreenViewId, @"sv-caller-explicit");
+        XCTAssertNil(capturedRouteKey);
+
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/optout-live", @{@"sku": @"8"}, hostController);
+        [self mp_drainSDKWork];
+        XCTAssertNotNil([tracker screenViewIdForWrapperRouteKey:@"/product/optout-live" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
         instance.stateMachine.optOut = YES;
-        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/1" stateMachine:instance.stateMachine]);
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/optout-live" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusOptedOut);
         instance.stateMachine.optOut = NO;
+
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-no-track", @{@"sku": @"9"}, hostController);
+        [self mp_drainSDKWork];
+        XCTAssertNotNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-no-track" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+        [tracker setNoTrack:YES forController:hostController];
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-no-track", @{@"sku": @"10"}, hostController);
+        [tracker setNoTrack:NO forController:hostController];
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-no-track" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusUnknownRouteKey);
+
+        reportIMP(instance, reportSelector, @"/product/live-x", @"/product/live-x", nil, hostController);
+        [self mp_drainSDKWork];
+        NSString *visibleId = [tracker screenViewIdForWrapperRouteKey:@"/product/live-x" stateMachine:instance.stateMachine status:&status];
+        XCTAssertNotNil(visibleId);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+        reportIMP(instance, reportSelector, @"/product/live-y", @"/product/live-y", nil, hostController);
+        [self mp_drainSDKWork];
+        UIViewController *unattachedHost = [[UIViewController alloc] init];
+        reportIMP(instance, reportSelector, @"/product/unattached", @"/product/live-x", nil, unattachedHost);
+        XCTAssertEqualObjects([tracker screenViewIdForWrapperRouteKey:@"/product/live-x" stateMachine:instance.stateMachine status:&status],
+                              visibleId);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-blank", @{@"sku": @"11"}, hostController);
+        [self mp_drainSDKWork];
+        XCTAssertNotNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-blank" stateMachine:instance.stateMachine]);
+        reportIMP(instance, reportSelector, @"", @"/product/drop-blank", @{@"sku": @"12"}, hostController);
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-blank" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusUnknownRouteKey);
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-blank", @{@"sku": @"11"}, hostController);
+        [self mp_drainSDKWork];
+        XCTAssertNotNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-blank" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-optout", @{@"sku": @"13"}, hostController);
+        [self mp_drainSDKWork];
+        XCTAssertNotNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-optout" stateMachine:instance.stateMachine]);
+        instance.stateMachine.optOut = YES;
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-optout", @{@"sku": @"14"}, hostController);
+        instance.stateMachine.optOut = NO;
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-optout" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusUnknownRouteKey);
+
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-manual", @{@"sku": @"15"}, hostController);
+        [self mp_drainSDKWork];
+        XCTAssertNotNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-manual" stateMachine:instance.stateMachine]);
+        __block BOOL manualLatched = YES;
+        [tracker configureCallbacksWithIsOptedOut:nil
+                                  isManualLatched:^BOOL { return manualLatched; }
+                                             emit:nil];
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/drop-manual", @{@"sku": @"16"}, hostController);
+        manualLatched = NO;
+        [tracker resetManualLatchedProvider];
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/product/drop-manual" stateMachine:instance.stateMachine status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusUnknownRouteKey);
     } @finally {
         MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        [tracker resetManualLatchedProvider];
+        [tracker setEnabled:wasEnabled installSwizzles:NO];
+        [tracker resetAllState];
+        [instance.stateMachine clearScreenViewIds];
+        instance.stateMachine.optOut = wasOptOut;
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
+}
+
+- (void)testReReportingEmittedWrapperRouteUnderModalPreservesIdAndDoesNotReemit {
+    MParticle *instance = [MParticle sharedInstance];
+    SEL reportSelector = NSSelectorFromString(@"mp_reportWrapperRoute:routeKey:attributes:hostController:");
+    typedef void (*WrapperRouteIMP)(id, SEL, NSString * _Nullable, NSString * _Nullable, NSDictionary<NSString *, id> * _Nullable, UIViewController * _Nullable);
+    WrapperRouteIMP reportIMP = (WrapperRouteIMP)[instance methodForSelector:reportSelector];
+
+    MPAutoScreenTracker *tracker = [MPAutoScreenTracker shared];
+    BOOL wasEnabled = tracker.isEnabled;
+    BOOL wasOptOut = instance.stateMachine.optOut;
+    BOOL (^previousSceneOverride)(UIWindowScene *) = MPAutoScreenTracker.isWindowSceneEligibleOverride;
+    MPAutoScreenTracker.isWindowSceneEligibleOverride = ^BOOL(UIWindowScene *scene) { return YES; };
+    instance.stateMachine.optOut = NO;
+    [instance.stateMachine clearScreenViewIds];
+    [tracker resetAllState];
+    [tracker configureWrapperEmitCallback:nil];
+    [tracker attachStateMachine:instance.stateMachine];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    MPRoktModalHostViewController *hostController = [[MPRoktModalHostViewController alloc] init];
+    UIApplication *app = [MPApplication_PRIVATE sharedUIApplication];
+    UIWindowScene *activeScene = app ? [MPAutoScreenTracker eligibleWindowSceneInApplication:app] : nil;
+    UIWindow *window = activeScene
+        ? [[UIWindow alloc] initWithWindowScene:activeScene]
+        : [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.frame = activeScene ? activeScene.coordinateSpace.bounds : CGRectMake(0, 0, 320, 480);
+    window.rootViewController = hostController;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    self.mockInstance = OCMPartialMock(instance);
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+    NSMutableArray<NSString *> *emittedIds = [NSMutableArray array];
+    OCMStub([(MParticle *)self.mockInstance mp_logWrapperScreen:[OCMArg any]
+                                                     attributes:[OCMArg any]
+                                                     controller:[OCMArg any]
+                                                          scene:[OCMArg any]
+                                                     completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained void (^completion)(BOOL) = nil;
+        [invocation getArgument:&completion atIndex:6];
+        NSString *mintedId = [@"sv-modal-" stringByAppendingString:@(emittedIds.count + 1).stringValue];
+        [emittedIds addObject:mintedId];
+        if (completion) {
+            completion(YES);
+        }
+        __unsafe_unretained NSString *returnId = mintedId;
+        [invocation setReturnValue:&returnId];
+    });
+
+    @try {
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/modal-keep", @{@"sku": @"1"}, hostController);
+        [self mp_drainSDKWork];
+
+        MPWrapperRouteScreenViewIdStatus status = MPWrapperRouteScreenViewIdStatusUnknownRouteKey;
+        NSString *initialId = [tracker screenViewIdForWrapperRouteKey:@"/product/modal-keep"
+                                                         stateMachine:instance.stateMachine
+                                                               status:&status];
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+        XCTAssertEqualObjects(initialId, @"sv-modal-1");
+        XCTAssertEqual(emittedIds.count, 1u);
+
+        UIViewController *modal = [[UIViewController alloc] init];
+        modal.modalPresentationStyle = UIModalPresentationFullScreen;
+        hostController.stubbedPresentedController = modal;
+
+        reportIMP(instance, reportSelector, @"/product/:id", @"/product/modal-keep", @{@"sku": @"1"}, hostController);
+        [self mp_drainSDKWork];
+
+        NSString *coveredId = [tracker screenViewIdForWrapperRouteKey:@"/product/modal-keep"
+                                                         stateMachine:instance.stateMachine
+                                                               status:&status];
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+        XCTAssertEqualObjects(coveredId, initialId);
+        XCTAssertEqual(emittedIds.count, 1u);
+
+        hostController.stubbedPresentedController = nil;
+        [tracker evaluateVisibleScreenNowWithRoot:hostController scene:activeScene];
+        [self mp_drainSDKWork];
+
+        NSString *afterDismissId = [tracker screenViewIdForWrapperRouteKey:@"/product/modal-keep"
+                                                              stateMachine:instance.stateMachine
+                                                                    status:&status];
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+        XCTAssertEqualObjects(afterDismissId, initialId);
+        XCTAssertEqual(emittedIds.count, 1u);
+    } @finally {
+        hostController.stubbedPresentedController = nil;
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        [tracker resetManualLatchedProvider];
         [tracker setEnabled:wasEnabled installSwizzles:NO];
         [tracker resetAllState];
         [instance.stateMachine clearScreenViewIds];

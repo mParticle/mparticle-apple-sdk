@@ -6171,11 +6171,12 @@ static atomic_bool gKitsInitializedBlockReturned;
 
         uint64_t generation = [stateMachine screenViewIdGeneration];
 
-        // Phase 1: reported route overrides native ID, unreported/nil route falls back to native ID,
+        // Phase 1: with AutoLogPageView on (no manual latch, not opted out), reported route overrides
+        // native ID, unknown route omits screen_view_id, nil/blank route falls back to native ID,
         // and stale generation drops both route and native IDs.
         gCapturedScopedScreenViewIds = [NSMutableArray array];
         XCTestExpectation *phase1Done = [self expectationWithDescription:@"phase 1 placement calls reach kit"];
-        phase1Done.expectedFulfillmentCount = 4;
+        phase1Done.expectedFulfillmentCount = 5;
         gOnScopedPlacementInvoked = ^{
             [phase1Done fulfill];
         };
@@ -6197,6 +6198,11 @@ static atomic_bool gKitsInitializedBlockReturned;
                             userInfo:nil];
         [kitContainer forwardSDKCall:placementSel
                                event:nil
+                          parameters:makeParams(@"route-blank", @"sv-native-blank", generation, @101, @"")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
                           parameters:makeParams(@"route-stale-gen", @"sv-native-stale-gen", generation + 1, @101, @"/product/1")
                          messageType:MPMessageTypeEvent
                             userInfo:nil];
@@ -6204,7 +6210,43 @@ static atomic_bool gKitsInitializedBlockReturned;
         [self waitForExpectations:@[phase1Done] timeout:5.0];
         gOnScopedPlacementInvoked = nil;
         XCTAssertEqualObjects(gCapturedScopedScreenViewIds,
-                              (@[routeScreenViewId, @"sv-native-unreported", @"sv-native-none", [NSNull null]]));
+                              (@[routeScreenViewId, [NSNull null], @"sv-native-none", @"sv-native-blank", [NSNull null]]));
+
+        [tracker setEnabled:NO installSwizzles:NO];
+        gCapturedScopedScreenViewIds = [NSMutableArray array];
+        XCTestExpectation *phase1bDone = [self expectationWithDescription:@"phase 1b auto-off placement reaches kit"];
+        gOnScopedPlacementInvoked = ^{
+            [phase1bDone fulfill];
+        };
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-flag-off", @"sv-native-flag-off", generation, @101, @"/product/unreported")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        [self waitForExpectations:@[phase1bDone] timeout:5.0];
+        gOnScopedPlacementInvoked = nil;
+        XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[@"sv-native-flag-off"]));
+        [tracker setEnabled:YES installSwizzles:NO];
+
+        __block BOOL simulateManualLatch = YES;
+        [tracker configureCallbacksWithIsOptedOut:nil
+                                  isManualLatched:^BOOL { return simulateManualLatch; }
+                                             emit:nil];
+        gCapturedScopedScreenViewIds = [NSMutableArray array];
+        XCTestExpectation *phase1cDone = [self expectationWithDescription:@"phase 1c manual-latch placement reaches kit"];
+        gOnScopedPlacementInvoked = ^{
+            [phase1cDone fulfill];
+        };
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"route-manual", @"sv-manual-page", generation, @101, @"/product/unreported")
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        [self waitForExpectations:@[phase1cDone] timeout:5.0];
+        gOnScopedPlacementInvoked = nil;
+        XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[@"sv-manual-page"]));
+        simulateManualLatch = NO;
+        [tracker resetManualLatchedProvider];
 
         // Phase 2: user mismatch drops both route and native IDs.
         [currentUser setUserId:@202];
@@ -6247,6 +6289,7 @@ static atomic_bool gKitsInitializedBlockReturned;
     } @finally {
         gOnScopedPlacementInvoked = nil;
         MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        [tracker resetManualLatchedProvider];
         [tracker setEnabled:wasEnabled installSwizzles:NO];
         [tracker resetAllState];
         [stateMachine clearScreenViewIds];

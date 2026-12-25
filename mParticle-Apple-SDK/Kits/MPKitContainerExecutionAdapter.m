@@ -2350,10 +2350,15 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
             if (!scopedChecksValid) {
                 scopedScreenViewId = nil;
             } else if (wrapperRouteKey.length > 0) {
+                MPWrapperRouteScreenViewIdStatus routeStatus = MPWrapperRouteScreenViewIdStatusFallbackAllowed;
                 NSString *routeScreenViewId = [[MPAutoScreenTracker shared] screenViewIdForWrapperRouteKey:wrapperRouteKey
-                                                                                              stateMachine:(MPStateMachine_PRIVATE *)stateMachine];
-                if (routeScreenViewId.length > 0) {
+                                                                                              stateMachine:(MPStateMachine_PRIVATE *)stateMachine
+                                                                                                    status:&routeStatus];
+                if (routeStatus == MPWrapperRouteScreenViewIdStatusResolved && routeScreenViewId.length > 0) {
                     scopedScreenViewId = routeScreenViewId;
+                } else if (routeStatus == MPWrapperRouteScreenViewIdStatusUnknownRouteKey ||
+                           routeStatus == MPWrapperRouteScreenViewIdStatusOptedOut) {
+                    scopedScreenViewId = nil;
                 }
             }
             if (stateMachine != nil &&

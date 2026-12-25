@@ -5,6 +5,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSInteger, MPWrapperRouteScreenViewIdStatus) {
+    MPWrapperRouteScreenViewIdStatusFallbackAllowed = 0,
+    MPWrapperRouteScreenViewIdStatusResolved = 1,
+    MPWrapperRouteScreenViewIdStatusUnknownRouteKey = 2,
+    MPWrapperRouteScreenViewIdStatusOptedOut = 3,
+};
+
 @interface MPAutoScreenTracker : NSObject
 
 @property (class, nonatomic, readonly, strong) MPAutoScreenTracker *shared;
@@ -31,6 +38,8 @@ NS_ASSUME_NONNULL_BEGIN
                                                             UIWindowScene * _Nullable scene,
                                                             void (^completion)(BOOL succeeded)))emit
     NS_SWIFT_NAME(configureCallbacksRaw(isOptedOut:isManualLatched:emit:));
+
+- (void)resetManualLatchedProvider;
 
 - (void)configureWrapperEmitCallback:(nullable void (^)(NSString *name,
                                                         NSDictionary<NSString *, id> *attributes,
@@ -76,6 +85,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSString *)screenViewIdForWrapperRouteKey:(nullable NSString *)routeKey
                                          stateMachine:(nullable MPStateMachine_PRIVATE *)expectedStateMachine
     NS_SWIFT_NAME(screenViewIdForWrapperRoute(routeKey:stateMachine:));
+
+- (nullable NSString *)screenViewIdForWrapperRouteKey:(nullable NSString *)routeKey
+                                         stateMachine:(nullable MPStateMachine_PRIVATE *)expectedStateMachine
+                                               status:(MPWrapperRouteScreenViewIdStatus * _Nullable)statusOut;
 
 - (uint64_t)claimSwiftUIScreenWithName:(NSString *)name
                                claimId:(nullable NSString *)claimId
