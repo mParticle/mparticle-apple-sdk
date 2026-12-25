@@ -86,6 +86,11 @@ static const NSTimeInterval kMPRoktDrainTimeout = 5.0;
 
 @interface MPRokt (Testing)
 - (void)logRoktApiDiagnostic:(NSString *)code;
+- (void)deferPlacementWithStateMachine:(id<MPStateMachineProtocol>)stateMachine
+                    capturedGeneration:(uint64_t)capturedGeneration
+                        capturedUserId:(NSNumber * _Nullable)capturedUserId
+               placementCancelSequence:(uint64_t)capturedCancelSequence
+                           forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody;
 @end
 
 @interface MParticle ()
@@ -1363,6 +1368,188 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
     [self drainPendingAsyncWork];
 
     OCMVerifyAll(self.mockContainer);
+}
+
+- (void)testDeferredPlacementDroppedByClearSessionAndPreservedByClose {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MParticle *instance = [MParticle sharedInstance];
+    MPStateMachine_PRIVATE *stateMachine = instance.stateMachine;
+    BOOL wasOptOut = stateMachine.optOut;
+    NSTimeInterval previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
+    // Set optOut = YES so resolveEarlyPlacementScreenViewId completes on the next main-loop pass
+    // without depending on an active host window, while still reaching forwardBody unless cancelled.
+    stateMachine.optOut = YES;
+    MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0;
+
+    @try {
+        uint64_t generation = [stateMachine screenViewIdGeneration];
+        NSNumber *userId = [[[MParticle sharedInstance] identity] currentUser].userId;
+
+        NSMutableArray<NSString *> *closedOrder = [NSMutableArray array];
+        XCTestExpectation *closedPlacementExp = [self expectationWithDescription:@"deferred placement before close forwards"];
+        XCTestExpectation *closeForwardedExp = [self expectationWithDescription:@"close forwards after deferred placement"];
+        OCMExpect([self.mockContainer forwardSDKCall:@selector(close)
+                                               event:nil
+                                          parameters:nil
+                                         messageType:MPMessageTypeEvent
+                                            userInfo:nil]).andDo(^(NSInvocation *invocation) {
+            @synchronized (closedOrder) {
+                [closedOrder addObject:@"close"];
+            }
+            [closeForwardedExp fulfill];
+        });
+        OCMExpect([self.mockContainer forwardSDKCall:@selector(clearSession)
+                                               event:nil
+                                          parameters:nil
+                                         messageType:MPMessageTypeEvent
+                                            userInfo:nil]);
+
+        MPRokt *closedRokt = [[MPRokt alloc] init];
+        __block BOOL closedPlacementForwarded = NO;
+        [closedRokt deferPlacementWithStateMachine:stateMachine
+                                capturedGeneration:generation
+                                    capturedUserId:userId
+                           placementCancelSequence:0
+                                       forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            closedPlacementForwarded = YES;
+            @synchronized (closedOrder) {
+                [closedOrder addObject:@"placement"];
+            }
+            [closedPlacementExp fulfill];
+        }];
+        [closedRokt close];
+
+        MPRokt *clearedRokt = [[MPRokt alloc] init];
+        __block BOOL clearedPlacementForwarded = NO;
+        [clearedRokt deferPlacementWithStateMachine:stateMachine
+                                 capturedGeneration:generation
+                                     capturedUserId:userId
+                            placementCancelSequence:0
+                                        forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            clearedPlacementForwarded = YES;
+        }];
+        [clearedRokt clearSession];
+
+        MPRokt *controlRokt = [[MPRokt alloc] init];
+        XCTestExpectation *controlForwarded = [self expectationWithDescription:@"uncancelled deferred placement forwards"];
+        __block BOOL controlPlacementForwarded = NO;
+        [controlRokt deferPlacementWithStateMachine:stateMachine
+                                 capturedGeneration:generation
+                                     capturedUserId:userId
+                            placementCancelSequence:0
+                                        forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            controlPlacementForwarded = YES;
+            [controlForwarded fulfill];
+        }];
+
+        [self waitForExpectations:@[closedPlacementExp, closeForwardedExp, controlForwarded] timeout:kMPRoktForwardTimeout];
+        [self drainPendingAsyncWork];
+
+        XCTAssertTrue(controlPlacementForwarded);
+        XCTAssertTrue(closedPlacementForwarded, @"close must keep deferred placements in queue order instead of dropping them");
+        XCTAssertEqualObjects(closedOrder, (@[@"placement", @"close"]));
+        XCTAssertFalse(clearedPlacementForwarded, @"clearSession must drop deferred placements requested before clearSession");
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout;
+        stateMachine.optOut = wasOptOut;
+    }
+}
+
+- (void)testDeferredPlacementOrderedBeforeSameTurnSetSession {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MParticle *instance = [MParticle sharedInstance];
+    MPStateMachine_PRIVATE *stateMachine = instance.stateMachine;
+    BOOL wasOptOut = stateMachine.optOut;
+    NSTimeInterval previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
+    // Set optOut = YES so resolveEarlyPlacementScreenViewId completes on the next main-loop pass
+    // without depending on an active host window, keeping the deferred slot unresolved during this turn.
+    stateMachine.optOut = YES;
+    MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0;
+
+    @try {
+        uint64_t generation = [stateMachine screenViewIdGeneration];
+        NSNumber *userId = [[[MParticle sharedInstance] identity] currentUser].userId;
+        MPRoktSession *session = [[MPRoktSession alloc] initWithSessionId:@"sid"
+                                                             sessionToken:@"jwt"
+                                                                expiresAt:@(123)];
+
+        NSMutableArray<NSString *> *order = [NSMutableArray array];
+        XCTestExpectation *placementForwarded = [self expectationWithDescription:@"deferred placement forwarded"];
+        XCTestExpectation *setSessionForwardedExp = [self expectationWithDescription:@"setSession forwarded after placement"];
+        __block BOOL setSessionForwarded = NO;
+
+        OCMExpect([self.mockContainer forwardSDKCall:@selector(setSession:)
+                                               event:nil
+                                          parameters:[OCMArg any]
+                                         messageType:MPMessageTypeEvent
+                                            userInfo:nil]).andDo(^(NSInvocation *invocation) {
+            setSessionForwarded = YES;
+            @synchronized (order) {
+                [order addObject:@"setSession"];
+            }
+            [setSessionForwardedExp fulfill];
+        });
+
+        MPRokt *orderedRokt = [[MPRokt alloc] init];
+        [orderedRokt deferPlacementWithStateMachine:stateMachine
+                                 capturedGeneration:generation
+                                     capturedUserId:userId
+                            placementCancelSequence:0
+                                        forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            @synchronized (order) {
+                [order addObject:@"placement"];
+            }
+            [placementForwarded fulfill];
+        }];
+        [orderedRokt setSession:session];
+
+        XCTAssertFalse(setSessionForwarded, @"setSession must wait behind an unresolved deferred placement");
+
+        [self waitForExpectations:@[placementForwarded, setSessionForwardedExp] timeout:kMPRoktForwardTimeout];
+        [self drainPendingAsyncWork];
+        XCTAssertEqualObjects(order, (@[@"placement", @"setSession"]));
+
+        NSMutableArray<NSString *> *cancelOrder = [NSMutableArray array];
+        OCMExpect([self.mockContainer forwardSDKCall:@selector(setSessionId:)
+                                               event:nil
+                                          parameters:[OCMArg any]
+                                         messageType:MPMessageTypeEvent
+                                            userInfo:nil]).andDo(^(NSInvocation *invocation) {
+            @synchronized (cancelOrder) {
+                [cancelOrder addObject:@"setSessionId"];
+            }
+        });
+        OCMExpect([self.mockContainer forwardSDKCall:@selector(clearSession)
+                                               event:nil
+                                          parameters:nil
+                                         messageType:MPMessageTypeEvent
+                                            userInfo:nil]).andDo(^(NSInvocation *invocation) {
+            @synchronized (cancelOrder) {
+                [cancelOrder addObject:@"clearSession"];
+            }
+        });
+
+        MPRokt *cancelledRokt = [[MPRokt alloc] init];
+        __block BOOL cancelledPlacementForwarded = NO;
+        [cancelledRokt deferPlacementWithStateMachine:stateMachine
+                                   capturedGeneration:generation
+                                       capturedUserId:userId
+                              placementCancelSequence:0
+                                          forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            cancelledPlacementForwarded = YES;
+        }];
+        [cancelledRokt setSessionId:@"sid-2"];
+        [cancelledRokt clearSession];
+
+        [self drainPendingAsyncWork];
+        XCTAssertFalse(cancelledPlacementForwarded, @"clearSession must still drop an earlier deferred placement without blocking setSessionId");
+        XCTAssertEqualObjects(cancelOrder, (@[@"setSessionId", @"clearSession"]));
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout;
+        stateMachine.optOut = wasOptOut;
+    }
 }
 
 - (void)testQueuedClearSessionStillReachesKitBeforeLaterPlacement {

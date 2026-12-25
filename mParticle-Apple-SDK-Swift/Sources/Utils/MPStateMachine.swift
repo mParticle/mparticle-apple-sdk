@@ -456,6 +456,26 @@ public final class MPStateMachinePRIVATE: NSObject,
         MPScreenViewIdManager.resolveVisibleScreenSnapshot().controller
     }
 
+    @objc(mp_hasActivePlacementWindow)
+    public func mp_hasActivePlacementWindow() -> Bool {
+        MPScreenViewIdManager.hasActivePlacementWindow(
+            autoTrackingEnabled: enableAutoLogPageView && !isManualScreenLoggingLatched()
+        )
+    }
+
+    @objc(mp_topVisibleControllerForEarlyPlacement:isOverlay:)
+    public func mp_topVisibleControllerForEarlyPlacement(
+        _ isAmbiguous: UnsafeMutablePointer<ObjCBool>?,
+        isOverlay: UnsafeMutablePointer<ObjCBool>?
+    ) -> UIViewController? {
+        let candidate = MPScreenViewIdManager.resolveTopVisibleControllerCandidate(
+            autoTrackingEnabled: enableAutoLogPageView && !isManualScreenLoggingLatched()
+        )
+        isAmbiguous?.pointee = ObjCBool(candidate.isAmbiguous)
+        isOverlay?.pointee = ObjCBool(candidate.isOverlay)
+        return candidate.controller
+    }
+
     /// Setting a status that moves away from `authorized` clears every user's advertiser id. The
     /// clearing hops through the connector: it needs the identity API and `MParticleUser`, both
     /// Objective-C contract types.

@@ -564,12 +564,25 @@ internal final class MPScreenViewIdManager {
         return allowNonNormalFallback ? (fallbackKey ?? fallbackLast) : nil
     }
 
-    static func resolveVisibleScreenSnapshot(autoTrackingEnabled: Bool = false) -> MPScreenSnapshot {
+    private struct ActiveTargetWindow {
+        let scene: UIWindowScene?
+        let window: UIWindow?
+        let isAmbiguous: Bool
+        let hasActiveWindow: Bool
+    }
+
+    struct TopControllerCandidate {
+        let controller: UIViewController?
+        let isOverlay: Bool
+        let isAmbiguous: Bool
+    }
+
+    private static func activeTargetWindow(autoTrackingEnabled: Bool) -> ActiveTargetWindow {
         guard Thread.isMainThread, !MPStateMachinePRIVATE.isAppExtension() else {
-            return .unresolved
+            return ActiveTargetWindow(scene: nil, window: nil, isAmbiguous: false, hasActiveWindow: false)
         }
         guard let application = UIApplication.value(forKey: "sharedApplication") as? UIApplication else {
-            return .unresolved
+            return ActiveTargetWindow(scene: nil, window: nil, isAmbiguous: false, hasActiveWindow: false)
         }
         var hasWindowScene = false
         var activeScene: UIWindowScene?
@@ -592,7 +605,7 @@ internal final class MPScreenViewIdManager {
         if hasWindowScene {
             let count = activeCount > 0 ? activeCount : inactiveCount
             guard count == 1, let chosen = activeCount > 0 ? activeScene : inactiveScene else {
-                return count > 1 ? .ambiguous : .unresolved
+                return ActiveTargetWindow(scene: nil, window: nil, isAmbiguous: count > 1, hasActiveWindow: count > 0)
             }
             scene = chosen
             windows = chosen.windows
@@ -611,10 +624,67 @@ internal final class MPScreenViewIdManager {
                 }
             }
         }
-        guard let root = targetWindow?.rootViewController else {
+        guard let resolvedWindow = targetWindow, resolvedWindow.rootViewController != nil else {
+            return ActiveTargetWindow(scene: scene, window: nil, isAmbiguous: false, hasActiveWindow: false)
+        }
+        return ActiveTargetWindow(scene: scene, window: resolvedWindow, isAmbiguous: false, hasActiveWindow: true)
+    }
+
+    static func hasActivePlacementWindow(autoTrackingEnabled: Bool = false) -> Bool {
+        let target = activeTargetWindow(autoTrackingEnabled: autoTrackingEnabled)
+        return target.hasActiveWindow && !target.isAmbiguous
+    }
+
+    static func resolveTopVisibleControllerCandidate(autoTrackingEnabled: Bool = false) -> TopControllerCandidate {
+        let target = activeTargetWindow(autoTrackingEnabled: autoTrackingEnabled)
+        if target.isAmbiguous {
+            return TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: true)
+        }
+        guard let root = target.window?.rootViewController else {
+            return TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: false)
+        }
+        guard let leaf = topVisibleLeaf(from: root, skipAlerts: autoTrackingEnabled) else {
+            return TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: true)
+        }
+        if autoTrackingEnabled, leaf is UIAlertController {
+            return TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: false)
+        }
+        if isOverlayViewController(leaf, includeExpandedSDKInterstitials: autoTrackingEnabled) {
+            var presenter = leaf.presentingViewController
+            var depth = 0
+            while let candidate = presenter, depth < 16 {
+                depth += 1
+                if isOverlayViewController(candidate, includeExpandedSDKInterstitials: autoTrackingEnabled) {
+                    presenter = candidate.presentingViewController
+                    continue
+                }
+                guard let partnerLeaf = topVisibleLeaf(from: candidate, followPresented: false) else {
+                    return TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: true)
+                }
+                if isOverlayViewController(partnerLeaf, includeExpandedSDKInterstitials: autoTrackingEnabled) {
+                    presenter = candidate.presentingViewController
+                    continue
+                }
+                return (partnerLeaf.isViewLoaded && !partnerLeaf.isBeingDismissed)
+                    ? TopControllerCandidate(controller: partnerLeaf, isOverlay: true, isAmbiguous: false)
+                    : TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: false)
+            }
+            return TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: false)
+        }
+        return leaf.isBeingDismissed
+            ? TopControllerCandidate(controller: nil, isOverlay: false, isAmbiguous: false)
+            : TopControllerCandidate(controller: leaf, isOverlay: false, isAmbiguous: false)
+    }
+
+    static func resolveVisibleScreenSnapshot(autoTrackingEnabled: Bool = false) -> MPScreenSnapshot {
+        let target = activeTargetWindow(autoTrackingEnabled: autoTrackingEnabled)
+        if target.isAmbiguous {
+            return .ambiguous
+        }
+        guard let root = target.window?.rootViewController else {
             return .unresolved
         }
-        return resolveFromRoot(root, scene: scene, autoTrackingEnabled: autoTrackingEnabled)
+        return resolveFromRoot(root, scene: target.scene, autoTrackingEnabled: autoTrackingEnabled)
     }
 
     static func resolveFromRoot(

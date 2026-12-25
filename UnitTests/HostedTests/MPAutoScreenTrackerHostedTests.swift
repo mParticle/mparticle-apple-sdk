@@ -1876,4 +1876,700 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
             "RealWindowHomeViewController"
         ])
     }
+
+    func testEarlyPlacementViewDidLoadOnModalWaitsForAppearAndNeverUsesPreviousPageId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(homeId)
+
+        let modal = RealWindowHeldAppearanceViewController()
+        modal.modalPresentationStyle = .fullScreen
+        var resolvedId: String?
+        let exp = expectation(description: "modal early offer waits for modal viewDidAppear")
+        var didComplete = false
+
+        let presentExp = expectation(description: "modal presentation completes")
+        home.present(modal, animated: false) {
+            presentExp.fulfill()
+        }
+        modal.loadViewIfNeeded()
+        wait(for: [presentExp], timeout: 2.0)
+        XCTAssertNotNil(modal.view.window)
+
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            didComplete = true
+            exp.fulfill()
+        }
+        drainMainQueue(description: "next runloop pass before modal viewDidAppear")
+        XCTAssertFalse(didComplete)
+
+        modal.releaseAppear()
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNotNil(resolvedId)
+        XCTAssertNotEqual(resolvedId, homeId)
+
+        home.dismiss(animated: false)
+    }
+
+    func testEarlyPlacementViewDidLoadOnPushAndHalfSheetUsesNewPageId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let root = RealWindowHomeViewController()
+        let nav = RealWindowNavController(rootViewController: root)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        root.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let rootId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(rootId)
+
+        let pushed = RealWindowSheetViewController()
+        pushed.loadViewIfNeeded()
+        pushed.viewDidDisappear(false)
+        nav.pushViewController(pushed, animated: false)
+        window.layoutIfNeeded()
+
+        var pushedId: String?
+        let pushExp = expectation(description: "pushed VC early offer resolves to pushed VC id")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            pushedId = id
+            pushExp.fulfill()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            pushed.viewDidAppear(false)
+        }
+        wait(for: [pushExp], timeout: 2.0)
+        XCTAssertNotNil(pushedId)
+        XCTAssertNotEqual(pushedId, rootId)
+
+        let halfSheet = RealWindowSheetDetailViewController()
+        #if !os(tvOS)
+        halfSheet.modalPresentationStyle = .pageSheet
+        #else
+        halfSheet.modalPresentationStyle = .overCurrentContext
+        #endif
+        halfSheet.loadViewIfNeeded()
+        halfSheet.viewDidDisappear(false)
+        pushed.present(halfSheet, animated: false)
+        window.layoutIfNeeded()
+
+        var sheetId: String?
+        let sheetExp = expectation(description: "half sheet early offer resolves to sheet id")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            sheetId = id
+            sheetExp.fulfill()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            halfSheet.viewDidAppear(false)
+        }
+        wait(for: [sheetExp], timeout: 2.0)
+        XCTAssertNotNil(sheetId)
+        XCTAssertNotEqual(sheetId, pushedId)
+        XCTAssertNotEqual(sheetId, rootId)
+
+        pushed.dismiss(animated: false)
+    }
+
+    func testEarlyPlacementAnimatedPushWithDefaultTimeoutResolvesNewPageId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = -1.0
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let root = RealWindowHomeViewController()
+        let nav = RealWindowNavController(rootViewController: root)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        root.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let rootId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(rootId)
+
+        let pushed = RealWindowEarlyOfferViewController()
+        var pushedId: String?
+        var didRequestOffer = false
+        let pushExp = expectation(description: "animated push early offer resolves to pushed VC id with default timeout")
+        pushed.onViewDidLoad = {
+            didRequestOffer = true
+            MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+                withStateMachine: sm,
+                capturedGeneration: sm.screenViewIdGeneration()
+            ) { id in
+                pushedId = id
+                pushExp.fulfill()
+            }
+        }
+        nav.pushViewController(pushed, animated: true)
+
+        wait(for: [pushExp], timeout: 5.0)
+        XCTAssertTrue(didRequestOffer)
+        XCTAssertNotNil(pushedId)
+        XCTAssertNotEqual(pushedId, rootId)
+        XCTAssertTrue(MPAutoScreenTracker.hasViewControllerAppeared(pushed))
+    }
+
+    func testEarlyPlacementAnimatedSheetWithDefaultTimeoutResolvesNewPageId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = -1.0
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(homeId)
+
+        let sheet = RealWindowEarlyOfferViewController()
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overCurrentContext
+        #endif
+        var sheetId: String?
+        var didRequestOffer = false
+        let sheetExp = expectation(description: "animated sheet early offer resolves to sheet id with default timeout")
+        sheet.onViewDidLoad = {
+            didRequestOffer = true
+            MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+                withStateMachine: sm,
+                capturedGeneration: sm.screenViewIdGeneration()
+            ) { id in
+                sheetId = id
+                sheetExp.fulfill()
+            }
+        }
+        let presentExp = expectation(description: "animated sheet presentation completes")
+        home.present(sheet, animated: true) {
+            presentExp.fulfill()
+        }
+
+        wait(for: [sheetExp, presentExp], timeout: 5.0)
+        XCTAssertTrue(didRequestOffer)
+        XCTAssertNotNil(sheetId)
+        XCTAssertNotEqual(sheetId, homeId)
+        XCTAssertTrue(MPAutoScreenTracker.hasViewControllerAppeared(sheet))
+
+        let dismissExp = expectation(description: "animated sheet dismiss completes")
+        home.dismiss(animated: false) {
+            dismissExp.fulfill()
+        }
+        wait(for: [dismissExp], timeout: 2.0)
+    }
+
+    func testEarlyPlacementViewWillAppearOnTabSwitchResolvesNewTabId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let tab1 = RealWindowHomeViewController()
+        let tab2 = RealWindowSheetViewController()
+        let tabs = UITabBarController()
+        tabs.viewControllers = [tab1, tab2]
+        tabs.selectedIndex = 0
+        let window = makeTestWindow(rootViewController: tabs)
+        defer { teardownWindow(window) }
+        tab1.viewDidAppear(false)
+        tab2.viewDidDisappear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let tab1Id = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(tab1Id)
+
+        var resolvedId: String?
+        let exp = expectation(description: "tab switch resolves to new tab id")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            exp.fulfill()
+        }
+        tabs.selectedIndex = 1
+        window.layoutIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            tab2.viewDidAppear(false)
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNotNil(resolvedId)
+        XCTAssertNotEqual(resolvedId, tab1Id)
+    }
+
+    func testEarlyPlacementVisibleTabDoesNotWaitUntilTimeout() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.5
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let tab1 = RealWindowHomeViewController()
+        let tab2 = RealWindowSheetViewController()
+        let tabs = UITabBarController()
+        tabs.viewControllers = [tab1, tab2]
+        tabs.selectedIndex = 0
+        let window = makeTestWindow(rootViewController: tabs)
+        defer { teardownWindow(window) }
+        tab1.viewDidAppear(false)
+        tab2.loadViewIfNeeded()
+        tab2.viewDidDisappear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let tab1Id = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(tab1Id)
+
+        let start = Date()
+        var resolvedId: String?
+        let exp = expectation(description: "visible tab resolves immediately without waiting for timeout")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
+        XCTAssertEqual(resolvedId, tab1Id)
+    }
+
+    func testEarlyPlacementSeedsAlreadyVisibleControllersWhenHooksInstalledLate() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.5
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let tab1 = RealWindowHomeViewController()
+        let tab2 = RealWindowSheetViewController()
+        let tabs = UITabBarController()
+        tabs.viewControllers = [tab1, tab2]
+        tabs.selectedIndex = 0
+        let window = makeTestWindow(rootViewController: tabs)
+        defer { teardownWindow(window) }
+        tab2.loadViewIfNeeded()
+
+        let disappeared = RealWindowSheetDetailViewController()
+        disappeared.loadViewIfNeeded()
+        tab1.addChild(disappeared)
+        disappeared.view.frame = tab1.view.bounds
+        tab1.view.addSubview(disappeared.view)
+        disappeared.didMove(toParent: tab1)
+        window.layoutIfNeeded()
+        disappeared.viewDidDisappear(false)
+
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(tab1))
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(tab2))
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(disappeared))
+
+        MPAutoScreenTracker.seedAlreadyVisibleControllers()
+
+        XCTAssertTrue(MPAutoScreenTracker.hasViewControllerAppeared(tab1))
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(tab2))
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(disappeared))
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let tab1Id = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(tab1Id)
+
+        let start = Date()
+        var resolvedId: String?
+        let exp = expectation(description: "seeded visible controller resolves immediately without timing out")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
+        XCTAssertEqual(resolvedId, tab1Id)
+    }
+
+    func testEarlyPlacementTimeoutReturnsNilNeverPreviousPageId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 0.08
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(homeId)
+
+        let stuckModal = RealWindowHeldAppearanceViewController()
+        stuckModal.modalPresentationStyle = .fullScreen
+        home.present(stuckModal, animated: false)
+        stuckModal.loadViewIfNeeded()
+        window.layoutIfNeeded()
+
+        var resolvedId: String? = "sentinel"
+        var didComplete = false
+        let exp = expectation(description: "timeout returns nil instead of previous page id")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            didComplete = true
+            exp.fulfill()
+        }
+        drainMainQueue(description: "still pending before timeout deadline")
+        XCTAssertFalse(didComplete)
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertNil(resolvedId)
+
+        home.dismiss(animated: false)
+    }
+
+    func testEarlyPlacementRejectsDifferentControllerAfterWait() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let root = RealWindowHomeViewController()
+        let nav = RealWindowNavController(rootViewController: root)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        root.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        _ = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+
+        let first = RealWindowSheetViewController()
+        first.loadViewIfNeeded()
+        nav.pushViewController(first, animated: false)
+        window.layoutIfNeeded()
+        first.viewDidDisappear(false)
+
+        var resolvedId: String? = "sentinel"
+        let exp = expectation(description: "different controller after wait yields nil")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            exp.fulfill()
+        }
+        drainMainQueue(description: "start waiting for first controller")
+
+        let second = RealWindowSheetDetailViewController()
+        second.loadViewIfNeeded()
+        nav.pushViewController(second, animated: false)
+        window.layoutIfNeeded()
+        second.viewDidAppear(false)
+        first.viewDidAppear(false)
+
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNil(resolvedId)
+    }
+
+    func testEarlyPlacementSettledControllerSkippingSuperViewDidAppearResolvesId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.5
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(homeId)
+
+        let modal = RealWindowSkipSuperAppearViewController()
+        modal.modalPresentationStyle = .fullScreen
+        let presentExp = expectation(description: "skip-super modal presentation completes")
+        home.present(modal, animated: false) {
+            presentExp.fulfill()
+        }
+        modal.loadViewIfNeeded()
+        wait(for: [presentExp], timeout: 2.0)
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(modal))
+
+        var resolvedId: String?
+        let immediateExp = expectation(description: "unseen settled skip-super controller resolves immediately")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            immediateExp.fulfill()
+        }
+        wait(for: [immediateExp], timeout: 1.0)
+        XCTAssertNotNil(resolvedId)
+        XCTAssertNotEqual(resolvedId, homeId)
+
+        modal.viewDidDisappear(false)
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 0.08
+        var afterDisappearId: String?
+        var timeoutCompleted = false
+        let timeoutExp = expectation(description: "seen settled skip-super controller resolves at timeout")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            afterDisappearId = id
+            timeoutCompleted = true
+            timeoutExp.fulfill()
+        }
+        drainMainQueue(description: "waits after disappearance before timeout")
+        XCTAssertFalse(timeoutCompleted)
+        wait(for: [timeoutExp], timeout: 1.0)
+        XCTAssertNotNil(afterDisappearId)
+        XCTAssertNotEqual(afterDisappearId, homeId)
+
+        home.dismiss(animated: false)
+    }
+
+    func testEarlyPlacementAlreadyAppearedControllerResolvesAfterExpiredDeadline() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(homeId)
+
+        var resolvedId: String?
+        let exp = expectation(description: "already-appeared controller resolves despite expired deadline")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration(),
+            deadline: ProcessInfo.processInfo.systemUptime - 1.0
+        ) { id in
+            resolvedId = id
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertEqual(resolvedId, homeId)
+    }
+
+    #if canImport(SwiftUI)
+    func testEarlyPlacementSwiftUISheetWithAutoLogOffResolvesSheetId() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0
+        defer { MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout }
+
+        let home = UIHostingController(rootView: Text("Home"))
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: false,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+            }
+        )
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let homeId = idManager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: MPScreenViewIdManager.snapshot(for: home, scene: window.windowScene, autoTrackingEnabled: false)
+        )
+        XCTAssertNotNil(homeId)
+
+        let sheet = UIHostingController(rootView: Text("Sheet"))
+        sheet.loadViewIfNeeded()
+        sheet.viewDidDisappear(false)
+        home.present(sheet, animated: false)
+        window.layoutIfNeeded()
+
+        let sheetId = idManager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: MPScreenViewIdManager.snapshot(for: sheet, scene: window.windowScene, autoTrackingEnabled: false)
+        )
+        XCTAssertNotNil(sheetId)
+        XCTAssertNotEqual(sheetId, homeId)
+
+        var resolvedId: String?
+        let exp = expectation(description: "SwiftUI sheet early offer resolves to sheet id with AutoLogPageView off")
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: sm,
+            capturedGeneration: sm.screenViewIdGeneration()
+        ) { id in
+            resolvedId = id
+            exp.fulfill()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            sheet.viewDidAppear(false)
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(resolvedId, sheetId)
+
+        home.dismiss(animated: false)
+    }
+    #endif
+}
+
+private final class RealWindowHeldAppearanceViewController: UIViewController {
+    private var allowAppear = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        if !allowAppear {
+            view.isHidden = true
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        guard allowAppear else { return }
+        super.viewDidAppear(animated)
+    }
+
+    func releaseAppear() {
+        allowAppear = true
+        view.isHidden = false
+        viewDidAppear(false)
+    }
+}
+
+private final class RealWindowEarlyOfferViewController: UIViewController {
+    var onViewDidLoad: (() -> Void)?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        onViewDidLoad?()
+    }
+}
+
+private final class RealWindowSkipSuperAppearViewController: UIViewController {
+    override func viewDidAppear(_ animated: Bool) {}
+}
+
+private final class EarlyPlacementTestStateMachine: NSObject {
+    private let idManager: MPScreenViewIdManager
+    private let autoTrackingEnabled: Bool
+    @objc var optOut: Bool = false
+
+    init(idManager: MPScreenViewIdManager, autoTrackingEnabled: Bool) {
+        self.idManager = idManager
+        self.autoTrackingEnabled = autoTrackingEnabled
+    }
+
+    @objc(screenViewIdGeneration)
+    func screenViewIdGeneration() -> UInt64 {
+        idManager.currentGeneration()
+    }
+
+    @objc(mp_topVisibleControllerForEarlyPlacement:isOverlay:)
+    func mp_topVisibleControllerForEarlyPlacement(
+        _ isAmbiguous: UnsafeMutablePointer<ObjCBool>?,
+        isOverlay: UnsafeMutablePointer<ObjCBool>?
+    ) -> UIViewController? {
+        let candidate = MPScreenViewIdManager.resolveTopVisibleControllerCandidate(autoTrackingEnabled: autoTrackingEnabled)
+        isAmbiguous?.pointee = ObjCBool(candidate.isAmbiguous)
+        isOverlay?.pointee = ObjCBool(candidate.isOverlay)
+        return candidate.controller
+    }
+
+    @objc(resolvePlacementScreenViewIdWithCallerId:)
+    func resolvePlacementScreenViewId(callerId: String?) -> String? {
+        idManager.resolvePlacementScreenViewId(callerId: callerId, optOut: optOut)
+    }
 }

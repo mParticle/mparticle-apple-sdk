@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (class, nonatomic, copy, nullable) BOOL (^isWindowSceneEligibleOverride)(UIWindowScene *scene);
 @property (class, nonatomic, copy, nullable) NSArray<UIWindowScene *> * (^connectedWindowScenesOverride)(UIApplication *application);
 @property (class, nonatomic) NSTimeInterval wrapperMissingRouteWarningDelayOverride;
+@property (class, nonatomic) NSTimeInterval earlyPlacementAppearTimeoutOverride;
 
 @property (nonatomic, readonly) BOOL isEnabled;
 @property (nonatomic, readonly) BOOL isAutoScreenTrackingActive;
@@ -142,8 +143,23 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (BOOL)isControllerSkippedForScreenId:(UIViewController *)viewController;
 
++ (void)installAppearanceHooksIfNeeded;
++ (void)seedAlreadyVisibleControllers;
++ (BOOL)hasViewControllerAppeared:(UIViewController *)viewController;
++ (void)waitForViewDidAppear:(UIViewController *)viewController
+                     timeout:(NSTimeInterval)timeout
+                  completion:(void (^)(BOOL appeared))completion;
++ (void)resolveEarlyPlacementScreenViewIdWithStateMachine:(id)stateMachine
+                                       capturedGeneration:(uint64_t)capturedGeneration
+                                               completion:(void (^)(NSString * _Nullable screenViewId))completion;
++ (void)resolveEarlyPlacementScreenViewIdWithStateMachine:(id)stateMachine
+                                       capturedGeneration:(uint64_t)capturedGeneration
+                                                 deadline:(CFTimeInterval)deadline
+                                               completion:(void (^)(NSString * _Nullable screenViewId))completion;
+
 @end
 
+FOUNDATION_EXTERN const NSTimeInterval kMPEarlyPlacementAppearTimeout;
 FOUNDATION_EXTERN void MPForwardQueueParametersSetWrapperRouteKey(id parameters, NSString * _Nullable routeKey);
 FOUNDATION_EXTERN NSString * _Nullable MPForwardQueueParametersGetWrapperRouteKey(id parameters);
 

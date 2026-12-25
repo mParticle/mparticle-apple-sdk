@@ -46,9 +46,35 @@ static NSInteger const kMPRoktKitCode = 181;
 // replay count that never returns to zero delays Rokt calls rather than stopping them.
 static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
 
+static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenViewId) {
+    if (callerScreenViewId == nil || callerScreenViewId.length > 4096) {
+        return NO;
+    }
+    return [callerScreenViewId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+}
+
+@interface MPStateMachine_PRIVATE (MPRoktEarlyPlacement)
+- (BOOL)mp_hasActivePlacementWindow;
+@end
+
+@interface MPRoktPendingCall : NSObject {
+@public
+    BOOL _ready;
+    BOOL _cancelled;
+    BOOL _isDeferredPlacement;
+    dispatch_block_t _block;
+}
+@end
+
+@implementation MPRoktPendingCall
+@end
+
 @interface MPRokt () {
     NSInteger _queuedRoktCallCount;
     NSMutableArray<dispatch_block_t> *_forwardsAwaitingReplay;
+    NSMutableArray<MPRoktPendingCall *> *_pendingDeferredOrder;
+    BOOL _drainingDeferredOrder;
+    uint64_t _placementCancelSequence;
 }
 @end
 
@@ -59,7 +85,7 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
 /// or a call queued for kits before they initialized has not been handed on yet, so calls reach the
 /// kit in the order they were made. A pending identity or user attribute change does not hold a
 /// call back: the kit reads the current user when the call reaches it.
-- (void)forwardRoktCall:(dispatch_block_t)forward {
+- (void)forwardRoktCallNowOrQueue:(dispatch_block_t)forward {
     MPKitContainer_PRIVATE *kitContainer = [MParticle sharedInstance].kitContainer_PRIVATE;
     BOOL forwardNow;
     @synchronized (self) {
@@ -78,6 +104,140 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
     dispatch_async([MParticle messageQueue], ^{
         [self forwardQueuedRoktCall:forward];
     });
+}
+
+- (void)forwardRoktCall:(dispatch_block_t)forward {
+    BOOL deferBehindPending;
+    @synchronized (self) {
+        deferBehindPending = _drainingDeferredOrder || _pendingDeferredOrder.count > 0;
+        if (deferBehindPending) {
+            if (!_pendingDeferredOrder) {
+                _pendingDeferredOrder = [NSMutableArray array];
+            }
+            MPRoktPendingCall *entry = [[MPRoktPendingCall alloc] init];
+            entry->_ready = YES;
+            entry->_block = [forward copy];
+            [_pendingDeferredOrder addObject:entry];
+        }
+    }
+    if (deferBehindPending) {
+        return;
+    }
+    [self forwardRoktCallNowOrQueue:forward];
+}
+
+- (void)drainPendingDeferredOrder {
+    while (YES) {
+        MPRoktPendingCall *next = nil;
+        @synchronized (self) {
+            if (_drainingDeferredOrder) {
+                return;
+            }
+            MPRoktPendingCall *first = _pendingDeferredOrder.firstObject;
+            if (!first || !first->_ready) {
+                return;
+            }
+            [_pendingDeferredOrder removeObjectAtIndex:0];
+            if (first->_cancelled || !first->_block) {
+                continue;
+            }
+            _drainingDeferredOrder = YES;
+            next = first;
+        }
+        [self forwardRoktCallNowOrQueue:next->_block];
+        @synchronized (self) {
+            _drainingDeferredOrder = NO;
+        }
+    }
+}
+
+- (void)cancelDeferredPlacementsAndForward:(dispatch_block_t)forward {
+    BOOL deferBehindPending;
+    @synchronized (self) {
+        _placementCancelSequence += 1;
+        for (MPRoktPendingCall *entry in _pendingDeferredOrder) {
+            if (entry->_isDeferredPlacement) {
+                entry->_cancelled = YES;
+                entry->_ready = YES;
+                entry->_block = nil;
+            }
+        }
+        deferBehindPending = _drainingDeferredOrder || _pendingDeferredOrder.count > 0;
+        if (deferBehindPending) {
+            if (!_pendingDeferredOrder) {
+                _pendingDeferredOrder = [NSMutableArray array];
+            }
+            MPRoktPendingCall *entry = [[MPRoktPendingCall alloc] init];
+            entry->_ready = YES;
+            entry->_block = [forward copy];
+            [_pendingDeferredOrder addObject:entry];
+        }
+    }
+    if (deferBehindPending) {
+        [self drainPendingDeferredOrder];
+        return;
+    }
+    [self forwardRoktCallNowOrQueue:forward];
+}
+
+- (void)deferPlacementWithStateMachine:(id<MPStateMachineProtocol>)stateMachine
+                    capturedGeneration:(uint64_t)capturedGeneration
+                        capturedUserId:(NSNumber * _Nullable)capturedUserId
+               placementCancelSequence:(uint64_t)capturedCancelSequence
+                           forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody {
+    [MPAutoScreenTracker installAppearanceHooksIfNeeded];
+    MPRoktPendingCall *entry = [[MPRoktPendingCall alloc] init];
+    entry->_isDeferredPlacement = YES;
+    @synchronized (self) {
+        if (self->_placementCancelSequence != capturedCancelSequence) {
+            return;
+        }
+        if (!self->_pendingDeferredOrder) {
+            self->_pendingDeferredOrder = [NSMutableArray array];
+        }
+        [self->_pendingDeferredOrder addObject:entry];
+    }
+
+    NSTimeInterval overrideTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
+    NSTimeInterval timeout = overrideTimeout >= 0.0 ? overrideTimeout : kMPEarlyPlacementAppearTimeout;
+    CFTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeout;
+    [MPAutoScreenTracker resolveEarlyPlacementScreenViewIdWithStateMachine:stateMachine
+                                                        capturedGeneration:capturedGeneration
+                                                                  deadline:deadline
+                                                                completion:^(NSString * _Nullable resolvedId) {
+        BOOL cancelled;
+        @synchronized (self) {
+            cancelled = entry->_cancelled || (self->_placementCancelSequence != capturedCancelSequence);
+            if (cancelled) {
+                entry->_cancelled = YES;
+                entry->_ready = YES;
+                entry->_block = nil;
+            }
+        }
+        if (cancelled) {
+            [self drainPendingDeferredOrder];
+            return;
+        }
+        id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
+        NSNumber *liveUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
+        BOOL valid = (liveStateMachine == stateMachine &&
+                      [liveStateMachine screenViewIdGeneration] == capturedGeneration &&
+                      !liveStateMachine.optOut &&
+                      (capturedUserId == nil || liveUserId == nil || [capturedUserId isEqual:liveUserId]));
+        NSString *effectiveId = valid ? resolvedId : nil;
+        @synchronized (self) {
+            if (!entry->_cancelled && self->_placementCancelSequence == capturedCancelSequence) {
+                entry->_block = [^{
+                    forwardBody(effectiveId);
+                } copy];
+            } else {
+                entry->_cancelled = YES;
+                entry->_block = nil;
+            }
+            entry->_ready = YES;
+        }
+        [self drainPendingDeferredOrder];
+    }];
 }
 
 // Runs on the message queue. The kits replay hands each call on from its own main-queue block, so a
@@ -195,10 +355,9 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
     id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
     uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
-    NSString *capturedScreenViewId = [stateMachine resolvePlacementScreenViewIdWithCallerId:callerScreenViewId];
-    
     MPILogVerbose(@"MParticle.Rokt selectPlacements called with attributes: %@", attributesSnapshot);
-    [self forwardRoktCall:^{
+
+    void (^dispatchPlacement)(NSString * _Nullable) = ^(NSString * _Nullable capturedScreenViewId) {
         // Like the Android SDK, a placement does not wait for an identity request, so it can go out
         // for the user from before that request.
         if ([MPIdentityApi hasRequestInFlight]) {
@@ -232,6 +391,32 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
                                                             messageType:MPMessageTypeEvent
                                                                userInfo:nil
         ];
+    };
+
+    BOOL shouldDefer = (!MPRoktHasValidCallerScreenViewId(callerScreenViewId) &&
+                        routeKeySnapshot.length == 0 &&
+                        stateMachine != nil &&
+                        !stateMachine.optOut &&
+                        [NSThread isMainThread] &&
+                        ![MPStateMachine_PRIVATE isAppExtension] &&
+                        [(id)stateMachine respondsToSelector:@selector(mp_hasActivePlacementWindow)] &&
+                        [(MPStateMachine_PRIVATE *)stateMachine mp_hasActivePlacementWindow]);
+    if (shouldDefer) {
+        uint64_t cancelSeq;
+        @synchronized (self) {
+            cancelSeq = _placementCancelSequence;
+        }
+        [self deferPlacementWithStateMachine:stateMachine
+                          capturedGeneration:capturedGeneration
+                              capturedUserId:capturedUserId
+                     placementCancelSequence:cancelSeq
+                                 forwardBody:dispatchPlacement];
+        return;
+    }
+
+    NSString *capturedScreenViewId = [stateMachine resolvePlacementScreenViewIdWithCallerId:callerScreenViewId];
+    [self forwardRoktCall:^{
+        dispatchPlacement(capturedScreenViewId);
     }];
 }
 
@@ -414,7 +599,7 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
     MPILogDebug(@"MPRokt clearSession called");
     // Forwarded through forwardRoktCall: like selectPlacements, so a partner calling clearSession
     // then selectPlacements never sends the departing customer's token.
-    [self forwardRoktCall:^{
+    [self cancelDeferredPlacementsAndForward:^{
         [[MParticle sharedInstance].kitContainer_PRIVATE forwardSDKCall:@selector(clearSession)
                                                                   event:nil
                                                              parameters:nil
@@ -544,9 +729,9 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
     id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
     uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
-    NSString *capturedScreenViewId = [stateMachine resolvePlacementScreenViewIdWithCallerId:callerScreenViewId];
     MPILogVerbose(@"MParticle.Rokt selectShoppableAds called with attributes: %@", attributesSnapshot);
-    [self forwardRoktCall:^{
+
+    void (^dispatchShoppable)(NSString * _Nullable) = ^(NSString * _Nullable capturedScreenViewId) {
         id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
         BOOL sameGeneration = (liveStateMachine == stateMachine && [liveStateMachine screenViewIdGeneration] == capturedGeneration);
         NSString *effectiveScreenViewId = sameGeneration ? capturedScreenViewId : nil;
@@ -569,6 +754,31 @@ static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
                                                             messageType:MPMessageTypeEvent
                                                                userInfo:nil
         ];
+    };
+
+    BOOL shouldDefer = (!MPRoktHasValidCallerScreenViewId(callerScreenViewId) &&
+                        stateMachine != nil &&
+                        !stateMachine.optOut &&
+                        [NSThread isMainThread] &&
+                        ![MPStateMachine_PRIVATE isAppExtension] &&
+                        [(id)stateMachine respondsToSelector:@selector(mp_hasActivePlacementWindow)] &&
+                        [(MPStateMachine_PRIVATE *)stateMachine mp_hasActivePlacementWindow]);
+    if (shouldDefer) {
+        uint64_t cancelSeq;
+        @synchronized (self) {
+            cancelSeq = _placementCancelSequence;
+        }
+        [self deferPlacementWithStateMachine:stateMachine
+                          capturedGeneration:capturedGeneration
+                              capturedUserId:capturedUserId
+                     placementCancelSequence:cancelSeq
+                                 forwardBody:dispatchShoppable];
+        return;
+    }
+
+    NSString *capturedScreenViewId = [stateMachine resolvePlacementScreenViewIdWithCallerId:callerScreenViewId];
+    [self forwardRoktCall:^{
+        dispatchShoppable(capturedScreenViewId);
     }];
 }
 

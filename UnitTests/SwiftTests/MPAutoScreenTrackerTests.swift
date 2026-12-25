@@ -8091,4 +8091,74 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(nativeEmitted, ["SamplePresentingViewController"])
         XCTAssertEqual(debugWarnings.count, 1)
     }
+
+    func testEarlyPlacementWaitForViewDidAppearAndTimeoutAndDisappear() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let vc = UIViewController()
+        vc.viewDidDisappear(false)
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(vc))
+
+        var appearResult: Bool?
+        let appearExp = expectation(description: "waiter fires on viewDidAppear")
+        MPAutoScreenTracker.wait(forViewDidAppear: vc, timeout: 1.0) { appeared in
+            appearResult = appeared
+            appearExp.fulfill()
+        }
+        DispatchQueue.main.async {
+            vc.viewDidAppear(false)
+        }
+        wait(for: [appearExp], timeout: 2.0)
+        XCTAssertEqual(appearResult, true)
+        XCTAssertTrue(MPAutoScreenTracker.hasViewControllerAppeared(vc))
+
+        vc.viewDidDisappear(false)
+        XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(vc))
+
+        var timeoutResult: Bool?
+        let timeoutExp = expectation(description: "waiter times out cleanly without appearing")
+        MPAutoScreenTracker.wait(forViewDidAppear: vc, timeout: 0.05) { appeared in
+            timeoutResult = appeared
+            timeoutExp.fulfill()
+        }
+        wait(for: [timeoutExp], timeout: 2.0)
+        XCTAssertEqual(timeoutResult, false)
+    }
+
+    func testEarlyPlacementResolveReturnsNilWhenAmbiguousOrOptedOutOrGenerationChanged() {
+        let instance = MParticle.sharedInstance()
+        guard let stateMachine = instance.stateMachine as? MPStateMachinePRIVATE else {
+            XCTFail("Expected concrete MPStateMachinePRIVATE on MParticle.sharedInstance()")
+            return
+        }
+        let wasOptOut = stateMachine.optOut
+        defer { stateMachine.optOut = wasOptOut }
+
+        stateMachine.optOut = true
+        let optedOutExp = expectation(description: "opted-out placement returns nil")
+        var optedOutId: String? = "sentinel"
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: stateMachine,
+            capturedGeneration: stateMachine.screenViewIdGeneration()
+        ) { resolved in
+            optedOutId = resolved
+            optedOutExp.fulfill()
+        }
+        wait(for: [optedOutExp], timeout: 2.0)
+        XCTAssertNil(optedOutId)
+
+        stateMachine.optOut = false
+        let staleGen = stateMachine.screenViewIdGeneration()
+        let staleExp = expectation(description: "stale generation returns nil")
+        var staleId: String? = "sentinel"
+        MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+            withStateMachine: stateMachine,
+            capturedGeneration: staleGen
+        ) { resolved in
+            staleId = resolved
+            staleExp.fulfill()
+        }
+        stateMachine.clearScreenViewIds()
+        wait(for: [staleExp], timeout: 2.0)
+        XCTAssertNil(staleId)
+    }
 }

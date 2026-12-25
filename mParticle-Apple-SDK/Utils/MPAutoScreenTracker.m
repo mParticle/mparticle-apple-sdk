@@ -43,6 +43,29 @@ NSString * _Nullable MPForwardQueueParametersGetWrapperRouteKey(id parameters) {
 static BOOL (^ _Nullable sIsWindowSceneEligibleOverride)(UIWindowScene *scene) = nil;
 static NSArray<UIWindowScene *> * (^ _Nullable sConnectedWindowScenesOverride)(UIApplication *application) = nil;
 static NSTimeInterval sWrapperMissingRouteWarningDelayOverride = -1.0;
+static NSTimeInterval sEarlyPlacementAppearTimeoutOverride = -1.0;
+const NSTimeInterval kMPEarlyPlacementAppearTimeout = 2.0;
+
+static NSLock *sAppearanceLock = nil;
+static NSHashTable<UIViewController *> *sAppearedControllers = nil;
+static NSHashTable<UIViewController *> *sLifecycleSeenControllers = nil;
+static NSMapTable<UIViewController *, NSMutableArray *> *sViewDidAppearWaiters = nil;
+
+@interface MPViewDidAppearWaiter : NSObject {
+@public
+    BOOL _completed;
+    void (^_completion)(BOOL appeared);
+}
+@end
+
+@implementation MPViewDidAppearWaiter
+@end
+
+@interface MPStateMachine_PRIVATE (MPEarlyPlacement)
+- (BOOL)mp_hasActivePlacementWindow;
+- (nullable UIViewController *)mp_topVisibleControllerForEarlyPlacement:(BOOL *)isAmbiguous
+                                                              isOverlay:(BOOL *)isOverlay;
+@end
 
 static const NSTimeInterval kMPWrapperMissingRouteWarningDelay = 5.0;
 static NSString *const kMPWrapperMissingRouteWarning =
@@ -2741,6 +2764,188 @@ static void MPEvaluateInitialIfNeeded(__unsafe_unretained MPAutoScreenTracker * 
     if (!hasPending) MPScheduleSettle(t, targetScene, targetRoot);
 }
 
+static void MPInitializeAppearanceTrackingState(void) {
+    static dispatch_once_t stateOnceToken;
+    dispatch_once(&stateOnceToken, ^{
+        sAppearanceLock = [[NSLock alloc] init];
+        sAppearedControllers = [NSHashTable hashTableWithOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)];
+        sLifecycleSeenControllers = [NSHashTable hashTableWithOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)];
+        sViewDidAppearWaiters = [NSMapTable weakToStrongObjectsMapTable];
+    });
+}
+
+static void MPCompleteViewDidAppearWaiters(UIViewController *vc) {
+    if (!sAppearanceLock) return;
+    NSMutableArray<MPViewDidAppearWaiter *> *ready = nil;
+    [sAppearanceLock lock];
+    [sLifecycleSeenControllers addObject:vc];
+    [sAppearedControllers addObject:vc];
+    NSMutableArray<MPViewDidAppearWaiter *> *waiters = [sViewDidAppearWaiters objectForKey:vc];
+    if (waiters.count > 0) {
+        ready = [[NSMutableArray alloc] initWithCapacity:waiters.count];
+        for (MPViewDidAppearWaiter *waiter in waiters) {
+            if (!waiter->_completed) {
+                waiter->_completed = YES;
+                [ready addObject:waiter];
+            }
+        }
+        [sViewDidAppearWaiters removeObjectForKey:vc];
+    }
+    [sAppearanceLock unlock];
+    for (MPViewDidAppearWaiter *waiter in ready) {
+        void (^cb)(BOOL) = waiter->_completion;
+        waiter->_completion = nil;
+        if (cb) cb(YES);
+    }
+}
+
+static void MPRecordViewDidDisappear(UIViewController *vc) {
+    if (!sAppearanceLock) return;
+    [sAppearanceLock lock];
+    [sLifecycleSeenControllers addObject:vc];
+    [sAppearedControllers removeObject:vc];
+    [sAppearanceLock unlock];
+}
+
+static BOOL MPViewAppearsVisibleInWindow(UIView *view, UIWindow *window) {
+    if (!view || !window || window.isHidden) return NO;
+    UIView *current = view;
+    while (current) {
+        if (current.isHidden || current.alpha <= 0.01) {
+            return NO;
+        }
+        if (current == window) {
+            return YES;
+        }
+        current = current.superview;
+    }
+    return NO;
+}
+
+static BOOL MPControllerAppearsSettledForSeeding(UIViewController *vc, UIWindow *window) {
+    if (!vc || !vc.isViewLoaded) return NO;
+    if (vc.isBeingPresented ||
+        vc.isBeingDismissed ||
+        vc.isMovingToParentViewController ||
+        vc.isMovingFromParentViewController ||
+        vc.transitionCoordinator != nil) {
+        return NO;
+    }
+    return MPViewAppearsVisibleInWindow(vc.view, window);
+}
+
+static BOOL MPControllerIsSettledInWindow(UIViewController *vc) {
+    return vc != nil && vc.isViewLoaded && MPControllerAppearsSettledForSeeding(vc, vc.view.window);
+}
+
+static BOOL MPControllerHasLifecycleBeenSeen(UIViewController *vc) {
+    if (!vc) return NO;
+    MPInitializeAppearanceTrackingState();
+    [sAppearanceLock lock];
+    BOOL seen = [sLifecycleSeenControllers containsObject:vc];
+    [sAppearanceLock unlock];
+    return seen;
+}
+
+static void MPCollectSettledControllers(UIViewController *vc,
+                                        UIWindow *window,
+                                        NSHashTable<UIViewController *> *visited,
+                                        NSMutableArray<UIViewController *> *toSeed,
+                                        NSUInteger depth) {
+    if (!vc || depth >= 32 || [visited containsObject:vc]) return;
+    [visited addObject:vc];
+
+    UIViewController *presented = vc.presentedViewController;
+    if (presented && !presented.isBeingDismissed) {
+        MPCollectSettledControllers(presented, window, visited, toSeed, depth + 1);
+    }
+
+    BOOL settled = MPControllerAppearsSettledForSeeding(vc, window);
+    if (settled) {
+        [toSeed addObject:vc];
+    } else if (vc.isBeingPresented ||
+               vc.isBeingDismissed ||
+               vc.isMovingToParentViewController ||
+               vc.isMovingFromParentViewController ||
+               vc.transitionCoordinator != nil) {
+        return;
+    }
+
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)vc;
+        MPCollectSettledControllers(nav.topViewController, window, visited, toSeed, depth + 1);
+        return;
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        UITabBarController *tab = (UITabBarController *)vc;
+        MPCollectSettledControllers(tab.selectedViewController, window, visited, toSeed, depth + 1);
+        return;
+    }
+    if ([vc isKindOfClass:[UISplitViewController class]]) {
+        for (UIViewController *child in ((UISplitViewController *)vc).viewControllers) {
+            MPCollectSettledControllers(child, window, visited, toSeed, depth + 1);
+        }
+        return;
+    }
+#if !TARGET_OS_TV
+    if ([vc isKindOfClass:[UIPageViewController class]]) {
+        for (UIViewController *page in ((UIPageViewController *)vc).viewControllers) {
+            MPCollectSettledControllers(page, window, visited, toSeed, depth + 1);
+        }
+        return;
+    }
+#endif
+    if (settled) {
+        for (UIViewController *child in vc.childViewControllers) {
+            MPCollectSettledControllers(child, window, visited, toSeed, depth + 1);
+        }
+    }
+}
+
+static void MPSeedAlreadyVisibleControllers(void) {
+    if ([MPStateMachine_PRIVATE isAppExtension] || ![NSThread isMainThread]) return;
+    MPInitializeAppearanceTrackingState();
+    UIApplication *app = MPSharedApp();
+    if (!app) return;
+    NSMutableArray<UIWindow *> *windows = [[NSMutableArray alloc] init];
+    NSArray<UIWindowScene *> *scenes = MPConnectedWindowScenes(app);
+    if (scenes.count > 0) {
+        for (UIWindowScene *scene in scenes) {
+            if (scene.activationState != UISceneActivationStateForegroundActive &&
+                scene.activationState != UISceneActivationStateForegroundInactive) {
+                continue;
+            }
+            for (UIWindow *window in scene.windows) {
+                if (window && !window.isHidden && window.rootViewController != nil) {
+                    [windows addObject:window];
+                }
+            }
+        }
+    } else {
+        NSArray<UIWindow *> *legacy = MPLegacyWindows(app);
+        for (UIWindow *window in legacy) {
+            if (window && !window.isHidden && window.rootViewController != nil) {
+                [windows addObject:window];
+            }
+        }
+    }
+    if (windows.count == 0) return;
+    NSHashTable<UIViewController *> *visited =
+        [NSHashTable hashTableWithOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)];
+    NSMutableArray<UIViewController *> *toSeed = [[NSMutableArray alloc] init];
+    for (UIWindow *window in windows) {
+        MPCollectSettledControllers(window.rootViewController, window, visited, toSeed, 0);
+    }
+    if (toSeed.count == 0) return;
+    [sAppearanceLock lock];
+    for (UIViewController *vc in toSeed) {
+        if (![sLifecycleSeenControllers containsObject:vc]) {
+            [sAppearedControllers addObject:vc];
+        }
+    }
+    [sAppearanceLock unlock];
+}
+
 static void MPSwizzleLifecycle(SEL selector, BOOL isAppear) {
     Method method = class_getInstanceMethod([UIViewController class], selector);
     if (!method) return;
@@ -2750,18 +2955,31 @@ static void MPSwizzleLifecycle(SEL selector, BOOL isAppear) {
         original(receiver, selector, animated);
         if ([receiver isKindOfClass:[UIViewController class]]) {
             UIViewController *vc = (UIViewController *)receiver;
-            if (isAppear) [[MPAutoScreenTracker shared] handleViewDidAppear:vc];
-            else [[MPAutoScreenTracker shared] handleViewDidDisappear:vc];
+            if (isAppear) {
+                [[MPAutoScreenTracker shared] handleViewDidAppear:vc];
+                MPCompleteViewDidAppearWaiters(vc);
+            } else {
+                MPRecordViewDidDisappear(vc);
+                [[MPAutoScreenTracker shared] handleViewDidDisappear:vc];
+            }
         }
     });
     method_setImplementation(method, replacement);
 }
 
 static void MPInstallHooksOnce(void) {
+    MPInitializeAppearanceTrackingState();
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         MPSwizzleLifecycle(@selector(viewDidAppear:), YES);
         MPSwizzleLifecycle(@selector(viewDidDisappear:), NO);
+        if ([NSThread isMainThread]) {
+            MPSeedAlreadyVisibleControllers();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MPSeedAlreadyVisibleControllers();
+            });
+        }
     });
 }
 
@@ -2800,6 +3018,168 @@ static void MPInstallHooksOnce(void) {
 
 + (void)setWrapperMissingRouteWarningDelayOverride:(NSTimeInterval)override {
     sWrapperMissingRouteWarningDelayOverride = override;
+}
+
++ (NSTimeInterval)earlyPlacementAppearTimeoutOverride {
+    return sEarlyPlacementAppearTimeoutOverride;
+}
+
++ (void)setEarlyPlacementAppearTimeoutOverride:(NSTimeInterval)override {
+    sEarlyPlacementAppearTimeoutOverride = override;
+}
+
++ (void)installAppearanceHooksIfNeeded {
+    if ([MPStateMachine_PRIVATE isAppExtension]) {
+        return;
+    }
+    MPInstallHooksOnce();
+}
+
++ (void)seedAlreadyVisibleControllers {
+    MPSeedAlreadyVisibleControllers();
+}
+
++ (BOOL)hasViewControllerAppeared:(UIViewController *)viewController {
+    if (!viewController) return NO;
+    MPInitializeAppearanceTrackingState();
+    [sAppearanceLock lock];
+    BOOL appeared = [sAppearedControllers containsObject:viewController];
+    [sAppearanceLock unlock];
+    return appeared;
+}
+
++ (void)waitForViewDidAppear:(UIViewController *)viewController
+                     timeout:(NSTimeInterval)timeout
+                  completion:(void (^)(BOOL appeared))completion {
+    if (!completion) return;
+    if (!viewController) {
+        completion(NO);
+        return;
+    }
+    MPInitializeAppearanceTrackingState();
+    MPViewDidAppearWaiter *waiter = [[MPViewDidAppearWaiter alloc] init];
+    waiter->_completion = [completion copy];
+    BOOL alreadyAppeared = NO;
+    [sAppearanceLock lock];
+    if ([sAppearedControllers containsObject:viewController]) {
+        alreadyAppeared = YES;
+        waiter->_completed = YES;
+    } else {
+        NSMutableArray<MPViewDidAppearWaiter *> *list = [sViewDidAppearWaiters objectForKey:viewController];
+        if (!list) {
+            list = [[NSMutableArray alloc] init];
+            [sViewDidAppearWaiters setObject:list forKey:viewController];
+        }
+        [list addObject:waiter];
+    }
+    [sAppearanceLock unlock];
+    if (alreadyAppeared) {
+        void (^cb)(BOOL) = waiter->_completion;
+        waiter->_completion = nil;
+        if (cb) cb(YES);
+        return;
+    }
+    NSTimeInterval effectiveTimeout = timeout >= 0.0 ? timeout : kMPEarlyPlacementAppearTimeout;
+    __weak UIViewController *weakVC = viewController;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(effectiveTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL timedOut = NO;
+        [sAppearanceLock lock];
+        if (!waiter->_completed) {
+            waiter->_completed = YES;
+            timedOut = YES;
+            UIViewController *strongVC = weakVC;
+            if (strongVC) {
+                NSMutableArray<MPViewDidAppearWaiter *> *list = [sViewDidAppearWaiters objectForKey:strongVC];
+                [list removeObjectIdenticalTo:waiter];
+                if (list.count == 0) {
+                    [sViewDidAppearWaiters removeObjectForKey:strongVC];
+                }
+            }
+        }
+        [sAppearanceLock unlock];
+        if (timedOut) {
+            void (^cb)(BOOL) = waiter->_completion;
+            waiter->_completion = nil;
+            if (cb) cb(NO);
+        }
+    });
+}
+
++ (void)resolveEarlyPlacementScreenViewIdWithStateMachine:(id)stateMachine
+                                       capturedGeneration:(uint64_t)capturedGeneration
+                                               completion:(void (^)(NSString * _Nullable screenViewId))completion {
+    NSTimeInterval timeout = sEarlyPlacementAppearTimeoutOverride >= 0.0
+        ? sEarlyPlacementAppearTimeoutOverride
+        : kMPEarlyPlacementAppearTimeout;
+    [self resolveEarlyPlacementScreenViewIdWithStateMachine:stateMachine
+                                         capturedGeneration:capturedGeneration
+                                                   deadline:NSProcessInfo.processInfo.systemUptime + timeout
+                                                 completion:completion];
+}
+
++ (void)resolveEarlyPlacementScreenViewIdWithStateMachine:(id)stateMachine
+                                       capturedGeneration:(uint64_t)capturedGeneration
+                                                 deadline:(CFTimeInterval)deadline
+                                               completion:(void (^)(NSString * _Nullable screenViewId))completion {
+    if (!completion) return;
+    id<MPStateMachineProtocol> sm = stateMachine;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!sm || sm.optOut || [sm screenViewIdGeneration] != capturedGeneration) {
+            completion(nil);
+            return;
+        }
+        if (![(id)sm respondsToSelector:@selector(mp_topVisibleControllerForEarlyPlacement:isOverlay:)]) {
+            completion([sm resolvePlacementScreenViewIdWithCallerId:nil]);
+            return;
+        }
+        BOOL isAmbiguous = NO;
+        BOOL isOverlay = NO;
+        UIViewController *topVC = [(MPStateMachine_PRIVATE *)sm mp_topVisibleControllerForEarlyPlacement:&isAmbiguous isOverlay:&isOverlay];
+        if (isAmbiguous || topVC == nil) {
+            completion(nil);
+            return;
+        }
+        if (isOverlay ||
+            [self hasViewControllerAppeared:topVC] ||
+            (!MPControllerHasLifecycleBeenSeen(topVC) && MPControllerIsSettledInWindow(topVC))) {
+            completion([sm resolvePlacementScreenViewIdWithCallerId:nil]);
+            return;
+        }
+        NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+        if (remaining <= 0.0) {
+            completion(nil);
+            return;
+        }
+        __weak UIViewController *weakTop = topVC;
+        [self waitForViewDidAppear:topVC timeout:remaining completion:^(BOOL appeared) {
+            void (^finish)(void) = ^{
+                if (!sm ||
+                    sm.optOut ||
+                    [sm screenViewIdGeneration] != capturedGeneration) {
+                    completion(nil);
+                    return;
+                }
+                BOOL nowAmbiguous = NO;
+                UIViewController *nowTop = [(MPStateMachine_PRIVATE *)sm mp_topVisibleControllerForEarlyPlacement:&nowAmbiguous isOverlay:nil];
+                UIViewController *expectedTop = weakTop;
+                if (nowAmbiguous || nowTop == nil || expectedTop == nil || nowTop != expectedTop) {
+                    completion(nil);
+                    return;
+                }
+                if (!MPControllerIsSettledInWindow(nowTop) &&
+                    (!appeared || NSProcessInfo.processInfo.systemUptime > deadline)) {
+                    completion(nil);
+                    return;
+                }
+                completion([sm resolvePlacementScreenViewIdWithCallerId:nil]);
+            };
+            if ([NSThread isMainThread]) {
+                finish();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), finish);
+            }
+        }];
+    });
 }
 
 - (instancetype)init {
