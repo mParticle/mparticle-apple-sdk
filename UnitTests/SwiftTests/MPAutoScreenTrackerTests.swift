@@ -7887,4 +7887,208 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(emitted.last?.tag, "home")
         XCTAssertTrue(emitted.dropFirst(3).allSatisfy { $0.tag != "stale-modal" && $0.tag != "refused" })
     }
+
+    func testWrapperHostWithoutRouteLogsSingleDebugWarningAfterDelayAndResetsPerSession() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let previousDelay = MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = previousDelay
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = 0.05
+        var debugWarnings: [String] = []
+        MParticle.sharedInstance().logLevel = .debug
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains("no wrapper route has been reported") {
+                debugWarnings.append(message)
+            }
+        }
+
+        tracker.configureCallbacks(isOptedOut: { false }, isManualLatched: { false })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        let firstWait = expectation(description: "wait for missing wrapper route debug warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            firstWait.fulfill()
+        }
+        wait(for: [firstWait], timeout: 2.0)
+
+        XCTAssertEqual(debugWarnings.count, 1)
+        XCTAssertTrue(debugWarnings.first?.contains("navigation tracking helper") == true)
+
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        let secondWait = expectation(description: "verify no duplicate warning in same session")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            secondWait.fulfill()
+        }
+        wait(for: [secondWait], timeout: 2.0)
+        XCTAssertEqual(debugWarnings.count, 1)
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        let resetWait = expectation(description: "wait for warning in new session")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            resetWait.fulfill()
+        }
+        wait(for: [resetWait], timeout: 2.0)
+        XCTAssertEqual(debugWarnings.count, 2)
+    }
+
+    func testWrapperHostMissingRouteWarningSuppressedWhenRouteArrivesOrFlagOffOrExcluded() {
+        let tracker = MPAutoScreenTracker()
+        let host = FlutterViewController()
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        let previousDelay = MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = previousDelay
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = 0.05
+        var debugWarnings: [String] = []
+        MParticle.sharedInstance().logLevel = .debug
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains("no wrapper route has been reported") {
+                debugWarnings.append(message)
+            }
+        }
+
+        tracker.configureCallbacks(isOptedOut: { false }, isManualLatched: { false })
+        tracker.configureWrapperEmitCallback { _, _, _, _, completion in completion(true) }
+
+        tracker.setEnabled(false, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        let disabledWait = expectation(description: "verify disabled flag suppresses warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            disabledWait.fulfill()
+        }
+        wait(for: [disabledWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home-1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+
+        let routeWait = expectation(description: "verify route arrival suppresses warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            routeWait.fulfill()
+        }
+        wait(for: [routeWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        tracker.resetAllState()
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.setNoTrack(true, for: host)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+
+        let excludedWait = expectation(description: "verify excluded host suppresses warning")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            excludedWait.fulfill()
+        }
+        wait(for: [excludedWait], timeout: 2.0)
+        XCTAssertTrue(debugWarnings.isEmpty)
+    }
+
+    func testWrapperSheetReappearanceDoesNotEmitUnderlyingNativeScreen() {
+        let tracker = MPAutoScreenTracker()
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer {
+            home.stubbedPresentedController = nil
+            teardownWindow(window)
+        }
+
+        let previousDelay = MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride
+        let previousLevel = MParticle.sharedInstance().logLevel
+        let previousLogger = MParticle.sharedInstance().customLogger
+        defer {
+            MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = previousDelay
+            MParticle.sharedInstance().logLevel = previousLevel
+            MParticle.sharedInstance().customLogger = previousLogger
+        }
+
+        MPAutoScreenTracker.wrapperMissingRouteWarningDelayOverride = 0.05
+        var debugWarnings: [String] = []
+        MParticle.sharedInstance().logLevel = .debug
+        MParticle.sharedInstance().customLogger = { message in
+            if message.contains("no wrapper route has been reported") {
+                debugWarnings.append(message)
+            }
+        }
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+        XCTAssertEqual(nativeEmitted, ["SamplePresentingViewController"])
+
+        let sheet = RNSScreen()
+        #if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+        #else
+        sheet.modalPresentationStyle = .overCurrentContext
+        #endif
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        home.stubbedPresentedController = sheet
+        sheet.stubbedPresentingController = home
+
+        tracker.reportWrapperRoute(
+            name: "/sheet",
+            routeKey: "/sheet-1",
+            attributes: nil,
+            controller: sheet,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/sheet"])
+
+        tracker.handleViewDidAppear(sheet)
+        drainMainQueue(description: "wrapper sheet reappearance does not emit native presenter")
+        XCTAssertEqual(nativeEmitted, ["SamplePresentingViewController"])
+        XCTAssertEqual(wrapperEmitted, ["/sheet"])
+        XCTAssertTrue(debugWarnings.isEmpty)
+
+        tracker.resetAllState()
+        tracker.setEnabled(true, installSwizzles: false)
+        tracker.handleViewDidAppear(sheet)
+        let warnWait = expectation(description: "wrapper sheet without route warns without emitting native presenter")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            warnWait.fulfill()
+        }
+        wait(for: [warnWait], timeout: 2.0)
+        XCTAssertEqual(nativeEmitted, ["SamplePresentingViewController"])
+        XCTAssertEqual(debugWarnings.count, 1)
+    }
 }

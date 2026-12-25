@@ -11,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (class, nonatomic, readonly, copy) NSString *autoPageViewAttributeKey;
 @property (class, nonatomic, copy, nullable) BOOL (^isWindowSceneEligibleOverride)(UIWindowScene *scene);
 @property (class, nonatomic, copy, nullable) NSArray<UIWindowScene *> * (^connectedWindowScenesOverride)(UIApplication *application);
+@property (class, nonatomic) NSTimeInterval wrapperMissingRouteWarningDelayOverride;
 
 @property (nonatomic, readonly) BOOL isEnabled;
 @property (nonatomic, readonly) BOOL isAutoScreenTrackingActive;

@@ -42,6 +42,12 @@ NSString * _Nullable MPForwardQueueParametersGetWrapperRouteKey(id parameters) {
 
 static BOOL (^ _Nullable sIsWindowSceneEligibleOverride)(UIWindowScene *scene) = nil;
 static NSArray<UIWindowScene *> * (^ _Nullable sConnectedWindowScenesOverride)(UIApplication *application) = nil;
+static NSTimeInterval sWrapperMissingRouteWarningDelayOverride = -1.0;
+
+static const NSTimeInterval kMPWrapperMissingRouteWarningDelay = 5.0;
+static NSString *const kMPWrapperMissingRouteWarning =
+    @"Automatic screen tracking is enabled on a wrapper host, but no wrapper route has been reported. "
+    @"Attach your wrapper SDK's navigation tracking helper (or report routes via mp_reportWrapperRoute) so screen views are logged.";
 
 static const char *const kExplicitSystemCSV =
     ",UIAlertController,SFSafariViewController,UIActivityViewController,"
@@ -179,6 +185,11 @@ static const char *const kUnnamedHostingRootsCSV =
     BOOL _observing;
     BOOL _hasLoggedInitialScreenInSession;
     BOOL _hasLoggedManualLatchWrapperWarning;
+    BOOL _hasLoggedMissingRouteWrapperWarning;
+    BOOL _hasPendingMissingRouteWarning;
+    uint64_t _missingRouteWarningSequence;
+    uintptr_t _pendingMissingRouteWarningSceneKey;
+    __weak UIViewController * _Nullable _pendingMissingRouteWarningHost;
     BOOL _lastNotifiedActiveState;
     BOOL _notifyingObservers;
     BOOL _pendingObserverNotify;
@@ -1702,12 +1713,20 @@ static MPAutoScreenSceneState *MPStateLocked(__unsafe_unretained MPAutoScreenTra
     return created;
 }
 
+static void MPCancelMissingRouteWarningLocked(__unsafe_unretained MPAutoScreenTracker *t) {
+    t->_missingRouteWarningSequence += 1;
+    t->_hasPendingMissingRouteWarning = NO;
+    t->_pendingMissingRouteWarningSceneKey = 0;
+    t->_pendingMissingRouteWarningHost = nil;
+}
+
 static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t,
                                BOOL preserveClaims,
                                BOOL reemitPreservedClaims,
                                BOOL preserveWrapperRoutes) {
     t->_stateGeneration += 1;
     t->_hasLoggedInitialScreenInSession = NO;
+    MPCancelMissingRouteWarningLocked(t);
     [t->_pendingSwiftUIClaims removeAllObjects];
     [t->_pendingAutoEmissions removeAllObjects];
     [t->_wrapperRouteScreenViewIds removeAllObjects];
@@ -2295,6 +2314,9 @@ static void MPRollbackEmission(__unsafe_unretained MPAutoScreenTracker *t,
 }
 
 static void MPScheduleSettle(__unsafe_unretained MPAutoScreenTracker *t, __unsafe_unretained UIWindowScene * _Nullable scene, __unsafe_unretained UIViewController * _Nullable rootHint);
+static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoScreenTracker *t,
+                                                    __unsafe_unretained UIWindowScene * _Nullable scene,
+                                                    __unsafe_unretained UIViewController * _Nullable rootHint);
 
 static void MPScheduleSettleForWindow(__unsafe_unretained MPAutoScreenTracker *t,
                                       __unsafe_unretained UIWindow * _Nullable window,
@@ -2772,6 +2794,14 @@ static void MPInstallHooksOnce(void) {
     sConnectedWindowScenesOverride = [override copy];
 }
 
++ (NSTimeInterval)wrapperMissingRouteWarningDelayOverride {
+    return sWrapperMissingRouteWarningDelayOverride;
+}
+
++ (void)setWrapperMissingRouteWarningDelayOverride:(NSTimeInterval)override {
+    sWrapperMissingRouteWarningDelayOverride = override;
+}
+
 - (instancetype)init {
     if ((self = [super init])) {
         _lock = [[NSLock alloc] init];
@@ -2922,12 +2952,14 @@ static void MPInstallHooksOnce(void) {
 
 - (void)resetSessionState {
     [_lock lock];
+    _hasLoggedMissingRouteWrapperWarning = NO;
     MPClearStateLocked(self, YES, YES, YES);
     [_lock unlock];
 }
 
 - (void)resetWorkspaceState {
     [_lock lock];
+    _hasLoggedMissingRouteWrapperWarning = NO;
     if (_hasStateMachine) {
         if (_stateMachine != nil) {
             [_retiredStateMachines addObject:_stateMachine];
@@ -2946,6 +2978,7 @@ static void MPInstallHooksOnce(void) {
 
 - (void)resetAllState {
     [_lock lock];
+    _hasLoggedMissingRouteWrapperWarning = NO;
     [_retiredStateMachines removeAllObjects];
     MPClearStateLocked(self, NO, NO, NO);
     [_lock unlock];
@@ -3067,6 +3100,11 @@ static void MPInstallHooksOnce(void) {
         [_lock unlock];
         return;
     }
+    [_lock lock];
+    if (_hasPendingMissingRouteWarning && _pendingMissingRouteWarningSceneKey == key) {
+        MPCancelMissingRouteWarningLocked(self);
+    }
+    [_lock unlock];
 
     BOOL sceneEligible = resolvedScene
         ? MPIsEligibleScene(resolvedScene)
@@ -3788,8 +3826,15 @@ static void MPInstallHooksOnce(void) {
             }
         }
         [_lock unlock];
-        if (shouldReemitWrapper && MPIsResolvedPrimaryWindow(window)) {
-            MPScheduleSettle(self, scene, window.rootViewController ?: viewController);
+        BOOL isWrapperAppearance = !MPHasNoTrack(self, viewController) &&
+            (MPIsWrapperControllerClass(self, [viewController class]) ||
+             (viewController.isViewLoaded && viewController.view && MPIsWrapperViewClass(self, [viewController.view class])));
+        if (MPIsResolvedPrimaryWindow(window)) {
+            if (shouldReemitWrapper) {
+                MPScheduleSettle(self, scene, window.rootViewController ?: viewController);
+            } else if (isWrapperAppearance) {
+                MPScheduleMissingRouteWarningEvaluation(self, scene, window.rootViewController ?: viewController);
+            }
         }
         return;
     }
@@ -3987,6 +4032,243 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
     MPScheduleSettle(self, resolvedScene, rootHint);
 }
 
+static BOOL MPWrapperRouteMatchesHost(__unsafe_unretained MPAutoScreenWrapperRouteRecord * _Nullable rec,
+                                      __unsafe_unretained UIViewController *host) {
+    if (!rec) return NO;
+    if (!rec->_hadHostController) return YES;
+    UIViewController *owner = rec->_hostController;
+    if (!owner) return NO;
+    return owner == host ||
+           MPIsSameOrParentDescendant(owner, host) ||
+           MPIsSameOrParentDescendant(host, owner);
+}
+
+static UIViewController * _Nullable MPFindVisibleWrapperHost(__unsafe_unretained MPAutoScreenTracker *t,
+                                                             __unsafe_unretained UIViewController *root,
+                                                             BOOL followPresented,
+                                                             NSInteger depth) {
+    if (!root || depth >= 32) return nil;
+    if (followPresented) {
+        UIViewController *presented = root.presentedViewController;
+        if (presented && !presented.isBeingDismissed) {
+            UIViewController *nested = MPFindVisibleWrapperHost(t, presented, YES, depth + 1);
+            if (nested) return nested;
+            if (MPHasNoTrackOnVisiblePath(t, presented, 0, NULL) || MPIsOpaqueFullScreen(presented)) return nil;
+            return MPFindVisibleWrapperHost(t, root, NO, depth + 1);
+        }
+    }
+    NSInteger kind = MPClassifyController(t, root);
+    if (kind == 3) return MPIsControllerVisible(root) ? root : nil;
+    if (kind == 1 || kind == 2 || kind == 8) return nil;
+    if ([root isKindOfClass:[UINavigationController class]]) {
+        UIViewController *child = ((UINavigationController *)root).topViewController;
+        return (child && child != root) ? MPFindVisibleWrapperHost(t, child, followPresented, depth + 1) : nil;
+    }
+    if ([root isKindOfClass:[UITabBarController class]]) {
+        UIViewController *selected = ((UITabBarController *)root).selectedViewController;
+        return (selected && selected != root) ? MPFindVisibleWrapperHost(t, selected, followPresented, depth + 1) : nil;
+    }
+    if ([root isKindOfClass:[UISplitViewController class]]) {
+        UISplitViewController *split = (UISplitViewController *)root;
+        NSArray<UIViewController *> *vcs = split.viewControllers;
+        for (NSUInteger i = vcs.count; i > 0; ) {
+            UIViewController *child = vcs[--i];
+            if (child != root && MPIsControllerVisible(child) && !MPHasNoTrack(t, child)) {
+                UIViewController *nested = MPFindVisibleWrapperHost(t, child, followPresented, depth + 1);
+                if (nested) return nested;
+            }
+        }
+        return nil;
+    }
+#if !TARGET_OS_TV
+    if ([root isKindOfClass:[UIPageViewController class]]) {
+        NSArray<UIViewController *> *pages = ((UIPageViewController *)root).viewControllers;
+        UIViewController *first = (pages.count == 1) ? pages.firstObject : nil;
+        return (first && first != root) ? MPFindVisibleWrapperHost(t, first, followPresented, depth + 1) : nil;
+    }
+#endif
+    UIViewController *fullChild = MPFullBoundsChild(root);
+    if (fullChild) {
+        return MPFindVisibleWrapperHost(t, fullChild, followPresented, depth + 1);
+    }
+    return nil;
+}
+
+static void MPScheduleMissingRouteWarning(__unsafe_unretained MPAutoScreenTracker *t,
+                                          __unsafe_unretained UIViewController *wrapperHost,
+                                          __unsafe_unretained UIViewController *root,
+                                          __unsafe_unretained UIWindowScene * _Nullable scene,
+                                          uintptr_t sceneKey) {
+    [t->_lock lock];
+    if (t->_hasLoggedMissingRouteWrapperWarning || !t->_enabled) {
+        [t->_lock unlock];
+        return;
+    }
+    if (t->_hasPendingMissingRouteWarning &&
+        t->_pendingMissingRouteWarningHost == wrapperHost &&
+        t->_pendingMissingRouteWarningSceneKey == sceneKey) {
+        [t->_lock unlock];
+        return;
+    }
+    uint64_t gen = t->_stateGeneration;
+    if (++t->_missingRouteWarningSequence == 0) t->_missingRouteWarningSequence = 1;
+    uint64_t token = t->_missingRouteWarningSequence;
+    t->_hasPendingMissingRouteWarning = YES;
+    t->_pendingMissingRouteWarningSceneKey = sceneKey;
+    t->_pendingMissingRouteWarningHost = wrapperHost;
+    NSTimeInterval delay = sWrapperMissingRouteWarningDelayOverride >= 0.0
+        ? sWrapperMissingRouteWarningDelayOverride
+        : kMPWrapperMissingRouteWarningDelay;
+    [t->_lock unlock];
+
+    __weak MPAutoScreenTracker *weakSelf = t;
+    __weak UIViewController *weakHost = wrapperHost;
+    __weak UIViewController *weakRoot = root;
+    __weak UIWindowScene *weakScene = scene;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MPAutoScreenTracker *strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        [strongSelf->_lock lock];
+        BOOL stillCurrent = (strongSelf->_missingRouteWarningSequence == token &&
+                             strongSelf->_hasPendingMissingRouteWarning &&
+                             strongSelf->_stateGeneration == gen &&
+                             !strongSelf->_hasLoggedMissingRouteWrapperWarning &&
+                             strongSelf->_enabled);
+        if (stillCurrent) {
+            strongSelf->_hasPendingMissingRouteWarning = NO;
+            strongSelf->_pendingMissingRouteWarningSceneKey = 0;
+            strongSelf->_pendingMissingRouteWarningHost = nil;
+        }
+        [strongSelf->_lock unlock];
+
+        UIViewController *strongHost = weakHost;
+        UIViewController *strongRoot = weakRoot;
+        UIWindowScene *strongScene = weakScene;
+        if (!stillCurrent || !strongHost || !strongRoot) return;
+
+        if (!MPCanTrackNow(strongSelf)) return;
+        UIApplication *app = MPSharedApp();
+        BOOL sceneOk = strongScene
+            ? MPIsEligibleScene(strongScene)
+            : (MPConnectedWindowScenes(app).count == 0 && (!app || app.applicationState != UIApplicationStateBackground));
+        if (!sceneOk) return;
+        UIWindow *hostWindow = strongHost.viewIfLoaded.window;
+        if (!hostWindow || hostWindow.isHidden) return;
+        if (strongScene && hostWindow.windowScene != strongScene) return;
+        if (MPControllerOrAncestorHasNoTrack(strongSelf, strongHost, nil)) return;
+        UIViewController *currentWrapperHost = MPFindVisibleWrapperHost(strongSelf, strongRoot, YES, 0);
+        if (currentWrapperHost != strongHost) return;
+
+        MParticle *mp = [MParticle sharedInstance];
+        BOOL debugEnabled = (mp != nil && mp.logLevel >= MPILogLevelDebug && mp.logLevel != MPILogLevelNone);
+        if (!debugEnabled) return;
+
+        uintptr_t checkKey = MPSceneKey(strongScene ?: hostWindow.windowScene);
+        BOOL shouldLog = NO;
+        [strongSelf->_lock lock];
+        BOOL staleAfterChecks = (strongSelf->_missingRouteWarningSequence != token ||
+                                 strongSelf->_stateGeneration != gen ||
+                                 strongSelf->_hasLoggedMissingRouteWrapperWarning ||
+                                 !strongSelf->_enabled);
+        if (!staleAfterChecks) {
+            MPAutoScreenSceneState *s = MPFindStateLocked(strongSelf, checkKey);
+            BOOL hasMatchingRoute = (s && MPWrapperRouteMatchesHost(s->_wrapperRoute, strongHost)) ||
+                                    ([strongSelf->_pendingUnattachedWrapperRoutes objectForKey:strongHost] != nil);
+            if (!hasMatchingRoute) {
+                strongSelf->_hasLoggedMissingRouteWrapperWarning = YES;
+                shouldLog = YES;
+            }
+        }
+        [strongSelf->_lock unlock];
+
+        if (shouldLog) {
+            MPILogDebug(@"%@", kMPWrapperMissingRouteWarning);
+        }
+    });
+}
+
+static void MPUpdateMissingRouteWarningForNonEmittedEvaluation(__unsafe_unretained MPAutoScreenTracker *t,
+                                                               __unsafe_unretained UIViewController *root,
+                                                               __unsafe_unretained UIWindowScene * _Nullable resolvedScene,
+                                                               uintptr_t key) {
+    UIViewController *wrapperHost = MPFindVisibleWrapperHost(t, root, YES, 0);
+    if (wrapperHost == nil) {
+        [t->_lock lock];
+        if (t->_hasPendingMissingRouteWarning && t->_pendingMissingRouteWarningSceneKey == key) {
+            MPCancelMissingRouteWarningLocked(t);
+        }
+        [t->_lock unlock];
+        return;
+    }
+    BOOL hasMatchingRoute = NO;
+    [t->_lock lock];
+    MPAutoScreenSceneState *s = MPFindStateLocked(t, key);
+    hasMatchingRoute = (s && MPWrapperRouteMatchesHost(s->_wrapperRoute, wrapperHost)) ||
+                       ([t->_pendingUnattachedWrapperRoutes objectForKey:wrapperHost] != nil);
+    if (hasMatchingRoute && t->_hasPendingMissingRouteWarning && t->_pendingMissingRouteWarningSceneKey == key) {
+        MPCancelMissingRouteWarningLocked(t);
+    }
+    [t->_lock unlock];
+    if (!hasMatchingRoute) {
+        MPScheduleMissingRouteWarning(t, wrapperHost, root, resolvedScene, key);
+    }
+}
+
+static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoScreenTracker *t,
+                                                    __unsafe_unretained UIWindowScene * _Nullable scene,
+                                                    __unsafe_unretained UIViewController * _Nullable rootHint) {
+    [t->_lock lock];
+    if (!t->_enabled || t->_hasLoggedMissingRouteWrapperWarning) {
+        [t->_lock unlock];
+        return;
+    }
+    uint64_t gen = t->_stateGeneration;
+    [t->_lock unlock];
+
+    __weak MPAutoScreenTracker *weakSelf = t;
+    __weak UIWindowScene *weakScene = scene;
+    __weak UIViewController *weakHint = rootHint;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MPAutoScreenTracker *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf->_lock lock];
+        BOOL sameGen = (strongSelf->_stateGeneration == gen &&
+                        strongSelf->_enabled &&
+                        !strongSelf->_hasLoggedMissingRouteWrapperWarning);
+        [strongSelf->_lock unlock];
+        if (!sameGen || !MPCanTrackNow(strongSelf)) return;
+
+        UIWindowScene *strongScene = weakScene;
+        UIViewController *strongHint = weakHint;
+        UIApplication *app = MPSharedApp();
+        BOOL sceneOk = strongScene
+            ? MPIsEligibleScene(strongScene)
+            : (MPConnectedWindowScenes(app).count == 0 && (!app || app.applicationState != UIApplicationStateBackground));
+        if (!sceneOk) return;
+
+        UIViewController *resolvedRoot = nil;
+        if (strongScene) {
+            NSArray<UIWindow *> *sceneWindows = strongScene.windows;
+            UIWindow *hintWindow = strongHint.viewIfLoaded.window;
+            if (hintWindow && !MPWindowsContain(sceneWindows, hintWindow) &&
+                !hintWindow.isHidden && hintWindow.windowLevel == UIWindowLevelNormal &&
+                hintWindow.windowScene == strongScene) {
+                resolvedRoot = hintWindow.rootViewController ?: strongHint;
+            } else {
+                resolvedRoot = MPPrimaryWindow(sceneWindows).rootViewController;
+            }
+        } else {
+            NSArray<UIWindow *> *legacy = MPLegacyWindows(app);
+            UIWindow *hintWindow = strongHint.viewIfLoaded.window;
+            resolvedRoot = (legacy && hintWindow && MPWindowsContain(legacy, hintWindow))
+                ? MPPrimaryWindow(legacy).rootViewController : strongHint;
+        }
+        if (!resolvedRoot) return;
+        MPUpdateMissingRouteWarningForNonEmittedEvaluation(strongSelf, resolvedRoot, strongScene, MPSceneKey(strongScene));
+    });
+}
+
 - (void)evaluateVisibleScreenNowWithRoot:(UIViewController *)root scene:(nullable UIWindowScene *)scene {
     if (!MPCanTrackNow(self) || (scene && !MPIsEligibleScene(scene))) return;
     UIViewController *leaf = MPResolveLeaf(self, root, YES, 0, NO);
@@ -4044,7 +4326,15 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
             }
             [_lock unlock];
         }
+        MPUpdateMissingRouteWarningForNonEmittedEvaluation(self, root, resolvedScene, key);
         return;
+    }
+    if (hasTrackableLeaf) {
+        [_lock lock];
+        if (_hasPendingMissingRouteWarning && _pendingMissingRouteWarningSceneKey == key) {
+            MPCancelMissingRouteWarningLocked(self);
+        }
+        [_lock unlock];
     }
 
     NSUInteger snapCount = snapshotPresentedClaims.count;
@@ -4464,6 +4754,7 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
                     MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
                 }
                 [_lock unlock];
+                MPUpdateMissingRouteWarningForNonEmittedEvaluation(self, root, resolvedScene, key);
                 return;
             }
             if (++_emissionSequence == 0) _emissionSequence = 1;
@@ -4862,6 +5153,12 @@ static void MPSettleRemainingActiveScene(__unsafe_unretained MPAutoScreenTracker
 - (void)handleSceneDidEnterBackground:(NSNotification *)notification {
     if (![notification.object isKindOfClass:[UIWindowScene class]]) return;
     UIWindowScene *scene = (UIWindowScene *)notification.object;
+    uintptr_t sceneKey = MPSceneKey(scene);
+    [_lock lock];
+    if (_hasPendingMissingRouteWarning && _pendingMissingRouteWarningSceneKey == sceneKey) {
+        MPCancelMissingRouteWarningLocked(self);
+    }
+    [_lock unlock];
     MPSettleRemainingActiveScene(self, scene);
 }
 
