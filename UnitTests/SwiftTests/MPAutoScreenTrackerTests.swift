@@ -8161,4 +8161,848 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         wait(for: [staleExp], timeout: 2.0)
         XCTAssertNil(staleId)
     }
+
+    #if canImport(SwiftUI)
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testRestoringSuspendedSwiftUIClaimDoesNotReemitUnrelatedWrapperRoute() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home-unrelated-wrapper",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "initial Home claim settles")
+
+        let wrapperModal = RNSScreen()
+        wrapperModal.view.frame = window.bounds
+        window.addSubview(wrapperModal.view)
+        nav.stubbedPresentedController = wrapperModal
+        wrapperModal.stubbedPresentingController = nav
+
+        tracker.reportWrapperRoute(
+            name: "/wrapper-modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: wrapperModal,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/wrapper-modal"])
+        nativeEmitted.removeAll()
+
+        nav.stubbedPresentedController = nil
+        wrapperModal.stubbedPresentingController = nil
+        wrapperModal.view.removeFromSuperview()
+        hosting.addChild(wrapperModal)
+        wrapperModal.view.frame = hosting.view.bounds
+        hosting.view.addSubview(wrapperModal.view)
+        wrapperModal.didMove(toParent: hosting)
+        defer {
+            wrapperModal.willMove(toParent: nil)
+            wrapperModal.view.removeFromSuperview()
+            wrapperModal.removeFromParent()
+        }
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "Home claim restores without marking unrelated wrapper route pending")
+        XCTAssertEqual(nativeEmitted, ["Home"])
+        XCTAssertEqual(wrapperEmitted, ["/wrapper-modal"])
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "subsequent settle does not re-emit unrelated wrapper route")
+        XCTAssertEqual(nativeEmitted, ["Home"])
+        XCTAssertEqual(wrapperEmitted, ["/wrapper-modal"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testRestoringSuspendedSwiftUIClaimRollsBackWrapperReemitOnFailedClaimEmission() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var failHomeRestore = false
+        var holdNextHomeRestore = false
+        var heldHomeRestoreCompletion: ((Bool) -> Void)?
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            if failHomeRestore && name == "Home" {
+                completion(false)
+            } else if holdNextHomeRestore && name == "Home" {
+                holdNextHomeRestore = false
+                heldHomeRestoreCompletion = completion
+            } else {
+                completion(true)
+            }
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home-rollback-wrapper",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "initial Home claim settles")
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-rollback-wrapper",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Sheet claim suspends Home")
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+
+        tracker.reportWrapperRoute(
+            name: "/host-wrapper",
+            routeKey: "/host/1",
+            attributes: nil,
+            controller: hosting,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/host-wrapper"])
+        nativeEmitted.removeAll()
+
+        failHomeRestore = true
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "failed Home restore leaves wrapper route pending for explicit reports")
+        XCTAssertEqual(nativeEmitted, ["Home"])
+
+        tracker.reportWrapperRoute(
+            name: "/host-wrapper",
+            routeKey: "/host/1",
+            attributes: nil,
+            controller: hosting,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/host-wrapper", "/host-wrapper"])
+
+        failHomeRestore = false
+        holdNextHomeRestore = true
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(nativeEmitted, ["Home", "Home"])
+        XCTAssertNotNil(heldHomeRestoreCompletion)
+
+        tracker.reportWrapperRoute(
+            name: "/host-wrapper",
+            routeKey: "/host/1",
+            attributes: nil,
+            controller: hosting,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/host-wrapper", "/host-wrapper", "/host-wrapper"])
+
+        heldHomeRestoreCompletion?(true)
+        heldHomeRestoreCompletion = nil
+        drainMainQueue(description: "in-flight Home restore completes after explicit wrapper report")
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "subsequent settle does not automatically re-emit owner wrapper route")
+        XCTAssertEqual(wrapperEmitted, ["/host-wrapper", "/host-wrapper", "/host-wrapper"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testRestoringSuspendedSwiftUIClaimMarksContainingWrapperHostForReemit() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home-container-wrapper",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "initial Home claim settles inside container nav")
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-container-wrapper",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Sheet claim suspends Home inside container nav")
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+
+        tracker.reportWrapperRoute(
+            name: "/nav-wrapper",
+            routeKey: "/nav/1",
+            attributes: nil,
+            controller: nav,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+        nativeEmitted.removeAll()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "Home claim restore leaves containing nav wrapper route suppressed")
+        XCTAssertEqual(nativeEmitted, ["Home"])
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "subsequent settle does not automatically re-emit containing nav wrapper route")
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+
+        tracker.reportWrapperRoute(
+            name: "/nav-wrapper",
+            routeKey: "/nav/1",
+            attributes: nil,
+            controller: nav,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper", "/nav-wrapper"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testRestoringSuspendedSwiftUIClaimClearsInnerWrapperReemitWhenSheetHasClaim() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("MixedPage")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        let embeddedWrapper = RNSScreen()
+        hosting.addChild(embeddedWrapper)
+        embeddedWrapper.view.frame = hosting.view.bounds
+        hosting.view.addSubview(embeddedWrapper.view)
+        embeddedWrapper.didMove(toParent: hosting)
+        defer {
+            embeddedWrapper.willMove(toParent: nil)
+            embeddedWrapper.view.removeFromSuperview()
+            embeddedWrapper.removeFromParent()
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/embedded",
+            routeKey: "/embedded/1",
+            attributes: nil,
+            controller: embeddedWrapper,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.claimSwiftUIScreen(
+            name: "MixedPage",
+            claimId: "claim-mixed-page",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "MixedPage claim settles over embedded wrapper")
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-with-own-screen",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Sheet claim suspends MixedPage and marks wrapper pending")
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "closing sheet restores MixedPage and clears inner wrapper reemit")
+        XCTAssertEqual(nativeEmitted, ["MixedPage"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "subsequent settle emits no new view")
+        XCTAssertEqual(nativeEmitted, ["MixedPage"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        let secondSheet = SampleDismissableSheetController()
+        secondSheet.view.frame = window.bounds
+        window.addSubview(secondSheet.view)
+        nav.stubbedPresentedController = secondSheet
+        secondSheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-with-own-screen-2",
+            controller: secondSheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "second sheet claim suspends MixedPage again")
+
+        nav.stubbedPresentedController = nil
+        secondSheet.stubbedPresenting = nil
+        secondSheet.view.removeFromSuperview()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "closing second sheet restores MixedPage again")
+        XCTAssertEqual(nativeEmitted, ["MixedPage", "MixedPage"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "subsequent settle after second sheet still emits no wrapper view")
+        XCTAssertEqual(nativeEmitted, ["MixedPage", "MixedPage"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.reportWrapperRoute(
+            name: "/embedded",
+            routeKey: "/embedded/1",
+            attributes: nil,
+            controller: embeddedWrapper,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/embedded", "/embedded"])
+
+        tracker.claimSwiftUIScreen(
+            name: "MixedPage",
+            claimId: "claim-mixed-page-2",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "MixedPage re-claims over explicitly re-emitted wrapper")
+
+        let thirdSheet = SampleDismissableSheetController()
+        thirdSheet.view.frame = window.bounds
+        window.addSubview(thirdSheet.view)
+        nav.stubbedPresentedController = thirdSheet
+        thirdSheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-with-own-screen-3",
+            controller: thirdSheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "third sheet claim suspends MixedPage")
+
+        nav.stubbedPresentedController = nil
+        thirdSheet.stubbedPresenting = nil
+        thirdSheet.view.removeFromSuperview()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "closing third sheet restores MixedPage and clears inner wrapper reemit")
+        XCTAssertEqual(nativeEmitted, ["MixedPage", "MixedPage", "MixedPage"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded", "/embedded"])
+
+        tracker.releaseSwiftUIScreenClaim(
+            name: "MixedPage",
+            claimId: "claim-mixed-page-2",
+            for: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "releasing restored MixedPage re-arms inner wrapper route")
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "inner wrapper re-emits after restored claim release")
+        XCTAssertEqual(wrapperEmitted, ["/embedded", "/embedded", "/embedded"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testRestoringSuspendedSwiftUIClaimRollsBackInnerWrapperReemitOnFailure() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("MixedPage")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        let embeddedWrapper = RNSScreen()
+        hosting.addChild(embeddedWrapper)
+        embeddedWrapper.view.frame = hosting.view.bounds
+        hosting.view.addSubview(embeddedWrapper.view)
+        embeddedWrapper.didMove(toParent: hosting)
+        defer {
+            embeddedWrapper.willMove(toParent: nil)
+            embeddedWrapper.view.removeFromSuperview()
+            embeddedWrapper.removeFromParent()
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var failMixedPageRestore = false
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            if failMixedPageRestore && name == "MixedPage" {
+                completion(false)
+            } else {
+                completion(true)
+            }
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/embedded",
+            routeKey: "/embedded/1",
+            attributes: nil,
+            controller: embeddedWrapper,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.claimSwiftUIScreen(
+            name: "MixedPage",
+            claimId: "claim-mixed-page-rollback",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "MixedPage claim settles over embedded wrapper")
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-rollback",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Sheet claim suspends MixedPage and marks wrapper pending")
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+
+        failMixedPageRestore = true
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "failed MixedPage restore keeps inner wrapper needsReemit pending")
+        XCTAssertEqual(nativeEmitted, ["MixedPage"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.releaseSwiftUIScreenClaim(
+            name: "MixedPage",
+            claimId: "claim-mixed-page-rollback",
+            for: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "releasing failed claim preserves wrapper route with restored needsReemit")
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "wrapper route re-emits after rollback restored needsReemit")
+        XCTAssertEqual(wrapperEmitted, ["/embedded", "/embedded"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testRestoringSuspendedSwiftUIClaimKeepsOuterWrapperReemitWhenSheetHasClaim() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/nav-wrapper",
+            routeKey: "/nav/1",
+            attributes: nil,
+            controller: nav,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home-outer-wrapper",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Home claim settles inside nav wrapper")
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-outer-wrapper",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Sheet claim suspends Home and keeps outer wrapper pending")
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "Home claim restores with outer wrapper suppressed while Home is current")
+        XCTAssertEqual(nativeEmitted, ["Home"])
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "outer wrapper route does not replace current Home claim")
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+
+        tracker.releaseSwiftUIScreenClaim(
+            name: "Home",
+            claimId: "claim-home-outer-wrapper",
+            for: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "releasing Home claim allows outer wrapper route to re-emit")
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "outer wrapper route re-emits after Home claim is released")
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper", "/nav-wrapper"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testReleasingRestoredSwiftUIClaimRearmsContainingWrapperHost() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home-release-container-wrapper",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "initial Home claim settles inside container nav")
+
+        let sheet = SampleDismissableSheetController()
+        sheet.view.frame = window.bounds
+        window.addSubview(sheet.view)
+        nav.stubbedPresentedController = sheet
+        sheet.stubbedPresenting = nav
+        tracker.claimSwiftUIScreen(
+            name: "Sheet",
+            claimId: "claim-sheet-release-container-wrapper",
+            controller: sheet,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "Sheet claim suspends Home inside container nav")
+
+        nav.stubbedPresentedController = nil
+        sheet.stubbedPresenting = nil
+        sheet.view.removeFromSuperview()
+
+        tracker.reportWrapperRoute(
+            name: "/nav-wrapper",
+            routeKey: "/nav/1",
+            attributes: nil,
+            controller: nav,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+        nativeEmitted.removeAll()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "Home claim restore leaves containing nav wrapper route suppressed")
+        XCTAssertEqual(nativeEmitted, ["Home"])
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "subsequent settle does not auto re-emit while Home claim is active")
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper"])
+
+        tracker.releaseSwiftUIScreenClaim(
+            name: "Home",
+            claimId: "claim-home-release-container-wrapper",
+            for: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "releasing restored Home claim lets containing nav wrapper route re-emit")
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "containing nav wrapper route re-emits after restored claim release")
+        XCTAssertEqual(wrapperEmitted, ["/nav-wrapper", "/nav-wrapper"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testRestoringSuspendedSwiftUIClaimDoesNotClearNativeLeafWrapperReemit() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("MixedPage")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        let embeddedWrapper = RNSScreen()
+        hosting.addChild(embeddedWrapper)
+        embeddedWrapper.view.frame = hosting.view.bounds
+        hosting.view.addSubview(embeddedWrapper.view)
+        embeddedWrapper.didMove(toParent: hosting)
+        defer {
+            embeddedWrapper.willMove(toParent: nil)
+            embeddedWrapper.view.removeFromSuperview()
+            embeddedWrapper.removeFromParent()
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/embedded",
+            routeKey: "/embedded/1",
+            attributes: nil,
+            controller: embeddedWrapper,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.claimSwiftUIScreen(
+            name: "MixedPage",
+            claimId: "claim-mixed-page-native-leaf",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "MixedPage claim settles over embedded wrapper")
+
+        let nativeModal = SampleDismissableSheetController()
+        nativeModal.view.frame = window.bounds
+        window.addSubview(nativeModal.view)
+        nav.stubbedPresentedController = nativeModal
+        nativeModal.stubbedPresenting = nav
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "native leaf modal suspends MixedPage and marks wrapper non-claim pending")
+        XCTAssertEqual(nativeEmitted, ["SampleDismissableSheetController"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        nav.stubbedPresentedController = nil
+        nativeModal.stubbedPresenting = nil
+        nativeModal.view.removeFromSuperview()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "MixedPage restore preserves embedded wrapper needsReemit")
+        XCTAssertEqual(nativeEmitted, ["SampleDismissableSheetController", "MixedPage"])
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "embedded wrapper does not replace current MixedPage claim")
+        XCTAssertEqual(wrapperEmitted, ["/embedded"])
+    }
+
+    @available(iOS 13.0, tvOS 13.0, *)
+    func testDismissingWrapperHostWithAllowExplicitReemitPreservesPendingReplay() {
+        let tracker = MPAutoScreenTracker()
+        let hosting = UIHostingController(rootView: AnyView(Text("Home")))
+        let nav = SampleDismissableNavController(rootViewController: hosting)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        if hosting.view.superview == nil {
+            hosting.view.frame = nav.view.bounds
+            nav.view.addSubview(hosting.view)
+        }
+        nav.view.layoutIfNeeded()
+        hosting.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+
+        var nativeEmitted: [String] = []
+        var wrapperEmitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            nativeEmitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            wrapperEmitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.claimSwiftUIScreen(
+            name: "Home",
+            claimId: "claim-home-dismiss-wrapper",
+            controller: hosting,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "initial Home claim settles")
+
+        let wrapperModal = RNSScreen()
+        wrapperModal.view.frame = window.bounds
+        window.addSubview(wrapperModal.view)
+        nav.stubbedPresentedController = wrapperModal
+        wrapperModal.stubbedPresentingController = nav
+        tracker.reportWrapperRoute(
+            name: "/wrapper-modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: wrapperModal,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(wrapperEmitted, ["/wrapper-modal"])
+        nativeEmitted.removeAll()
+
+        nav.stubbedPresentedController = nil
+        wrapperModal.stubbedPresentingController = nil
+        wrapperModal.view.removeFromSuperview()
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "Home claim restore marks wrapper modal pending replay")
+        XCTAssertEqual(nativeEmitted, ["Home"])
+        XCTAssertEqual(wrapperEmitted, ["/wrapper-modal"])
+
+        wrapperModal.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(wrapperModal)
+        drainMainQueue(description: "dismissing wrapper host preserves pending replay instead of dropping route")
+        XCTAssertEqual(wrapperEmitted, ["/wrapper-modal"])
+
+        wrapperModal.stubbedIsBeingDismissed = false
+        wrapperModal.view.frame = window.bounds
+        window.addSubview(wrapperModal.view)
+        nav.stubbedPresentedController = wrapperModal
+        wrapperModal.stubbedPresentingController = nav
+        defer {
+            nav.stubbedPresentedController = nil
+            wrapperModal.stubbedPresentingController = nil
+            wrapperModal.view.removeFromSuperview()
+        }
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        drainMainQueue(description: "re-presenting wrapper modal replays preserved wrapper route")
+        XCTAssertEqual(wrapperEmitted, ["/wrapper-modal", "/wrapper-modal"])
+    }
+    #endif
 }

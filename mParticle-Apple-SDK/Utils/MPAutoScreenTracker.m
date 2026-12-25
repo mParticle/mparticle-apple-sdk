@@ -4683,13 +4683,26 @@ static void MPScheduleMissingRouteWarningEvaluation(__unsafe_unretained MPAutoSc
             [pendingUnattachedSnapshot addObject:pendingRec];
         }
     }
-    BOOL hasPendingScopedWrapperRoute = (snapshotWrapperRoute != nil &&
-                                         (snapshotWrapperRoute->_needsReemit || !snapshotWrapperRoute->_hasEmitted) &&
-                                         snapshotWrapperRoute->_name.length > 0);
+    UIViewController *committedPage = (snapshotCommittedClaim && snapshotCommittedClaim->_name.length > 0)
+        ? snapshotCommittedClaim->_controller : nil;
+    UIViewController *wrapperRouteHost = snapshotWrapperRoute ? snapshotWrapperRoute->_hostController : nil;
+    BOOL snapshotWrapperHasEmitted = snapshotWrapperRoute ? snapshotWrapperRoute->_hasEmitted : NO;
+    BOOL snapshotWrapperPending = (snapshotWrapperRoute != nil &&
+                                   (snapshotWrapperRoute->_needsReemit || !snapshotWrapperRoute->_hasEmitted) &&
+                                   snapshotWrapperRoute->_name.length > 0);
+    [_lock unlock];
+
+    // While a visible named page is current, a wrapper inside or around it must not replace it by itself.
+    BOOL wrapperSharesCommittedPage = (committedPage != nil &&
+                                       wrapperRouteHost != nil &&
+                                       snapshotWrapperHasEmitted &&
+                                       MPIsControllerVisible(committedPage) &&
+                                       (MPIsSameOrParentDescendant(wrapperRouteHost, committedPage) ||
+                                        MPIsSameOrParentDescendant(committedPage, wrapperRouteHost)));
+    BOOL hasPendingScopedWrapperRoute = (snapshotWrapperPending && !wrapperSharesCommittedPage);
     BOOL hasPendingWrapperRoute = hasPendingScopedWrapperRoute ||
         (snapshotSuspendedWrapperRoutes.count > 0) ||
         (pendingUnattachedSnapshot.count > 0);
-    [_lock unlock];
 
     if (!hasTrackableLeaf && snapshotSuspendedClaims.count == 0 && !hasPendingWrapperRoute) {
         BOOL hasEmittedWrapperRoute = (snapshotWrapperRoute != nil &&
