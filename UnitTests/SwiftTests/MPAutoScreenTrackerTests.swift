@@ -6272,6 +6272,246 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(idManager.resolvePlacementScreenViewId(optOut: false), secondId)
     }
 
+    func testWrapperRouteMovesToSecondVisibleControllerWithoutDuplicateAndReEmitsOnNewSession() {
+        let tracker = MPAutoScreenTracker()
+        let firstHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: firstHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedControllerEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedControllerEvent] = []
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedControllerEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: firstHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(emitted.first?.name, "/modal")
+        XCTAssertTrue(emitted.first?.controller === firstHost)
+
+        let secondHost = RNSScreen()
+        secondHost.view.frame = window.bounds
+        window.addSubview(secondHost.view)
+        firstHost.stubbedPresentedController = secondHost
+        secondHost.stubbedPresentingController = firstHost
+        defer {
+            firstHost.stubbedPresentedController = nil
+            secondHost.stubbedPresentingController = nil
+            secondHost.view.removeFromSuperview()
+        }
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: secondHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: firstHost, scene: window.windowScene)
+
+        XCTAssertEqual(emitted.map(\.name), ["/modal", "/modal"])
+        XCTAssertTrue(emitted.last?.controller === secondHost)
+    }
+
+    func testWrapperRouteMovesToCoveredSecondControllerWithoutDuplicateAndReEmitsOnNewSession() {
+        let tracker = MPAutoScreenTracker()
+        let firstHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: firstHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedControllerEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedControllerEvent] = []
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedControllerEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: firstHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        let secondHost = RNSScreen()
+        secondHost.view.frame = window.bounds
+        window.addSubview(secondHost.view)
+        firstHost.stubbedPresentedController = secondHost
+        secondHost.stubbedPresentingController = firstHost
+
+        let coveringModal = RNSScreen()
+        coveringModal.view.frame = window.bounds
+        window.addSubview(coveringModal.view)
+        secondHost.stubbedPresentedController = coveringModal
+        coveringModal.stubbedPresentingController = secondHost
+        defer {
+            secondHost.stubbedPresentedController = nil
+            coveringModal.stubbedPresentingController = nil
+            coveringModal.view.removeFromSuperview()
+            firstHost.stubbedPresentedController = nil
+            secondHost.stubbedPresentingController = nil
+            secondHost.view.removeFromSuperview()
+        }
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: secondHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        secondHost.stubbedPresentedController = nil
+        coveringModal.stubbedPresentingController = nil
+        coveringModal.view.removeFromSuperview()
+
+        tracker.evaluateVisibleScreenNow(root: firstHost, scene: window.windowScene)
+        XCTAssertEqual(emitted.count, 1, "Uncovering a moved route must not duplicate in the same session")
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: firstHost, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.name), ["/modal", "/modal"])
+        XCTAssertTrue(emitted.last?.controller === secondHost)
+    }
+
+    func testWrapperRouteMovesToSecondControllerWhileSceneIneligibleAndReEmitsOnNewSession() throws {
+        let tracker = MPAutoScreenTracker()
+        let firstHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: firstHost)
+        defer {
+            MPAutoScreenTracker.isWindowSceneEligibleOverride = nil
+            teardownWindow(window)
+        }
+        guard let scene = window.windowScene else {
+            throw XCTSkip("Requires a UIWindowScene-backed test host to exercise scene ineligibility transitions")
+        }
+
+        struct EmittedControllerEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedControllerEvent] = []
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedControllerEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: firstHost,
+            scene: scene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        let secondHost = RNSScreen()
+        secondHost.view.frame = window.bounds
+        window.addSubview(secondHost.view)
+        firstHost.stubbedPresentedController = secondHost
+        secondHost.stubbedPresentingController = firstHost
+        defer {
+            firstHost.stubbedPresentedController = nil
+            secondHost.stubbedPresentingController = nil
+            secondHost.view.removeFromSuperview()
+        }
+
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = { _ in false }
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: secondHost,
+            scene: scene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = { _ in true }
+        tracker.evaluateVisibleScreenNow(root: firstHost, scene: scene)
+        XCTAssertEqual(emitted.count, 1, "Moving a route while scene ineligible must not duplicate on reactivation")
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: firstHost, scene: scene)
+        XCTAssertEqual(emitted.map(\.name), ["/modal", "/modal"])
+        XCTAssertTrue(emitted.last?.controller === secondHost)
+    }
+
+    func testWrapperRouteDoesNotMoveFromVisibleHostToAttachedHiddenHost() {
+        let tracker = MPAutoScreenTracker()
+        let firstHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: firstHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedControllerEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedControllerEvent] = []
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedControllerEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: firstHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        let hiddenHost = RNSScreen()
+        hiddenHost.view.frame = window.bounds
+        hiddenHost.view.isHidden = true
+        firstHost.addChild(hiddenHost)
+        firstHost.view.addSubview(hiddenHost.view)
+        hiddenHost.didMove(toParent: firstHost)
+        defer {
+            hiddenHost.willMove(toParent: nil)
+            hiddenHost.view.removeFromSuperview()
+            hiddenHost.removeFromParent()
+        }
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: hiddenHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        hiddenHost.view.isHidden = false
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: firstHost, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.name), ["/modal", "/modal"])
+        XCTAssertTrue(emitted.last?.controller === firstHost)
+    }
+
     func testWrapperRouteReEmitsWhenNativeModalPresentedOverWrapperHostDismisses() {
         let tracker = MPAutoScreenTracker()
         let host = CDVViewController()

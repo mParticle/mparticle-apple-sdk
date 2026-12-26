@@ -3628,20 +3628,23 @@ static void MPInstallHooksOnce(void) {
         (existing != nil &&
          existing->_hasEmitted &&
          !existing->_needsReemit &&
-         sameHost &&
+         (sameHost || (copiedRouteKey.length > 0 && hostAttachedAndVisible)) &&
          [existing->_name isEqualToString:copiedName] &&
          MPNullableStringsEqual(existing->_routeKey, copiedRouteKey));
     BOOL blockedByState = (!_enabled || !sceneEligible || coveredByModal || !hostAttachedAndVisible);
-    if (!blockedByState && isUnchangedEmitted) {
+    if (isUnchangedEmitted) {
+        if (!sameHost) {
+            // The same visit can move to another controller, for example once a modal is presented.
+            existing->_hostController = resolvedController;
+            s->_activeController = resolvedController;
+            MPWrapperRouteScreenViewIdEntry *entry = _wrapperRouteScreenViewIds[copiedRouteKey];
+            if (entry) entry->_ownerController = resolvedController;
+        }
         [_lock unlock];
         return;
     }
 
     if (blockedByState) {
-        if (isUnchangedEmitted) {
-            [_lock unlock];
-            return;
-        }
         MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, resolvedController);
         if (!hostAttachedAndVisible &&
             existing != nil &&

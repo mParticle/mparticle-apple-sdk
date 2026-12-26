@@ -30,11 +30,15 @@
 
 @interface MPRoktModalHostViewController : UIViewController
 @property (nonatomic, strong, nullable) UIViewController *stubbedPresentedController;
+@property (nonatomic, weak, nullable) UIViewController *stubbedPresentingController;
 @end
 
 @implementation MPRoktModalHostViewController
 - (UIViewController *)presentedViewController {
     return self.stubbedPresentedController ?: [super presentedViewController];
+}
+- (UIViewController *)presentingViewController {
+    return self.stubbedPresentingController ?: [super presentingViewController];
 }
 @end
 
@@ -2260,6 +2264,129 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
         XCTAssertEqual(emittedIds.count, 1u);
     } @finally {
         hostController.stubbedPresentedController = nil;
+        MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
+        [tracker resetManualLatchedProvider];
+        [tracker setEnabled:wasEnabled installSwizzles:NO];
+        [tracker resetAllState];
+        [instance.stateMachine clearScreenViewIds];
+        instance.stateMachine.optOut = wasOptOut;
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
+}
+
+- (void)testWrapperRouteMovesScreenViewIdOwnerToNewController {
+    MParticle *instance = [MParticle sharedInstance];
+    SEL reportSelector = NSSelectorFromString(@"mp_reportWrapperRoute:routeKey:attributes:hostController:");
+    typedef void (*WrapperRouteIMP)(id, SEL, NSString * _Nullable, NSString * _Nullable, NSDictionary<NSString *, id> * _Nullable, UIViewController * _Nullable);
+    WrapperRouteIMP reportIMP = (WrapperRouteIMP)[instance methodForSelector:reportSelector];
+
+    MPAutoScreenTracker *tracker = [MPAutoScreenTracker shared];
+    BOOL wasEnabled = tracker.isEnabled;
+    BOOL wasOptOut = instance.stateMachine.optOut;
+    BOOL (^previousSceneOverride)(UIWindowScene *) = MPAutoScreenTracker.isWindowSceneEligibleOverride;
+    MPAutoScreenTracker.isWindowSceneEligibleOverride = ^BOOL(UIWindowScene *scene) { return YES; };
+    instance.stateMachine.optOut = NO;
+    [instance.stateMachine clearScreenViewIds];
+    [tracker resetAllState];
+    [tracker configureWrapperEmitCallback:nil];
+    [tracker attachStateMachine:instance.stateMachine];
+    [tracker setEnabled:YES installSwizzles:NO];
+
+    MPRoktModalHostViewController *hostController = [[MPRoktModalHostViewController alloc] init];
+    MPRoktModalHostViewController *secondHost = [[MPRoktModalHostViewController alloc] init];
+    UIApplication *app = [MPApplication_PRIVATE sharedUIApplication];
+    UIWindowScene *activeScene = app ? [MPAutoScreenTracker eligibleWindowSceneInApplication:app] : nil;
+    UIWindow *window = activeScene
+        ? [[UIWindow alloc] initWithWindowScene:activeScene]
+        : [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+    window.frame = activeScene ? activeScene.coordinateSpace.bounds : CGRectMake(0, 0, 320, 480);
+    window.rootViewController = hostController;
+    [window makeKeyAndVisible];
+    [window layoutIfNeeded];
+
+    self.mockInstance = OCMPartialMock(instance);
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+    NSMutableArray<NSString *> *emittedIds = [NSMutableArray array];
+    NSMutableArray<UIViewController *> *emittedControllers = [NSMutableArray array];
+    OCMStub([(MParticle *)self.mockInstance mp_logWrapperScreen:[OCMArg any]
+                                                     attributes:[OCMArg any]
+                                                     controller:[OCMArg any]
+                                                          scene:[OCMArg any]
+                                                     completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained UIViewController *ctrl = nil;
+        __unsafe_unretained void (^completion)(BOOL) = nil;
+        [invocation getArgument:&ctrl atIndex:4];
+        [invocation getArgument:&completion atIndex:6];
+        NSString *mintedId = [@"sv-move-" stringByAppendingString:@(emittedIds.count + 1).stringValue];
+        [emittedIds addObject:mintedId];
+        if (ctrl) {
+            [emittedControllers addObject:ctrl];
+        }
+        if (completion) {
+            completion(YES);
+        }
+        __unsafe_unretained NSString *returnId = mintedId;
+        [invocation setReturnValue:&returnId];
+    });
+
+    @try {
+        reportIMP(instance, reportSelector, @"/modal", @"/modal/move-owner", nil, hostController);
+        [self mp_drainSDKWork];
+
+        MPWrapperRouteScreenViewIdStatus status = MPWrapperRouteScreenViewIdStatusUnknownRouteKey;
+        XCTAssertEqualObjects([tracker screenViewIdForWrapperRouteKey:@"/modal/move-owner"
+                                                         stateMachine:instance.stateMachine
+                                                               status:&status],
+                              @"sv-move-1");
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+        XCTAssertEqual(emittedIds.count, 1u);
+
+        secondHost.view.frame = window.bounds;
+        [window addSubview:secondHost.view];
+        hostController.stubbedPresentedController = secondHost;
+        secondHost.stubbedPresentingController = hostController;
+
+        reportIMP(instance, reportSelector, @"/modal", @"/modal/move-owner", nil, secondHost);
+        [self mp_drainSDKWork];
+        XCTAssertEqual(emittedIds.count, 1u);
+        XCTAssertEqualObjects([tracker screenViewIdForWrapperRouteKey:@"/modal/move-owner"
+                                                         stateMachine:instance.stateMachine
+                                                               status:&status],
+                              @"sv-move-1");
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+
+        // Clean-up for the old controller must not clear the moved route's screen-view id or trigger re-emit.
+        reportIMP(instance, reportSelector, @"", @"/modal/move-owner", nil, hostController);
+        [tracker evaluateVisibleScreenNowWithRoot:hostController scene:activeScene];
+        [self mp_drainSDKWork];
+        XCTAssertEqualObjects([tracker screenViewIdForWrapperRouteKey:@"/modal/move-owner"
+                                                         stateMachine:instance.stateMachine
+                                                               status:&status],
+                              @"sv-move-1");
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+        XCTAssertEqual(emittedIds.count, 1u);
+
+        // Clean-up for the new controller must clear the screen-view id and mark the route for re-emit.
+        reportIMP(instance, reportSelector, @"", @"/modal/move-owner", nil, secondHost);
+        XCTAssertNil([tracker screenViewIdForWrapperRouteKey:@"/modal/move-owner"
+                                                stateMachine:instance.stateMachine
+                                                      status:&status]);
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusUnknownRouteKey);
+
+        [tracker evaluateVisibleScreenNowWithRoot:hostController scene:activeScene];
+        [self mp_drainSDKWork];
+        XCTAssertEqual(emittedIds.count, 2u);
+        XCTAssertEqual(emittedControllers.lastObject, secondHost);
+        XCTAssertEqualObjects([tracker screenViewIdForWrapperRouteKey:@"/modal/move-owner"
+                                                         stateMachine:instance.stateMachine
+                                                               status:&status],
+                              @"sv-move-2");
+        XCTAssertEqual(status, MPWrapperRouteScreenViewIdStatusResolved);
+    } @finally {
+        hostController.stubbedPresentedController = nil;
+        secondHost.stubbedPresentingController = nil;
+        [secondHost.view removeFromSuperview];
         MPAutoScreenTracker.isWindowSceneEligibleOverride = previousSceneOverride;
         [tracker resetManualLatchedProvider];
         [tracker setEnabled:wasEnabled installSwizzles:NO];
