@@ -150,6 +150,8 @@ private final class CustomFlutterViewController: FlutterViewController {}
 
 private class RCTRootViewController: UIViewController {}
 private final class CustomRCTRootViewController: RCTRootViewController {}
+private class RCTFabricModalHostViewController: UIViewController {}
+private final class CustomRCTFabricModalHostViewController: RCTFabricModalHostViewController {}
 
 // swiftlint:disable:next type_name
 private class Microsoft_Maui_Platform_PageViewController: UIViewController {}
@@ -1930,6 +1932,16 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         for partnerVC in [PageRenderer(), NavigationRenderer(), TabbedRenderer()] as [UIViewController] {
             XCTAssertFalse(tracker.shouldSkipController(partnerVC), "Expected \(type(of: partnerVC)) to remain tracked")
         }
+    }
+
+    func testRCTFabricModalHostViewControllerIsSkippedAsWrapper() {
+        let tracker = MPAutoScreenTracker()
+        let modalHost = RCTFabricModalHostViewController()
+        let modalHostSubclass = CustomRCTFabricModalHostViewController()
+
+        XCTAssertTrue(tracker.shouldSkipController(modalHost))
+        XCTAssertTrue(tracker.shouldSkipController(modalHostSubclass))
+        XCTAssertTrue(tracker.shouldSkipController(modalHostSubclass))
     }
 
     func testWrapperHostWithFullBoundsNativeChildDoesNotEmitScreen() {

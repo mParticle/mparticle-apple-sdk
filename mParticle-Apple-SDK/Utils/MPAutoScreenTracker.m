@@ -91,6 +91,7 @@ static const char *const kBareUIKitCSV =
 
 static const char *const kWrapperControllersCSV =
     ",RNSNavigationController,RCTRootViewController,RCTModalHostViewController,"
+    "RCTFabricModalHostViewController,"
     "FlutterViewController,UnityDefaultViewController,UnityViewControllerBase,"
     "CDVViewController,CAPBridgeViewController,";
 
