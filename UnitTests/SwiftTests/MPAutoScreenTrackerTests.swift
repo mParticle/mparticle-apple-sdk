@@ -7391,57 +7391,10 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         overlay.view.removeFromSuperview()
     }
 
-    func testWrapperRouteModalDismissalRestoresUnderlyingWrapperHostRoute() {
+    func testWrapperRouteNewestReportWinsWhenPresentedControllerReportsUnderlyingRoute() {
         let tracker = MPAutoScreenTracker()
-        let hostA = CDVViewController()
-        let window = makeTestWindow(rootViewController: hostA)
-        defer { teardownWindow(window) }
-
-        var emitted: [String] = []
-        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
-            emitted.append(name)
-            completion(true)
-        }
-        tracker.setEnabled(true, installSwizzles: false)
-
-        tracker.reportWrapperRoute(
-            name: "/home",
-            routeKey: "/home/1",
-            attributes: nil,
-            controller: hostA,
-            scene: window.windowScene
-        )
-        XCTAssertEqual(emitted, ["/home"])
-
-        let hostB = RNSScreen()
-        hostB.view.frame = window.bounds
-        window.addSubview(hostB.view)
-        hostA.stubbedPresentedController = hostB
-        hostB.stubbedPresentingController = hostA
-
-        tracker.reportWrapperRoute(
-            name: "/modal",
-            routeKey: "/modal/1",
-            attributes: nil,
-            controller: hostB,
-            scene: window.windowScene
-        )
-        XCTAssertEqual(emitted, ["/home", "/modal"])
-
-        hostA.stubbedPresentedController = nil
-        hostB.stubbedPresentingController = nil
-        hostB.view.removeFromSuperview()
-        hostB.stubbedIsBeingDismissed = true
-        tracker.handleViewDidDisappear(hostB)
-        drainMainQueue(description: "wrapper modal dismissal restores underlying wrapper host route")
-
-        XCTAssertEqual(emitted, ["/home", "/modal", "/home"])
-    }
-
-    func testWrapperRouteModalDismissalRestoresTrackableWrapperHostRouteNotClassName() {
-        let tracker = MPAutoScreenTracker()
-        let hostA = SampleCustomWrapperHostViewController()
-        let window = makeTestWindow(rootViewController: hostA)
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
         defer { teardownWindow(window) }
 
         var emitted: [String] = []
@@ -7456,37 +7409,39 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         tracker.setEnabled(true, installSwizzles: false)
 
         tracker.reportWrapperRoute(
-            name: "/home",
-            routeKey: "/home/1",
-            attributes: nil,
-            controller: hostA,
-            scene: window.windowScene
-        )
-        XCTAssertEqual(emitted, ["/home"])
-
-        let hostB = RNSScreen()
-        hostB.view.frame = window.bounds
-        window.addSubview(hostB.view)
-        hostA.stubbedPresentedController = hostB
-        hostB.stubbedPresentingController = hostA
-
-        tracker.reportWrapperRoute(
-            name: "/modal",
+            name: "modal",
             routeKey: "/modal/1",
             attributes: nil,
-            controller: hostB,
+            controller: lowerHost,
             scene: window.windowScene
         )
-        XCTAssertEqual(emitted, ["/home", "/modal"])
+        XCTAssertEqual(emitted, ["modal"])
 
-        hostA.stubbedPresentedController = nil
-        hostB.stubbedPresentingController = nil
-        hostB.view.removeFromSuperview()
-        hostB.stubbedIsBeingDismissed = true
-        tracker.handleViewDidDisappear(hostB)
-        drainMainQueue(description: "wrapper modal dismissal restores trackable wrapper host route")
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
 
-        XCTAssertEqual(emitted, ["/home", "/modal", "/home"])
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["modal", "home"])
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal does not restore replaced lower route")
+        modalHost.stubbedPresentingController = nil
+        tracker.evaluateVisibleScreenNow(root: lowerHost, scene: window.windowScene)
+        drainMainQueue(description: "subsequent settle does not restore replaced lower route")
+
+        XCTAssertEqual(emitted, ["modal", "home"])
     }
 
     #if canImport(SwiftUI)
@@ -7808,84 +7763,6 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         topChild.stubbedPresentedController = nil
         nonblockingOverlay.stubbedPresenting = nil
         nonblockingOverlay.view.removeFromSuperview()
-    }
-
-    func testSuspendedWrapperRoutePurgedOnNoTrackRefusalAndHostDismissal() {
-        let tracker = MPAutoScreenTracker()
-        let hostA = CDVViewController()
-        let window = makeTestWindow(rootViewController: hostA)
-        defer { teardownWindow(window) }
-
-        var emitted: [(name: String, tag: String?)] = []
-        tracker.configureWrapperEmitCallback { name, attrs, _, _, completion in
-            emitted.append((name: name, tag: attrs["tag"] as? String))
-            completion(true)
-        }
-        tracker.setEnabled(true, installSwizzles: false)
-
-        tracker.reportWrapperRoute(
-            name: "/home",
-            routeKey: "/home/1",
-            attributes: ["tag": "home"],
-            controller: hostA,
-            scene: window.windowScene
-        )
-
-        let hostB = RNSScreen()
-        hostB.view.frame = window.bounds
-        window.addSubview(hostB.view)
-        hostA.stubbedPresentedController = hostB
-        hostB.stubbedPresentingController = hostA
-        tracker.reportWrapperRoute(
-            name: "/modal",
-            routeKey: "/modal/1",
-            attributes: ["tag": "stale-modal"],
-            controller: hostB,
-            scene: window.windowScene
-        )
-
-        let hostC = RNSScreen()
-        hostC.view.frame = window.bounds
-        window.addSubview(hostC.view)
-        hostB.stubbedPresentedController = hostC
-        hostC.stubbedPresentingController = hostB
-        tracker.reportWrapperRoute(
-            name: "/top",
-            routeKey: "/top/1",
-            attributes: ["tag": "top"],
-            controller: hostC,
-            scene: window.windowScene
-        )
-
-        // No-track refusal on suspended hostB must purge its suspended route and attributes.
-        tracker.setNoTrack(true, for: hostB)
-        tracker.reportWrapperRoute(
-            name: "/modal-refused",
-            routeKey: "/modal/refused",
-            attributes: ["tag": "refused"],
-            controller: hostB,
-            scene: window.windowScene
-        )
-
-        // Dismiss top modal hostC and opted-out hostB; stale modal route must not reappear, while hostA restores.
-        hostB.stubbedPresentedController = nil
-        hostC.view.removeFromSuperview()
-        hostC.stubbedIsBeingDismissed = true
-        tracker.handleViewDidDisappear(hostC)
-        drainMainQueue(description: "top modal dismissed over no-tracked suspended hostB")
-
-        hostA.stubbedPresentedController = nil
-        hostB.view.removeFromSuperview()
-        hostB.stubbedIsBeingDismissed = true
-        tracker.handleViewDidDisappear(hostB)
-        drainMainQueue(description: "no-tracked hostB dismissed restoring underlying hostA")
-        hostC.stubbedPresentingController = nil
-        hostB.stubbedPresentingController = nil
-        tracker.setNoTrack(false, for: hostB)
-
-        XCTAssertEqual(emitted.map(\.name), ["/home", "/modal", "/top", "/home"])
-        XCTAssertEqual(emitted.last?.tag, "home")
-        XCTAssertTrue(emitted.dropFirst(3).allSatisfy { $0.tag != "stale-modal" && $0.tag != "refused" })
     }
 
     func testWrapperHostWithoutRouteLogsSingleDebugWarningAfterDelayAndResetsPerSession() {
