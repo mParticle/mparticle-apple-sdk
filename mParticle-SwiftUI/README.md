@@ -1,8 +1,10 @@
 # mParticle-SwiftUI
 
 Optional SwiftUI screen-tracking modifiers for the mParticle Apple SDK on iOS 15+ and tvOS 15+.
-Core `mParticle-Apple-SDK` never imports SwiftUI; add `mParticle-SwiftUI` only when you want
-explicit SwiftUI screen naming or per-view automatic-tracking opt-out.
+With `AutoLogPageView` enabled, UIKit pages are tracked automatically. SwiftUI pages need
+`.mpScreen` from `mParticle-SwiftUI`. Core `mParticle-Apple-SDK` never imports SwiftUI; add
+`mParticle-SwiftUI` for SwiftUI screen tracking and hosting-controller automatic-tracking opt-out
+(`.mpNoTrack`).
 
 ## Installation
 
@@ -49,8 +51,8 @@ struct ProductDetailView: View {
   dismissal (when automatic tracking is enabled and not opted out or latched), and rebinds the
   active screen view ID to the presenter until dismissal.
 - Foreground reactivation alone does not emit another visit.
-- Use `.mpScreen` for `AnyView`-erased roots, state-only route changes within a single host,
-  or custom screen names.
+- Attach `.mpScreen` to each SwiftUI screen you want tracked, including `AnyView`-erased roots,
+  state-only route changes within a single host, or custom screen names.
 
 ### `.mpNoTrack(_:)`
 

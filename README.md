@@ -214,6 +214,25 @@ Next, you'll need to start the SDK:
 
 Please see [Identity](http://docs.mparticle.com/developers/sdk/ios/identity/) for more information on supplying an `MPIdentityApiRequest` object during SDK initialization.
 
+## Automatic Screen Tracking
+
+When `AutoLogPageView` is turned on for your workspace, the SDK logs screen views for you.
+
+| Screen                                      | What you add                                                                                                            |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `UIViewController` subclass                 | Nothing                                                                                                                 |
+| Plain `UIViewController()` with no subclass | Not tracked, because it has no name. Use a subclass                                                                     |
+| `UIHostingController` holding an `AnyView`  | Not tracked, because it has no name. Attach `.mpScreen("Name")` from [`mParticle-SwiftUI`](mParticle-SwiftUI/README.md) |
+| SwiftUI screen                              | `.mpScreen("Name")` from [`mParticle-SwiftUI`](mParticle-SwiftUI/README.md)                                             |
+| React Native, Flutter, Cordova or MAUI      | Follow the README of that SDK                                                                                           |
+
+Do not also log screens by hand with `logScreen` or `logScreenEvent` in these apps. One call turns automatic UIKit tracking off until the next app version or build (except in app extensions or when opted out).
+
+To leave a screen out:
+
+- UIKit: add `@objc var mpNoTrack: Bool { true }` to the view controller
+- SwiftUI: attach `.mpNoTrack()`
+
 ## Example Project with Sample Code
 
 A sample project is provided with the mParticle Apple SDK. It is a multi-platform video streaming app for both iOS and tvOS.
