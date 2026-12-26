@@ -130,6 +130,7 @@ static const char *const kUnnamedHostingRootsCSV =
     NSString * _Nullable _routeKey;
     NSDictionary<NSString *, id> * _Nullable _attributes;
     __weak UIViewController *_hostController;
+    __weak UIViewController * _Nullable _coveredHost;
     BOOL _hadHostController;
     uint64_t _emissionId;
     BOOL _hasEmitted;
@@ -905,6 +906,16 @@ static BOOL MPIsControllerVisiblyPresentedAbove(__unsafe_unretained UIViewContro
     CGRect visibleRect = MPClippedRect(candidateView, window);
     if (CGRectIsNull(visibleRect) || CGRectIsEmpty(visibleRect)) return NO;
     return MPIsControllerPresentedAbove(candidate, leaf);
+}
+
+// The page a modal's route covers. It has already reported a route of its own.
+static UIViewController * _Nullable MPCoveredHost(__unsafe_unretained UIViewController * _Nullable below,
+                                                    __unsafe_unretained UIViewController * _Nullable prevCovered,
+                                                    __unsafe_unretained UIViewController *host) {
+    if (below && MPIsControllerPresentedAbove(host, below)) return below;
+    return (prevCovered && prevCovered != host &&
+            (below == host || MPIsControllerPresentedAbove(host, prevCovered)))
+        ? prevCovered : nil;
 }
 
 static BOOL MPIsBlockingPresentation(__unsafe_unretained MPAutoScreenTracker *t,
@@ -3571,9 +3582,20 @@ static void MPInstallHooksOnce(void) {
          (hostWindowRoot == nil || MPIsInRootHierarchy(resolvedController, hostWindowRoot)));
 
     MPAutoScreenClaimRecord *snapshotClaim = nil;
+    MPAutoScreenWrapperRouteRecord *snapshotExistingWrapper = nil;
+    UIViewController * _Nullable snapshotExistingHost = nil;
+    UIViewController * _Nullable snapshotExistingCoveredHost = nil;
     [_lock lock];
     MPAutoScreenSceneState *snapState = MPFindStateLocked(self, key);
     snapshotClaim = snapState ? (snapState->_committedClaim ?: snapState->_activeClaim) : nil;
+    snapshotExistingWrapper = snapState ? snapState->_wrapperRoute : nil;
+    if (snapshotExistingWrapper) {
+        snapshotExistingHost = (snapshotExistingWrapper->_hadHostController &&
+                                snapshotExistingWrapper->_hasEmitted &&
+                                !snapshotExistingWrapper->_needsReemit)
+            ? snapshotExistingWrapper->_hostController : nil;
+        snapshotExistingCoveredHost = snapshotExistingWrapper->_coveredHost;
+    }
     [_lock unlock];
 
     BOOL wrapperSuspendsClaim = NO;
@@ -3584,6 +3606,8 @@ static void MPInstallHooksOnce(void) {
             wrapperSuspendsClaim = YES;
         }
     }
+    UIViewController * _Nullable coveredHost =
+        MPCoveredHost(snapshotExistingHost, snapshotExistingCoveredHost, resolvedController);
 
     [_lock lock];
     if (expectedStateMachine != nil && _hasStateMachine && _stateMachine != expectedStateMachine) {
@@ -3635,6 +3659,9 @@ static void MPInstallHooksOnce(void) {
     if (isUnchangedEmitted) {
         if (!sameHost) {
             // The same visit can move to another controller, for example once a modal is presented.
+            if (existing == snapshotExistingWrapper) {
+                existing->_coveredHost = coveredHost;
+            }
             existing->_hostController = resolvedController;
             s->_activeController = resolvedController;
             MPWrapperRouteScreenViewIdEntry *entry = _wrapperRouteScreenViewIds[copiedRouteKey];
@@ -3677,6 +3704,7 @@ static void MPInstallHooksOnce(void) {
     rec->_routeKey = copiedRouteKey;
     rec->_attributes = MPWrapperAttributesWithoutScreenViewId(copiedAttributes);
     rec->_hostController = resolvedController;
+    rec->_coveredHost = (existing == snapshotExistingWrapper) ? coveredHost : nil;
     rec->_hadHostController = YES;
     rec->_emissionId = emitId;
     rec->_hasEmitted = YES;
@@ -4429,6 +4457,8 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
         (activeController != nil && MPIsSameOrParentDescendant(activeController, viewController)) ||
         (claimOwner != nil && MPIsSameOrParentDescendant(claimOwner, viewController));
     BOOL wasPresentedClaim = NO;
+    UIViewController *coveredHost = nil;
+    uintptr_t coveredKey = key;
     if (_hasPendingMissingSwiftUIScreenWarning &&
         _pendingMissingSwiftUIScreenWarningHost != nil &&
         MPIsSameOrParentDescendant(_pendingMissingSwiftUIScreenWarningHost, viewController)) {
@@ -4448,10 +4478,12 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
                 [s->_suspendedClaims removeObjectAtIndex:(NSUInteger)i];
             }
         }
+        coveredKey = s->_key;
         if (s->_wrapperRoute && s->_wrapperRoute->_hadHostController &&
             s->_wrapperRoute->_hasEmitted && !s->_wrapperRoute->_needsReemit &&
             s->_wrapperRoute->_hostController != nil &&
             MPIsSameOrParentDescendant(s->_wrapperRoute->_hostController, viewController)) {
+            coveredHost = s->_wrapperRoute->_coveredHost;
             s->_wrapperRoute = nil;
         }
         if (wasTrackedActive) {
@@ -4487,6 +4519,22 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
     }
     BOOL shouldReevaluate = wasTrackedActive || wasPresentedClaim || activeController == nil || hasPendingWrapperForUncoveredHost;
     [_lock unlock];
+
+    // The page below the modal is current again, but its class name isn't its name: only the wrapper knows that.
+    if (coveredHost && !MPShouldSkip(self, coveredHost) && !MPControllerOrAncestorHasNoTrack(self, coveredHost, nil) &&
+        MPIsControllerVisible(coveredHost)) {
+        NSString *coveredName = [MPScreenNameForVC(coveredHost) copy];
+        if (coveredName.length > 0) {
+            [_lock lock];
+            MPAutoScreenSceneState *st = MPFindStateLocked(self, coveredKey);
+            if (st == s && _enabled && st->_activeController == nil && st->_wrapperRoute == nil &&
+                st->_activeClaim == nil && st->_committedClaim == nil) {
+                st->_activeController = coveredHost;
+                st->_activeScreenName = coveredName;
+            }
+            [_lock unlock];
+        }
+    }
 
     BOOL dismissedWrapperHost = !shouldReevaluate &&
         !MPHasNoTrack(self, viewController) &&

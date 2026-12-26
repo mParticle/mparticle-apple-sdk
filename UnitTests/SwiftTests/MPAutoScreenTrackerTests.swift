@@ -112,6 +112,13 @@ private final class SampleCustomWrapperHostViewController: UIViewController {
     }
 }
 
+private final class SampleStubTabBarController: UITabBarController {
+    var stubbedPresentedController: UIViewController?
+    override var presentedViewController: UIViewController? {
+        stubbedPresentedController ?? super.presentedViewController
+    }
+}
+
 private final class _SamplePrivateChildViewController: UIViewController {}
 
 // swiftlint:disable:next type_name
@@ -7694,6 +7701,435 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         drainMainQueue(description: "subsequent settle does not restore replaced lower route")
 
         XCTAssertEqual(emitted, ["modal", "home"])
+    }
+
+    private func selectTab(_ index: Int, in tabBar: UITabBarController, window: UIWindow) {
+        guard let controllers = tabBar.viewControllers, index < controllers.count else { return }
+        tabBar.selectedIndex = index
+        tabBar.view.setNeedsLayout()
+        tabBar.view.layoutIfNeeded()
+        let selected = controllers[index]
+        if selected.view.window == nil {
+            selected.view.frame = tabBar.view.bounds
+            tabBar.view.addSubview(selected.view)
+        }
+        selected.view.isHidden = false
+        selected.view.superview?.bringSubviewToFront(selected.view)
+        selected.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+    }
+
+    func testWrapperRouteModalDismissalSuppressesCustomTrackableHostClassName() {
+        let tracker = MPAutoScreenTracker()
+        let host = SampleCustomWrapperHostViewController()
+        XCTAssertFalse(tracker.shouldSkipController(host))
+        let window = makeTestWindow(rootViewController: host)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home"])
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        host.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = host
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        host.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal suppresses custom host class name")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        tracker.evaluateVisibleScreenNow(root: host, scene: window.windowScene)
+        drainMainQueue(description: "repeated settles keep custom host class name suppressed")
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        tracker.reportWrapperRoute(
+            name: "/home-2",
+            routeKey: "/home/2",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/modal", "/home-2"])
+    }
+
+    func testWrapperRouteModalDismissalSuppressionIsOneShotAcrossTabSwitch() {
+        let tracker = MPAutoScreenTracker()
+        let tab1 = SampleCustomWrapperHostViewController()
+        let tab2 = SamplePartnerDetailViewController()
+        XCTAssertFalse(tracker.shouldSkipController(tab1))
+        let tabBar = SampleStubTabBarController()
+        tabBar.viewControllers = [tab1, tab2]
+        let window = makeTestWindow(rootViewController: tabBar)
+        defer { teardownWindow(window) }
+        selectTab(0, in: tabBar, window: window)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: tab1,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home"])
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        tabBar.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = tabBar
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        tabBar.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal suppresses active custom host tab")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.evaluateVisibleScreenNow(root: tabBar, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        selectTab(1, in: tabBar, window: window)
+        tracker.evaluateVisibleScreenNow(root: tabBar, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/home", "/modal", "SamplePartnerDetailViewController"])
+
+        selectTab(0, in: tabBar, window: window)
+        tracker.evaluateVisibleScreenNow(root: tabBar, scene: window.windowScene)
+        XCTAssertEqual(
+            emitted,
+            ["/home", "/modal", "SamplePartnerDetailViewController", "SampleCustomWrapperHostViewController"]
+        )
+    }
+
+    func testWrapperRouteModalDismissalSuppressionIsOneShotAcrossNavigationPushPop() {
+        let tracker = MPAutoScreenTracker()
+        let host = SampleCustomWrapperHostViewController()
+        XCTAssertFalse(tracker.shouldSkipController(host))
+        let nav = UINavigationController(rootViewController: host)
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        nav.view.layoutIfNeeded()
+        _ = host.view
+        window.layoutIfNeeded()
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home"])
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        host.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = host
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        host.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal suppresses custom host in nav stack")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        let detail = SamplePartnerDetailViewController()
+        nav.pushViewController(detail, animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        _ = detail.view
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/home", "/modal", "SamplePartnerDetailViewController"])
+
+        nav.popViewController(animated: false)
+        nav.view.layoutIfNeeded()
+        window.layoutIfNeeded()
+        tracker.evaluateVisibleScreenNow(root: nav, scene: window.windowScene)
+        XCTAssertEqual(
+            emitted,
+            ["/home", "/modal", "SamplePartnerDetailViewController", "SampleCustomWrapperHostViewController"]
+        )
+    }
+
+    func testWrapperRouteInactiveTabNotSuppressedWhenOtherTabPresentsModal() {
+        let tracker = MPAutoScreenTracker()
+        let tab1 = SampleCustomWrapperHostViewController()
+        let tab2 = CDVViewController()
+        XCTAssertFalse(tracker.shouldSkipController(tab1))
+        XCTAssertTrue(tracker.shouldSkipController(tab2))
+        let tabBar = SampleStubTabBarController()
+        tabBar.viewControllers = [tab1, tab2]
+        let window = makeTestWindow(rootViewController: tabBar)
+        defer { teardownWindow(window) }
+        selectTab(0, in: tabBar, window: window)
+        XCTAssertNotNil(tab1.view.window)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: tab1,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home"])
+
+        selectTab(1, in: tabBar, window: window)
+        XCTAssertTrue(tabBar.selectedViewController === tab2)
+        XCTAssertTrue(tab1.parent === tabBar)
+        XCTAssertNotNil(tab2.view.window)
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        tabBar.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = tabBar
+
+        tracker.reportWrapperRoute(
+            name: "/modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/modal"])
+
+        tabBar.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal presented from tabBar while tab2 is selected")
+        modalHost.stubbedPresentingController = nil
+
+        // Keep tab1 unselected during dismissal without adding a manual settle on skipped tab2.
+        selectTab(0, in: tabBar, window: window)
+        XCTAssertNotNil(tab1.view.window)
+        XCTAssertFalse(tab1.view.isHidden)
+        tracker.evaluateVisibleScreenNow(root: tabBar, scene: window.windowScene)
+        drainMainQueue(description: "returning to inactive custom host tab still emits")
+        XCTAssertEqual(emitted, ["/home", "/modal", "SampleCustomWrapperHostViewController"])
+    }
+
+    func testWrapperRouteOtherTabReportDoesNotSuppressCustomTrackableHost() {
+        let tracker = MPAutoScreenTracker()
+        let tab1 = SampleCustomWrapperHostViewController()
+        let tab2 = CDVViewController()
+        let tabBar = UITabBarController()
+        tabBar.viewControllers = [tab1, tab2]
+        let window = makeTestWindow(rootViewController: tabBar)
+        defer { teardownWindow(window) }
+        selectTab(0, in: tabBar, window: window)
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: tab1,
+            scene: window.windowScene
+        )
+        selectTab(1, in: tabBar, window: window)
+        tracker.reportWrapperRoute(
+            name: "/settings",
+            routeKey: "/settings/1",
+            attributes: nil,
+            controller: tab2,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/settings"])
+
+        selectTab(0, in: tabBar, window: window)
+        tracker.evaluateVisibleScreenNow(root: tabBar, scene: window.windowScene)
+        XCTAssertEqual(emitted, ["/home", "/settings", "SampleCustomWrapperHostViewController"])
+    }
+
+    func testWrapperRouteAncestorNoTrackClearsDisplacementAndPreventsNewMarker() {
+        let tracker = MPAutoScreenTracker()
+        let host = SampleCustomWrapperHostViewController()
+        let nav = UINavigationController(rootViewController: host)
+        XCTAssertFalse(tracker.shouldSkipController(host))
+        let window = makeTestWindow(rootViewController: nav)
+        defer { teardownWindow(window) }
+        nav.view.layoutIfNeeded()
+        _ = host.view
+        window.layoutIfNeeded()
+
+        var emitted: [String] = []
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "/home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home"])
+
+        let modal1 = RNSScreen()
+        modal1.view.frame = window.bounds
+        window.addSubview(modal1.view)
+        host.stubbedPresentedController = modal1
+        modal1.stubbedPresentingController = host
+        tracker.reportWrapperRoute(
+            name: "/m1",
+            routeKey: "/m1",
+            attributes: nil,
+            controller: modal1,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["/home", "/m1"])
+
+        tracker.setNoTrack(true, for: nav)
+
+        host.stubbedPresentedController = nil
+        modal1.view.removeFromSuperview()
+        modal1.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modal1)
+        drainMainQueue(description: "modal dismissed while ancestor is opted out")
+        modal1.stubbedPresentingController = nil
+
+        tracker.setNoTrack(false, for: nav)
+        drainMainQueue(description: "opting ancestor back in emits host page view")
+        XCTAssertEqual(emitted, ["/home", "/m1", "SampleCustomWrapperHostViewController"])
+
+        tracker.reportWrapperRoute(
+            name: "/home-2",
+            routeKey: "/home/2",
+            attributes: nil,
+            controller: host,
+            scene: window.windowScene
+        )
+        tracker.setNoTrack(true, for: nav)
+
+        let modal2 = RNSScreen()
+        modal2.view.frame = window.bounds
+        window.addSubview(modal2.view)
+        host.stubbedPresentedController = modal2
+        modal2.stubbedPresentingController = host
+        tracker.reportWrapperRoute(
+            name: "/m2",
+            routeKey: "/m2",
+            attributes: nil,
+            controller: modal2,
+            scene: window.windowScene
+        )
+
+        host.stubbedPresentedController = nil
+        modal2.view.removeFromSuperview()
+        modal2.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modal2)
+        drainMainQueue(description: "modal dismissed after reporting while ancestor opted out")
+        modal2.stubbedPresentingController = nil
+
+        tracker.setNoTrack(false, for: nav)
+        drainMainQueue(description: "opting ancestor back in after second modal emits host page view")
+        XCTAssertEqual(
+            emitted,
+            ["/home", "/m1", "SampleCustomWrapperHostViewController", "/home-2", "/m2", "SampleCustomWrapperHostViewController"]
+        )
     }
 
     #if canImport(SwiftUI)
