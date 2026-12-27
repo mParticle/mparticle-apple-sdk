@@ -14,6 +14,8 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 #### Fixed
 
+- Defer early Rokt offers (`selectPlacements` and `selectShoppableAds`) and install appearance hooks only when `AutoLogPageView` is enabled, or on startup when no cached configuration is available yet
+
 ### Kits
 
 #### Rokt

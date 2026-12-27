@@ -199,6 +199,17 @@ public protocol MPUserDefaultsProtocol {
         sharedGroupID = nil
     }
 
+    private static let configurationAllowedClasses: [AnyClass] = [
+        NSDictionary.self,
+        NSArray.self,
+        NSString.self,
+        NSNumber.self,
+        NSDate.self,
+        NSData.self,
+        NSURL.self,
+        NSNull.self // Required for null values from JSON
+    ]
+
     @objc public func getConfiguration() -> [AnyHashable: Any]? {
         guard let userID = connector.userId() else { return nil }
 
@@ -208,8 +219,41 @@ public protocol MPUserDefaultsProtocol {
 
         migrateConfigurationCompression()
 
-        let configurationData = mpObject(forKey: kMResponseConfigurationKey, userId: userID) as? Data
-        guard let configurationData = configurationData else { return nil }
+        guard let nsDict = unarchivedConfigurationDictionary(forUserID: userID) else {
+            return nil
+        }
+
+        // Manually convert NSDictionary to Swift Dictionary
+        var swiftDict: [AnyHashable: Any] = [:]
+        nsDict.enumerateKeysAndObjects { key, value, _ in
+            if let hashableKey = key as? AnyHashable {
+                swiftDict[hashableKey] = value
+            }
+        }
+        return swiftDict
+    }
+
+    /// Reads the persisted `AutoLogPageView` flag without running migrations or writes.
+    /// Returns `nil` when no cached configuration can be read.
+    @objc public func cachedAutoLogPageViewFlag() -> NSNumber? {
+        guard let userID = connector.userId() else { return nil }
+        guard let nsDict = unarchivedConfigurationDictionary(forUserID: userID) else {
+            return nil
+        }
+        // NSDictionary does not expose .isEmpty in Swift/Foundation.
+        // swiftformat:disable:next isEmpty
+        if nsDict.count == 0 {
+            return NSNumber(value: false)
+        }
+        let remoteConfigFlags = nsDict[RemoteConfig.kMPRemoteConfigFlagsKey] as? NSDictionary
+        let flag = remoteConfigFlags?[RemoteConfig.kMPRemoteConfigAutoLogPageViewKey] as? String
+        return NSNumber(value: flag == "True")
+    }
+
+    private func unarchivedConfigurationDictionary(forUserID userID: NSNumber) -> NSDictionary? {
+        guard let configurationData = mpObject(forKey: kMResponseConfigurationKey, userId: userID) as? Data else {
+            return nil
+        }
 
         // Content sniff is the source of truth; the persisted flag can be stale or missing.
         let isCompressed = MPZipPRIVATE.isGzipCompressedData(configurationData)
@@ -222,34 +266,14 @@ public protocol MPUserDefaultsProtocol {
         }
 
         do {
-            let allowedClasses: [AnyClass] = [
-                NSDictionary.self,
-                NSArray.self,
-                NSString.self,
-                NSNumber.self,
-                NSDate.self,
-                NSData.self,
-                NSURL.self,
-                NSNull.self // Required for null values from JSON
-            ]
-
-            if let nsDict = try NSKeyedUnarchiver.unarchivedObject(
-                ofClasses: allowedClasses,
+            return try NSKeyedUnarchiver.unarchivedObject(
+                ofClasses: Self.configurationAllowedClasses,
                 from: archivedConfigurationData
-            ) as? NSDictionary {
-                // Manually convert NSDictionary to Swift Dictionary
-                var swiftDict: [AnyHashable: Any] = [:]
-                nsDict.enumerateKeysAndObjects { key, value, _ in
-                    if let hashableKey = key as? AnyHashable {
-                        swiftDict[hashableKey] = value
-                    }
-                }
-                return swiftDict
-            }
+            ) as? NSDictionary
         } catch {
             connector.logger.error("Failed to unarchive configuration: \(error)")
+            return nil
         }
-        return nil
     }
 
     @objc public func getKitConfigurations() -> [Any]? {

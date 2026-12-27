@@ -373,6 +373,95 @@ final class MPStateMachineTests: XCTestCase {
             mintedId
         )
     }
+
+    func testShouldDeferEarlyPlacementsDefersUntilAutoLogPageViewApplied() {
+        let connector = MutableMpIdConnectorMock()
+        let userDefaults = CountingUserDefaults(connector: connector)
+        userDefaults.deleteConfiguration()
+        defer { userDefaults.resetDefaults() }
+        let state = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+
+        XCTAssertFalse(state.enableAutoLogPageView)
+        XCTAssertTrue(state.mp_shouldDeferEarlyPlacements())
+
+        state.enableAutoLogPageView = false
+        XCTAssertFalse(state.mp_shouldDeferEarlyPlacements())
+
+        state.enableAutoLogPageView = true
+        XCTAssertTrue(state.mp_shouldDeferEarlyPlacements())
+
+        state.enableAutoLogPageView = false
+        XCTAssertFalse(state.mp_shouldDeferEarlyPlacements())
+    }
+
+    func testShouldDeferEarlyPlacementsReadsPersistedConfigBeforeRestore() {
+        let connector = MutableMpIdConnectorMock()
+        let userDefaults = CountingUserDefaults(connector: connector)
+        defer { userDefaults.resetDefaults() }
+
+        let now = Date().timeIntervalSince1970
+        userDefaults.setConfiguration(
+            [RemoteConfig.kMPRemoteConfigFlagsKey: [RemoteConfig.kMPRemoteConfigAutoLogPageViewKey: "False"]],
+            eTag: "etag-off",
+            requestTimestamp: now,
+            currentAge: 0,
+            maxAge: nil
+        )
+        let cachedOffState = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+        XCTAssertFalse(cachedOffState.mp_shouldDeferEarlyPlacements())
+        cachedOffState.enableAutoLogPageView = true
+        XCTAssertTrue(cachedOffState.mp_shouldDeferEarlyPlacements())
+
+        userDefaults.setConfiguration(
+            [RemoteConfig.kMPRemoteConfigFlagsKey: [RemoteConfig.kMPRemoteConfigAutoLogPageViewKey: "True"]],
+            eTag: "etag-on",
+            requestTimestamp: now,
+            currentAge: 0,
+            maxAge: nil
+        )
+        let cachedOnState = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+        XCTAssertTrue(cachedOnState.mp_shouldDeferEarlyPlacements())
+        cachedOnState.enableAutoLogPageView = false
+        XCTAssertFalse(cachedOnState.mp_shouldDeferEarlyPlacements())
+
+        userDefaults.setConfiguration(
+            [:],
+            eTag: "etag-empty",
+            requestTimestamp: now,
+            currentAge: 0,
+            maxAge: nil
+        )
+        let cachedEmptyState = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+        XCTAssertFalse(cachedEmptyState.mp_shouldDeferEarlyPlacements())
+    }
 }
 
 private enum Didomi {

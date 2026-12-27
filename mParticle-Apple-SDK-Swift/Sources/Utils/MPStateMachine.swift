@@ -67,6 +67,9 @@ public final class MPStateMachinePRIVATE: NSObject,
     private let manualLatchLock = NSLock()
     private var cachedManualLatchToken: String?
     private var hasLoadedManualLatch = false
+    private let autoLogPageViewConfigLock = NSLock()
+    private var appliedAutoLogPageView: Bool?
+    private var cachedPersistedAutoLogPageView: Bool?
 
     private let userDefaults: MPUserDefaults
     private let connector: MPUserDefaultsConnectorProtocol
@@ -127,6 +130,10 @@ public final class MPStateMachinePRIVATE: NSObject,
     @objc public var enableAudienceAPI = false
     @objc public var enableAutoLogPageView = false {
         didSet {
+            autoLogPageViewConfigLock.lock()
+            appliedAutoLogPageView = enableAutoLogPageView
+            cachedPersistedAutoLogPageView = nil
+            autoLogPageViewConfigLock.unlock()
             screenViewIdManager.setAutoTrackingEnabled(enableAutoLogPageView && !isManualScreenLoggingLatched())
             connector.handleAutoScreenEvent(enableAutoLogPageView ? 1 : 0, object: self)
         }
@@ -454,6 +461,30 @@ public final class MPStateMachinePRIVATE: NSObject,
     @objc(mp_resolveVisibleController)
     public static func mp_resolveVisibleController() -> UIViewController? {
         MPScreenViewIdManager.resolveVisibleScreenSnapshot().controller
+    }
+
+    @objc(mp_shouldDeferEarlyPlacements)
+    public func mp_shouldDeferEarlyPlacements() -> Bool {
+        autoLogPageViewConfigLock.lock()
+        let applied = appliedAutoLogPageView
+        let cached = cachedPersistedAutoLogPageView
+        autoLogPageViewConfigLock.unlock()
+        if let applied {
+            return applied
+        }
+        if let cached {
+            return cached
+        }
+        guard let persisted = userDefaults.cachedAutoLogPageViewFlag()?.boolValue else {
+            return true
+        }
+        autoLogPageViewConfigLock.lock()
+        if appliedAutoLogPageView == nil {
+            cachedPersistedAutoLogPageView = persisted
+        }
+        let effective = appliedAutoLogPageView ?? cachedPersistedAutoLogPageView ?? persisted
+        autoLogPageViewConfigLock.unlock()
+        return effective
     }
 
     @objc(mp_hasActivePlacementWindow)

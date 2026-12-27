@@ -1,3 +1,5 @@
+import mParticle_Apple_SDK
+import ObjectiveC
 #if canImport(SwiftUI)
 import SwiftUI
 #endif
@@ -1889,12 +1891,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         home.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(homeId)
 
@@ -1944,12 +1946,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         root.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let rootId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(rootId)
 
@@ -2019,12 +2021,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         root.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let rootId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(rootId)
 
@@ -2063,12 +2065,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         home.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(homeId)
 
@@ -2126,12 +2128,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         tab2.viewDidDisappear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let tab1Id = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(tab1Id)
 
@@ -2172,12 +2174,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         tab2.viewDidDisappear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let tab1Id = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(tab1Id)
 
@@ -2231,12 +2233,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         XCTAssertFalse(MPAutoScreenTracker.hasViewControllerAppeared(disappeared))
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let tab1Id = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(tab1Id)
 
@@ -2267,12 +2269,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         home.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(homeId)
 
@@ -2314,12 +2316,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         root.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         _ = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
 
         let first = RealWindowSheetViewController()
@@ -2362,12 +2364,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         home.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(homeId)
 
@@ -2424,12 +2426,12 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         home.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let homeId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
         XCTAssertNotNil(homeId)
 
@@ -2448,7 +2450,7 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
     }
 
     #if canImport(SwiftUI)
-    func testEarlyPlacementSwiftUISheetWithAutoLogOffResolvesSheetId() {
+    func testEarlyPlacementSwiftUISheetWithAutoLogOnResolvesSheetId() {
         MPAutoScreenTracker.installAppearanceHooksIfNeeded()
         let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride
         MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0
@@ -2460,16 +2462,16 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         home.viewDidAppear(false)
 
         let idManager = MPScreenViewIdManager(
-            autoTrackingEnabled: false,
+            autoTrackingEnabled: true,
             snapshotProvider: {
-                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: false)
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
             }
         )
-        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: false)
+        let sm = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
         let homeId = idManager.mintOrAdoptScreenViewId(
             callerId: nil,
             optOut: false,
-            snapshot: MPScreenViewIdManager.snapshot(for: home, scene: window.windowScene, autoTrackingEnabled: false)
+            snapshot: MPScreenViewIdManager.snapshot(for: home, scene: window.windowScene, autoTrackingEnabled: true)
         )
         XCTAssertNotNil(homeId)
 
@@ -2482,13 +2484,13 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         let sheetId = idManager.mintOrAdoptScreenViewId(
             callerId: nil,
             optOut: false,
-            snapshot: MPScreenViewIdManager.snapshot(for: sheet, scene: window.windowScene, autoTrackingEnabled: false)
+            snapshot: MPScreenViewIdManager.snapshot(for: sheet, scene: window.windowScene, autoTrackingEnabled: true)
         )
         XCTAssertNotNil(sheetId)
         XCTAssertNotEqual(sheetId, homeId)
 
         var resolvedId: String?
-        let exp = expectation(description: "SwiftUI sheet early offer resolves to sheet id with AutoLogPageView off")
+        let exp = expectation(description: "SwiftUI sheet early offer resolves to sheet id with AutoLogPageView on")
         MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
             withStateMachine: sm,
             capturedGeneration: sm.screenViewIdGeneration()
@@ -2505,6 +2507,125 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         home.dismiss(animated: false)
     }
     #endif
+
+    func testFlagOffLogThenOfferInViewDidLoadOnModalShareOneId() {
+        let shared = MParticle.sharedInstance()
+        guard let stateMachine = shared.value(forKey: "stateMachine") as? MPStateMachinePRIVATE else {
+            XCTFail("Expected MPStateMachinePRIVATE on MParticle.sharedInstance()")
+            return
+        }
+
+        let previousAutoLogPageView = stateMachine.enableAutoLogPageView
+        let previousOptOut = shared.optOut
+        var previousManualLatchValues: [String: Any] = [:]
+        for (key, value) in UserDefaults.standard.dictionaryRepresentation()
+            where key.contains("mp_auto_screen_manual_latch_version") {
+            previousManualLatchValues[key] = value
+        }
+        let resetSelector = NSSelectorFromString("mp_resetManualScreenLoggingLatch")
+        let mintSelector = NSSelectorFromString("mintOrAdoptScreenViewIdWithCallerId:")
+        let resolveSelector = NSSelectorFromString("resolvePlacementScreenViewIdWithCallerId:")
+
+        guard let mintMethod = class_getInstanceMethod(MPStateMachinePRIVATE.self, mintSelector),
+              let resolveMethod = class_getInstanceMethod(MPStateMachinePRIVATE.self, resolveSelector) else {
+            XCTFail("Expected screen_view_id selectors on MPStateMachinePRIVATE")
+            return
+        }
+
+        let originalMintIMP = method_getImplementation(mintMethod)
+        let originalResolveIMP = method_getImplementation(resolveMethod)
+        typealias ScreenIdFn = @convention(c) (AnyObject, Selector, NSString?) -> NSString?
+        let originalMint = unsafeBitCast(originalMintIMP, to: ScreenIdFn.self)
+        let originalResolve = unsafeBitCast(originalResolveIMP, to: ScreenIdFn.self)
+
+        var loggedId: String?
+        var offerId: String?
+        var offerResolvedSynchronously = false
+        var captureActive = false
+
+        let mintBlock: @convention(block) (AnyObject, NSString?) -> NSString? = { obj, callerId in
+            let result = originalMint(obj, mintSelector, callerId)
+            if captureActive, obj === stateMachine {
+                loggedId = result as String?
+            }
+            return result
+        }
+        let resolveBlock: @convention(block) (AnyObject, NSString?) -> NSString? = { obj, callerId in
+            let result = originalResolve(obj, resolveSelector, callerId)
+            if captureActive, obj === stateMachine {
+                offerId = result as String?
+                offerResolvedSynchronously = true
+            }
+            return result
+        }
+        let mintIMP = imp_implementationWithBlock(mintBlock)
+        let resolveIMP = imp_implementationWithBlock(resolveBlock)
+        method_setImplementation(mintMethod, mintIMP)
+        method_setImplementation(resolveMethod, resolveIMP)
+
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        shared.optOut = false
+        stateMachine.enableAutoLogPageView = false
+        stateMachine.clearScreenViewIds()
+
+        defer {
+            captureActive = false
+            drainMainQueue(description: "drain any deferred placement before teardown")
+            method_setImplementation(mintMethod, originalMintIMP)
+            method_setImplementation(resolveMethod, originalResolveIMP)
+            imp_removeBlock(mintIMP)
+            imp_removeBlock(resolveIMP)
+            teardownWindow(window)
+            stateMachine.clearScreenViewIds()
+            stateMachine.enableAutoLogPageView = previousAutoLogPageView
+            shared.optOut = previousOptOut
+            for key in UserDefaults.standard.dictionaryRepresentation().keys
+                where key.contains("mp_auto_screen_manual_latch_version") {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            if stateMachine.responds(to: resetSelector) {
+                stateMachine.perform(resetSelector)
+            }
+            for (key, value) in previousManualLatchValues {
+                UserDefaults.standard.set(value, forKey: key)
+            }
+        }
+
+        home.viewDidAppear(false)
+        XCTAssertNotNil(stateMachine.mintOrAdoptScreenViewId(callerId: nil))
+
+        let modal = RealWindowEarlyOfferViewController()
+        modal.modalPresentationStyle = .fullScreen
+        var didRunViewDidLoad = false
+        var hadActiveWindow = false
+        modal.onViewDidLoad = {
+            didRunViewDidLoad = true
+            hadActiveWindow = stateMachine.mp_hasActivePlacementWindow()
+            captureActive = true
+            shared.logScreen("Modal", eventInfo: nil)
+            shared.rokt.selectPlacements("RoktLayout", attributes: [:])
+            captureActive = false
+        }
+
+        let presentExp = expectation(description: "modal presentation completes")
+        home.present(modal, animated: false) {
+            presentExp.fulfill()
+        }
+        wait(for: [presentExp], timeout: 2.0)
+
+        XCTAssertTrue(didRunViewDidLoad)
+        XCTAssertTrue(hadActiveWindow)
+        XCTAssertTrue(offerResolvedSynchronously)
+        XCTAssertNotNil(loggedId)
+        XCTAssertEqual(offerId, loggedId)
+
+        let dismissExp = expectation(description: "modal dismiss completes")
+        home.dismiss(animated: false) {
+            dismissExp.fulfill()
+        }
+        wait(for: [dismissExp], timeout: 2.0)
+    }
 }
 
 private final class RealWindowHeldAppearanceViewController: UIViewController {
@@ -2545,11 +2666,13 @@ private final class RealWindowSkipSuperAppearViewController: UIViewController {
 private final class EarlyPlacementTestStateMachine: NSObject {
     private let idManager: MPScreenViewIdManager
     private let autoTrackingEnabled: Bool
+    @objc var enableAutoLogPageView: Bool
     @objc var optOut: Bool = false
 
     init(idManager: MPScreenViewIdManager, autoTrackingEnabled: Bool) {
         self.idManager = idManager
         self.autoTrackingEnabled = autoTrackingEnabled
+        enableAutoLogPageView = autoTrackingEnabled
     }
 
     @objc(screenViewIdGeneration)

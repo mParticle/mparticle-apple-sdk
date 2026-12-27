@@ -55,7 +55,18 @@ static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenVi
 
 @interface MPStateMachine_PRIVATE (MPRoktEarlyPlacement)
 - (BOOL)mp_hasActivePlacementWindow;
+- (BOOL)mp_shouldDeferEarlyPlacements;
 @end
+
+static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> stateMachine) {
+    if (stateMachine == nil) {
+        return NO;
+    }
+    if ([(id)stateMachine respondsToSelector:@selector(mp_shouldDeferEarlyPlacements)]) {
+        return [(MPStateMachine_PRIVATE *)stateMachine mp_shouldDeferEarlyPlacements];
+    }
+    return stateMachine.enableAutoLogPageView;
+}
 
 @interface MPRoktPendingCall : NSObject {
 @public
@@ -185,7 +196,9 @@ static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenVi
                         capturedUserId:(NSNumber * _Nullable)capturedUserId
                placementCancelSequence:(uint64_t)capturedCancelSequence
                            forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody {
-    [MPAutoScreenTracker installAppearanceHooksIfNeeded];
+    if (MPRoktShouldDeferForAutoLogPageView(stateMachine)) {
+        [MPAutoScreenTracker installAppearanceHooksIfNeeded];
+    }
     MPRoktPendingCall *entry = [[MPRoktPendingCall alloc] init];
     entry->_isDeferredPlacement = YES;
     @synchronized (self) {
@@ -399,6 +412,7 @@ static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenVi
     BOOL shouldDefer = (!MPRoktHasValidCallerScreenViewId(callerScreenViewId) &&
                         routeKeySnapshot.length == 0 &&
                         stateMachine != nil &&
+                        MPRoktShouldDeferForAutoLogPageView(stateMachine) &&
                         !stateMachine.optOut &&
                         [NSThread isMainThread] &&
                         ![MPStateMachine_PRIVATE isAppExtension] &&
@@ -761,6 +775,7 @@ static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenVi
 
     BOOL shouldDefer = (!MPRoktHasValidCallerScreenViewId(callerScreenViewId) &&
                         stateMachine != nil &&
+                        MPRoktShouldDeferForAutoLogPageView(stateMachine) &&
                         !stateMachine.optOut &&
                         [NSThread isMainThread] &&
                         ![MPStateMachine_PRIVATE isAppExtension] &&

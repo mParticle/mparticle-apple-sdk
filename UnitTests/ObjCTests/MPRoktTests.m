@@ -20,6 +20,11 @@
 - (nullable NSDictionary *)launchConfigurationForKitCode:(nonnull NSNumber *)kitCode;
 @end
 
+@interface MPStateMachine_PRIVATE (MPRoktTests)
+- (BOOL)mp_hasActivePlacementWindow;
+- (BOOL)mp_shouldDeferEarlyPlacements;
+@end
+
 @interface MParticle (MPRoktTests)
 - (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
                                 attributes:(nullable NSDictionary<NSString *, id> *)attributes
@@ -1178,6 +1183,261 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
     [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
 
     XCTAssertTrue(forwarded, @"a placement must not wait behind the message queue once kits are running");
+}
+
+- (void)testSelectPlacementsFlagOffForwardsBeforeReturningWithActiveWindow {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+    [[[stateMachineMock stub] andReturn:@"sync-screen-id"] resolvePlacementScreenViewIdWithCallerId:nil];
+
+    __block BOOL forwarded = NO;
+    __block NSString *forwardedScreenViewId = nil;
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained MPForwardQueueParameters *params = nil;
+        [invocation getArgument:&params atIndex:4];
+        forwardedScreenViewId = params.scopedScreenViewId;
+        forwarded = YES;
+    });
+
+    @try {
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
+        XCTAssertTrue(forwarded, @"with AutoLogPageView off and an active window, selectPlacements must forward synchronously");
+        XCTAssertEqualObjects(forwardedScreenViewId, @"sync-screen-id");
+    } @finally {
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testSelectShoppableAdsFlagOffForwardsBeforeReturningWithActiveWindow {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+
+    __block BOOL forwarded = NO;
+    SEL shoppableSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    OCMStub([self.mockContainer forwardSDKCall:shoppableSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        forwarded = YES;
+    });
+
+    @try {
+        [self.rokt selectShoppableAds:@"shoppableView" attributes:@{@"sandbox": @"true"}];
+        XCTAssertTrue(forwarded, @"with AutoLogPageView off and an active window, selectShoppableAds must forward synchronously");
+    } @finally {
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testFlagOffOfferDoesNotInstallAppearanceHooks {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    id trackerClassMock = OCMClassMock([MPAutoScreenTracker class]);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+    OCMReject(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded]));
+
+    __block BOOL placementForwarded = NO;
+    __block BOOL shoppableForwarded = NO;
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    SEL shoppableSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        placementForwarded = YES;
+    });
+    OCMStub([self.mockContainer forwardSDKCall:shoppableSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        shoppableForwarded = YES;
+    });
+
+    @try {
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
+        [self.rokt selectShoppableAds:@"shoppableView" attributes:@{@"sandbox": @"true"}];
+        XCTAssertTrue(placementForwarded);
+        XCTAssertTrue(shoppableForwarded);
+        OCMVerifyAll(trackerClassMock);
+    } @finally {
+        [trackerClassMock stopMocking];
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testFlagOffClearSessionAfterOfferKeepsOffer {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    OCMExpect([self.mockContainer forwardSDKCall:placementSelector
+                                           event:nil
+                                      parameters:[OCMArg any]
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        @synchronized (order) {
+            [order addObject:@"placement"];
+        }
+    });
+    OCMExpect([self.mockContainer forwardSDKCall:@selector(clearSession)
+                                           event:nil
+                                      parameters:nil
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        @synchronized (order) {
+            [order addObject:@"clearSession"];
+        }
+    });
+
+    @try {
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
+        [self.rokt clearSession];
+        [self drainPendingAsyncWork];
+
+        XCTAssertEqualObjects(order, (@[@"placement", @"clearSession"]));
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testFlagOnOfferStillWaitsWithActiveWindow {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    NSTimeInterval previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
+    MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0;
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+
+    __block BOOL placementForwarded = NO;
+    __block BOOL shoppableForwarded = NO;
+    XCTestExpectation *placementExp = [self expectationWithDescription:@"flag-on selectPlacements forwards asynchronously"];
+    XCTestExpectation *shoppableExp = [self expectationWithDescription:@"flag-on selectShoppableAds forwards asynchronously"];
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    SEL shoppableSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        placementForwarded = YES;
+        [placementExp fulfill];
+    });
+    OCMStub([self.mockContainer forwardSDKCall:shoppableSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        shoppableForwarded = YES;
+        [shoppableExp fulfill];
+    });
+
+    @try {
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
+        XCTAssertFalse(placementForwarded, @"with AutoLogPageView on and an active window, selectPlacements must defer");
+
+        [self waitForExpectations:@[placementExp] timeout:kMPRoktForwardTimeout];
+        [self drainPendingAsyncWork];
+
+        [self.rokt selectShoppableAds:@"shoppableView" attributes:@{@"sandbox": @"true"}];
+        XCTAssertFalse(shoppableForwarded, @"with AutoLogPageView on and an active window, selectShoppableAds must defer");
+
+        [self waitForExpectations:@[shoppableExp] timeout:kMPRoktForwardTimeout];
+        [self drainPendingAsyncWork];
+    } @finally {
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout;
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testUnresolvedConfigDefersOffersAndInstallsAppearanceHooks {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    id trackerClassMock = OCMClassMock([MPAutoScreenTracker class]);
+    NSTimeInterval previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
+    MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.0;
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+    __block NSInteger installHooksCallCount = 0;
+    OCMStub(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded])).andDo(^(NSInvocation *invocation) {
+        installHooksCallCount += 1;
+    });
+
+    __block BOOL placementForwarded = NO;
+    __block BOOL shoppableForwarded = NO;
+    XCTestExpectation *placementExp = [self expectationWithDescription:@"unresolved config selectPlacements forwards asynchronously"];
+    XCTestExpectation *shoppableExp = [self expectationWithDescription:@"unresolved config selectShoppableAds forwards asynchronously"];
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    SEL shoppableSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        placementForwarded = YES;
+        [placementExp fulfill];
+    });
+    OCMStub([self.mockContainer forwardSDKCall:shoppableSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        shoppableForwarded = YES;
+        [shoppableExp fulfill];
+    });
+
+    @try {
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
+        XCTAssertFalse(placementForwarded, @"while config is unresolved, selectPlacements must defer even when enableAutoLogPageView defaults to NO");
+
+        [self waitForExpectations:@[placementExp] timeout:kMPRoktForwardTimeout];
+        [self drainPendingAsyncWork];
+
+        [self.rokt selectShoppableAds:@"shoppableView" attributes:@{@"sandbox": @"true"}];
+        XCTAssertFalse(shoppableForwarded, @"while config is unresolved, selectShoppableAds must defer even when enableAutoLogPageView defaults to NO");
+
+        [self waitForExpectations:@[shoppableExp] timeout:kMPRoktForwardTimeout];
+        [self drainPendingAsyncWork];
+        XCTAssertEqual(installHooksCallCount, 2, @"both unresolved-config deferred offers must install appearance hooks");
+    } @finally {
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout;
+        [trackerClassMock stopMocking];
+        [stateMachineMock stopMocking];
+    }
 }
 
 - (void)testSelectPlacementsQueuesBeforeKitsAreInitialized {
