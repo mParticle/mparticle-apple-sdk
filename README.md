@@ -233,6 +233,11 @@ To leave a screen out:
 - UIKit: add `@objc var mpNoTrack: Bool { true }` to the view controller
 - SwiftUI: attach `.mpNoTrack()`
 
+### iPad Limitations
+
+- **Open split views (`UISplitViewController`):** A two-column or multi-column split view that is not collapsed (`isCollapsed == false`) is not automatically tracked. It logs no automatic page views, and offers carry no `screen_view_id` rather than attributing to a wrong page. Collapsed split views track the visible child normally.
+- **Multiple active windows (multi-scene on iPad):** While two or more application scenes are simultaneously active (or simultaneously foreground-inactive with none active), neither window is automatically tracked. Single-window use works normally; an offer requested during a window transition may carry no `screen_view_id`.
+
 ## Example Project with Sample Code
 
 A sample project is provided with the mParticle Apple SDK. It is a multi-platform video streaming app for both iOS and tvOS.

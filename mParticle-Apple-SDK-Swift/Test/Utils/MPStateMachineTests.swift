@@ -1,3 +1,4 @@
+import ObjectiveC.runtime
 import UIKit
 import XCTest
 @testable import mParticle_Apple_SDK_Swift
@@ -241,6 +242,125 @@ final class MPStateMachineTests: XCTestCase {
         let expectedPrefix = (Bundle.main.bundleIdentifier ?? "") + "|"
         XCTAssertTrue(state.currentAppVersionToken().hasPrefix(expectedPrefix))
     }
+
+    func testManualLatchIgnoresStaleAppVersionAndReplacesOnNewManualLog() {
+        final class PresentingVC: UIViewController {
+            var stubbedPresented: UIViewController?
+            override var presentedViewController: UIViewController? { stubbedPresented }
+        }
+        final class PresentedSheetVC: UIViewController {
+            weak var stubbedPresenting: UIViewController?
+            override var presentingViewController: UIViewController? { stubbedPresenting }
+        }
+
+        let connector = MutableMpIdConnectorMock()
+        let userDefaults = CountingUserDefaults(connector: connector)
+        defer { userDefaults.resetDefaults() }
+        let bundleId = Bundle.main.bundleIdentifier ?? ""
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let buildVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let staleVersionToken = "\(bundleId)|\(shortVersion)-old|\(buildVersion)"
+        userDefaults.setMPObject(staleVersionToken, forKey: "mp_auto_screen_manual_latch_version", userId: 0)
+
+        let state = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+        XCTAssertTrue(staleVersionToken.hasPrefix(bundleId + "|"))
+        XCTAssertNotEqual(staleVersionToken, state.currentAppVersionToken())
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+
+        state.enableAutoLogPageView = true
+        state.setAutoScreenSkippedControllerPredicate { _ in true }
+
+        let home = PresentingVC()
+        let sheet = PresentedSheetVC()
+#if !os(tvOS)
+        sheet.modalPresentationStyle = .pageSheet
+#else
+        sheet.modalPresentationStyle = .overCurrentContext
+#endif
+        sheet.stubbedPresenting = home
+        home.stubbedPresented = sheet
+
+        let homeSnapshot = MPScreenSnapshot(controller: home, scene: nil, isOverlay: false)
+        let sheetSnapshot = MPScreenSnapshot(controller: sheet, scene: nil, isOverlay: false)
+        let homeId = state.screenViewIdManager.mintOrAdoptScreenViewId(
+            callerId: nil,
+            optOut: false,
+            snapshot: homeSnapshot
+        )
+        XCTAssertNotNil(homeId)
+        XCTAssertEqual(
+            state.screenViewIdManager.resolvePlacementScreenViewId(optOut: false, snapshot: sheetSnapshot),
+            homeId
+        )
+
+        state.recordNativeManualScreenLogging()
+        XCTAssertTrue(state.isManualScreenLoggingLatched())
+        XCTAssertEqual(
+            userDefaults.mpObject(forKey: "mp_auto_screen_manual_latch_version", userId: 0) as? String,
+            state.currentAppVersionToken()
+        )
+
+        let staleBuildToken = "\(bundleId)|\(shortVersion)|\(buildVersion)-old"
+        userDefaults.setMPObject(staleBuildToken, forKey: "mp_auto_screen_manual_latch_version", userId: 0)
+        let buildReloadedState = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+        XCTAssertNotEqual(staleBuildToken, buildReloadedState.currentAppVersionToken())
+        XCTAssertFalse(buildReloadedState.isManualScreenLoggingLatched())
+    }
+
+#if os(iOS)
+    func testManualLatchIsDisabledInAppExtension() {
+        let connector = MutableMpIdConnectorMock()
+        let userDefaults = CountingUserDefaults(connector: connector)
+        defer { userDefaults.resetDefaults() }
+        let state = MPStateMachinePRIVATE(
+            userDefaults: userDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+        let currentToken = state.currentAppVersionToken()
+        userDefaults.setMPObject(currentToken, forKey: "mp_auto_screen_manual_latch_version", userId: 0)
+        let writesBeforeExtension = userDefaults.latchWriteCount
+
+        let selector = #selector(getter: Bundle.bundlePath)
+        guard let method = class_getInstanceMethod(Bundle.self, selector) else {
+            XCTFail("Expected Bundle.bundlePath method to exist")
+            return
+        }
+        typealias BundlePathIMP = @convention(c) (AnyObject, Selector) -> NSString
+        let originalIMP = method_getImplementation(method)
+        let original = unsafeBitCast(originalIMP, to: BundlePathIMP.self)
+        let block: @convention(block) (AnyObject) -> NSString = { receiver in
+            if (receiver as? Bundle) === Bundle.main {
+                return "/tmp/SyntheticExtension.appex"
+            }
+            return original(receiver, selector)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+        defer { method_setImplementation(method, originalIMP) }
+
+        XCTAssertTrue(MPStateMachinePRIVATE.isAppExtension())
+        XCTAssertFalse(state.isManualScreenLoggingLatched())
+        state.recordNativeManualScreenLogging()
+        XCTAssertEqual(userDefaults.latchWriteCount, writesBeforeExtension)
+    }
+#endif
 
     func testMintScreenViewIdUsesExplicitClaimControllerAndScene() {
         let detachedHost = UIViewController()

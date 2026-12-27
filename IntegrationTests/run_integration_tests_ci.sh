@@ -34,6 +34,9 @@ DIAGNOSTICS_DIR="${SCRIPT_DIR}/artifacts"
 DIAGNOSTICS_WRITTEN=false
 DIAGNOSTIC_MARKS=()
 
+# Set by run_auto_screen_integration_tests so cleanup removes it on any exit.
+AUTO_SCREEN_STUBS_DIR=""
+
 # === Generate project with Tuist (using source-based distribution) ===
 echo "🔄 Generating project with Tuist..."
 tuist generate --no-open
@@ -372,12 +375,220 @@ verify_wiremock_results() {
 	echo "🎉 Verification completed successfully!"
 }
 
+run_auto_screen_integration_tests() {
+	local ADMIN_URL="http://localhost:${HTTP_PORT}"
+	AUTO_SCREEN_STUBS_DIR="$(mktemp -d)"
+	local OVERALL_STATUS=0
+	local AUTO_SCREEN_DIAGNOSTICS_WRITTEN=false
+	local SCENARIO_BASE_MARKS=()
+	local MARK_IDX=0
+	while [[ $((MARK_IDX + 1)) -lt ${#DIAGNOSTIC_MARKS[@]} ]]; do
+		if [[ ${DIAGNOSTIC_MARKS[${MARK_IDX}]} == "--mark" && ${DIAGNOSTIC_MARKS[$((MARK_IDX + 1))]} == wiremock_ready=* ]]; then
+			SCENARIO_BASE_MARKS+=("--mark" "${DIAGNOSTIC_MARKS[$((MARK_IDX + 1))]}")
+		fi
+		MARK_IDX=$((MARK_IDX + 2))
+	done
+	local SCENARIO_SPEC
+	for SCENARIO_SPEC in "true:1" "false:2" "missing:3"; do
+		local SCENARIO="${SCENARIO_SPEC%%:*}"
+		local KEY_INDEX="${SCENARIO_SPEC##*:}"
+		local SCENARIO_API_KEY
+		SCENARIO_API_KEY="$(printf 'us1-%032x' "${KEY_INDEX}")"
+		echo ""
+		echo "🧪 Running AutoLogPageView integration scenario: ${SCENARIO}..."
+
+		curl -sf --connect-timeout 5 --max-time 15 -X DELETE "${ADMIN_URL}/__admin/requests" >/dev/null
+
+		local STUB_IDS=()
+		local STUB_FILE
+		python3 - "${MAPPINGS_DIR}" "${SCENARIO}" "${SCENARIO_API_KEY}" "${AUTO_SCREEN_STUBS_DIR}" <<'EOF'
+import glob, hashlib, json, os, sys
+
+mappings_root, scenario, api_key, out_dir = sys.argv[1:5]
+
+def find_body_file(method, url_marker, default_name):
+    for path in sorted(glob.glob(os.path.join(mappings_root, "mappings", "*.json"))):
+        with open(path, "r", encoding="utf-8") as fh:
+            mapping = json.load(fh)
+        req = mapping.get("request", {})
+        resp = mapping.get("response", {})
+        url_spec = str(req.get("url") or req.get("urlPath") or req.get("urlPattern") or "")
+        if req.get("method") == method and url_marker in url_spec and resp.get("bodyFileName"):
+            return resp["bodyFileName"]
+    return default_name
+
+config_body_file = find_body_file("GET", "/config", "body-v4-us1-get-config-response.json")
+identify_body_file = find_body_file("POST", "/v1/identify", "body-v1-identify-response.json")
+with open(os.path.join(mappings_root, "__files", config_body_file), "r", encoding="utf-8") as fh:
+    config = json.load(fh)
+flags = config.setdefault("flags", {})
+if scenario == "true":
+    flags["AutoLogPageView"] = "True"
+elif scenario == "false":
+    flags["AutoLogPageView"] = "False"
+else:
+    flags.pop("AutoLogPageView", None)
+
+config_body = json.dumps(config)
+# MPNetworkCommunication.requestConfig ignores 200 config responses without an ETag header,
+# so include one to ensure MPResponseConfig applies flags.AutoLogPageView.
+config_etag = hashlib.sha256(config_body.encode("utf-8")).hexdigest()[:32]
+
+stubs = {
+    "config.json": {
+        "priority": 1,
+        "request": {"method": "GET", "urlPath": f"/v4/{api_key}/config"},
+        "response": {
+            "status": 200,
+            "body": config_body,
+            "headers": {
+                "Content-Type": "application/json",
+                "ETag": config_etag,
+            },
+        },
+    },
+    "identify.json": {
+        "priority": 1,
+        "request": {"method": "POST", "urlPath": "/v1/identify"},
+        "response": {
+            "status": 200,
+            "bodyFileName": identify_body_file,
+            "headers": {"Content-Type": "application/json; charset=utf-8"},
+        },
+    },
+    "events.json": {
+        "priority": 1,
+        "request": {"method": "POST", "urlPath": f"/v2/{api_key}/events"},
+        "response": {
+            "status": 202,
+            "body": "{}",
+            "headers": {"Content-Type": "application/json"},
+        },
+    },
+}
+for name, stub in stubs.items():
+    with open(os.path.join(out_dir, name), "w", encoding="utf-8") as fh:
+        json.dump(stub, fh)
+EOF
+
+		local STUB_NAME
+		for STUB_NAME in config.json identify.json events.json; do
+			STUB_FILE="${AUTO_SCREEN_STUBS_DIR}/${STUB_NAME}"
+			local STUB_ID
+			STUB_ID="$(curl -sf --connect-timeout 5 --max-time 15 -X POST -H "Content-Type: application/json" --data-binary @"${STUB_FILE}" "${ADMIN_URL}/__admin/mappings" | jq -r '.id')"
+			if [[ -z ${STUB_ID} || ${STUB_ID} == "null" ]]; then
+				echo "❌ Failed to register WireMock stub ${STUB_NAME} for AutoLogPageView scenario ${SCENARIO}"
+				for PREV_ID in "${STUB_IDS[@]}"; do
+					curl -sf --connect-timeout 5 --max-time 15 -X DELETE "${ADMIN_URL}/__admin/mappings/${PREV_ID}" >/dev/null || true
+				done
+				exit 1
+			fi
+			STUB_IDS+=("${STUB_ID}")
+		done
+
+		# Uninstall if currently installed so cached config and manual-screen latch start clean.
+		if xcrun simctl get_app_container "${DEVICE_ID}" "${BUNDLE_ID}" >/dev/null 2>&1; then
+			xcrun simctl uninstall "${DEVICE_ID}" "${BUNDLE_ID}"
+		fi
+		install_application
+
+		local SCENARIO_LAUNCH_MS
+		SCENARIO_LAUNCH_MS="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null)" || SCENARIO_LAUNCH_MS=""
+		local LAUNCH_OUTPUT
+		LAUNCH_OUTPUT="$(
+			SIMCTL_CHILD_MPARTICLE_INTEGRATION_MODE="auto_screen_check" \
+				SIMCTL_CHILD_MPARTICLE_AUTO_SCREEN_SCENARIO="${SCENARIO}" \
+				SIMCTL_CHILD_MPARTICLE_API_KEY="${SCENARIO_API_KEY}" \
+				SIMCTL_CHILD_MPARTICLE_API_SECRET="fake-secret-for-integration-tests" \
+				xcrun simctl launch "${DEVICE_ID}" "${BUNDLE_ID}"
+		)"
+		APP_PID="$(echo "${LAUNCH_OUTPUT}" | awk -F': ' '{print $2}')"
+		if [[ -z ${APP_PID} ]]; then
+			echo "❌ Failed to launch app for AutoLogPageView scenario ${SCENARIO}"
+			if [[ ${AUTO_SCREEN_DIAGNOSTICS_WRITTEN} == false ]]; then
+				rm -f "${DIAGNOSTICS_DIR}/integration-diagnostics.json"
+				AUTO_SCREEN_DIAGNOSTICS_WRITTEN=true
+			fi
+			for PREV_ID in "${STUB_IDS[@]}"; do
+				curl -sf --connect-timeout 5 --max-time 15 -X DELETE "${ADMIN_URL}/__admin/mappings/${PREV_ID}" >/dev/null || true
+			done
+			OVERALL_STATUS=1
+			continue
+		fi
+
+		local WAIT_COUNT=0
+		local MAX_SCENARIO_WAIT=90
+		local TIMED_OUT=false
+		while kill -0 "${APP_PID}" 2>/dev/null; do
+			sleep 1
+			WAIT_COUNT=$((WAIT_COUNT + 1))
+			if [[ ${WAIT_COUNT} -ge ${MAX_SCENARIO_WAIT} ]]; then
+				echo "❌ AutoLogPageView scenario ${SCENARIO} was still running after ${MAX_SCENARIO_WAIT}s"
+				xcrun simctl terminate "${DEVICE_ID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
+				TIMED_OUT=true
+				break
+			fi
+		done
+		local SCENARIO_WAIT_ENDED_MS
+		SCENARIO_WAIT_ENDED_MS="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null)" || SCENARIO_WAIT_ENDED_MS=""
+
+		local VERIFY_STATUS=0
+		if [[ ${TIMED_OUT} == true ]]; then
+			VERIFY_STATUS=1
+		else
+			python3 "${SCRIPT_DIR}/verify_auto_screen.py" \
+				--admin-url "${ADMIN_URL}" \
+				--scenario "${SCENARIO}" \
+				--api-key "${SCENARIO_API_KEY}" || VERIFY_STATUS=$?
+		fi
+
+		if [[ ${VERIFY_STATUS} -ne 0 && ${AUTO_SCREEN_DIAGNOSTICS_WRITTEN} == false ]]; then
+			rm -f "${DIAGNOSTICS_DIR}/integration-diagnostics.json"
+			DIAGNOSTICS_WRITTEN=false
+			DIAGNOSTIC_MARKS=()
+			if [[ ${#SCENARIO_BASE_MARKS[@]} -gt 0 ]]; then
+				DIAGNOSTIC_MARKS+=("${SCENARIO_BASE_MARKS[@]}")
+			fi
+			if [[ -n ${SCENARIO_LAUNCH_MS} ]]; then
+				DIAGNOSTIC_MARKS+=("--mark" "app_launched=${SCENARIO_LAUNCH_MS}")
+			fi
+			if [[ -n ${SCENARIO_WAIT_ENDED_MS} ]]; then
+				DIAGNOSTIC_MARKS+=("--mark" "app_wait_ended=${SCENARIO_WAIT_ENDED_MS}")
+			fi
+			write_diagnostic_report "auto-screen-${SCENARIO}"
+			AUTO_SCREEN_DIAGNOSTICS_WRITTEN=true
+		fi
+
+		local STUB_ID
+		for STUB_ID in "${STUB_IDS[@]}"; do
+			curl -sf --connect-timeout 5 --max-time 15 -X DELETE "${ADMIN_URL}/__admin/mappings/${STUB_ID}" >/dev/null || true
+		done
+
+		if [[ ${VERIFY_STATUS} -ne 0 ]]; then
+			echo "❌ AutoLogPageView scenario ${SCENARIO} failed verification"
+			OVERALL_STATUS=1
+		else
+			echo "✅ AutoLogPageView scenario ${SCENARIO} passed"
+		fi
+	done
+	rm -rf "${AUTO_SCREEN_STUBS_DIR}"
+	AUTO_SCREEN_STUBS_DIR=""
+	if [[ ${OVERALL_STATUS} -ne 0 ]]; then
+		exit "${OVERALL_STATUS}"
+	fi
+}
+
 # Cleanup function
 cleanup() {
 	unescape_mapping_bodies
 	restore_sdk_version_placeholder
 	stop_wiremock_java
-	rm -rf "${WIREMOCK_TLS_DIR}"
+	if [[ -n ${WIREMOCK_TLS_DIR} ]]; then
+		rm -rf "${WIREMOCK_TLS_DIR}"
+	fi
+	if [[ -n ${AUTO_SCREEN_STUBS_DIR} ]]; then
+		rm -rf "${AUTO_SCREEN_STUBS_DIR}"
+	fi
 }
 
 # Error handler
@@ -430,6 +641,7 @@ if kill -0 "${APP_PID}" 2>/dev/null; then
 	exit 1
 fi
 verify_wiremock_results
+run_auto_screen_integration_tests
 unescape_mapping_bodies
 restore_sdk_version_placeholder
 stop_wiremock_java

@@ -53,6 +53,9 @@ struct ProductDetailView: View {
 - Foreground reactivation alone does not emit another visit.
 - Attach `.mpScreen` to each SwiftUI screen you want tracked, including `AnyView`-erased roots,
   state-only route changes within a single host, or custom screen names.
+- On iPad, open multi-column split views (`UISplitViewController` with `isCollapsed == false`) and
+  simultaneously active multi-scene windows are not automatically tracked. See
+  [iPad Limitations](../README.md#ipad-limitations) in the core SDK README for details.
 
 ### `.mpNoTrack(_:)`
 

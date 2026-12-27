@@ -192,6 +192,311 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         wait(for: [exp], timeout: 2.0)
     }
 
+    private func waitForLifecyclePass(_ seconds: TimeInterval = 0.15) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        drainMainQueue(description: "lifecycle settle")
+    }
+
+    #if os(iOS)
+    private func withAppExtensionBundlePath<T>(_ body: () throws -> T) rethrows -> T {
+        let selector = #selector(getter: Bundle.bundlePath)
+        guard let method = class_getInstanceMethod(Bundle.self, selector) else {
+            return try body()
+        }
+        typealias BundlePathIMP = @convention(c) (AnyObject, Selector) -> NSString
+        let originalIMP = method_getImplementation(method)
+        let original = unsafeBitCast(originalIMP, to: BundlePathIMP.self)
+        let block: @convention(block) (AnyObject) -> NSString = { receiver in
+            if (receiver as? Bundle) === Bundle.main {
+                return "/tmp/SyntheticExtension.appex"
+            }
+            return original(receiver, selector)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+        defer { method_setImplementation(method, originalIMP) }
+        return try body()
+    }
+
+    func testAppExtensionGuardDisablesTrackerAndActiveTargetWindow() {
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+
+        XCTAssertTrue(MPScreenViewIdManager.hasActivePlacementWindow(autoTrackingEnabled: true))
+        XCTAssertTrue(MPScreenViewIdManager.hasActivePlacementWindow(autoTrackingEnabled: false))
+
+        let appearSelector = #selector(UIViewController.viewDidAppear(_:))
+        let appearMethod = class_getInstanceMethod(UIViewController.self, appearSelector)
+        let impBefore = appearMethod.map { method_getImplementation($0) }
+        let hooksWereInstalled = MPAutoScreenTracker.shared.areHooksInstalled
+
+        withAppExtensionBundlePath {
+            XCTAssertTrue(MPStateMachinePRIVATE.isAppExtension())
+            XCTAssertFalse(MPScreenViewIdManager.hasActivePlacementWindow(autoTrackingEnabled: true))
+            XCTAssertFalse(MPScreenViewIdManager.hasActivePlacementWindow(autoTrackingEnabled: false))
+
+            let tracker = MPAutoScreenTracker()
+            tracker.setEnabled(true, installSwizzles: true)
+            XCTAssertFalse(tracker.isEnabled)
+            XCTAssertFalse(tracker.areHooksInstalled)
+
+            MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+            if !hooksWereInstalled, let appearMethod {
+                XCTAssertEqual(method_getImplementation(appearMethod), impBefore)
+            }
+        }
+
+        XCTAssertFalse(MPStateMachinePRIVATE.isAppExtension())
+        XCTAssertTrue(MPScreenViewIdManager.hasActivePlacementWindow(autoTrackingEnabled: true))
+    }
+    #endif
+
+    private func withTemporarySharedCallbacks(
+        _ shared: MPAutoScreenTracker,
+        isOptedOut: @escaping () -> Bool,
+        isManualLatched: @escaping () -> Bool,
+        emit: @escaping (String, [String: Any], UIViewController, UIWindowScene?, @escaping (Bool) -> Void) -> Void,
+        body: () -> Void
+    ) {
+        let ivarNames = ["_isOptedOutProvider", "_isManualLatchedProvider", "_emitAutomaticScreen"]
+        let saved: [(Ivar, Any?)] = ivarNames.compactMap { name in
+            guard let ivar = class_getInstanceVariable(MPAutoScreenTracker.self, name) else {
+                return nil
+            }
+            return (ivar, object_getIvar(shared, ivar))
+        }
+        XCTAssertEqual(saved.count, ivarNames.count, "Expected MPAutoScreenTracker callback ivars to exist")
+        shared.configureCallbacksRaw(
+            isOptedOut: isOptedOut,
+            isManualLatched: isManualLatched,
+            emit: emit
+        )
+        defer {
+            for (ivar, value) in saved {
+                object_setIvar(shared, ivar, value)
+            }
+            shared.notifyAutoScreenActiveStateDidChange()
+        }
+        body()
+    }
+
+    func testBeforeAppearanceHooksThirdPartySwizzlesCoexistOncePerPage() throws {
+        let shared = MPAutoScreenTracker.shared
+        let appearIMP = class_getInstanceMethod(UIViewController.self, #selector(UIViewController.viewDidAppear(_:)))
+            .map { method_getImplementation($0) }
+        guard !shared.areHooksInstalled,
+              !ThirdPartySwizzleState.preHooksInstalled,
+              appearIMP.map({ imp_getBlock($0) == nil }) ?? true else {
+            throw XCTSkip("MPAutoScreenTracker appearance hooks were already installed earlier in this test process.")
+        }
+
+        let page1 = RealWindowHomeViewController()
+        let page2 = RealWindowSheetDetailViewController()
+        page2.modalPresentationStyle = .fullScreen
+        let trackedIDs: Set<ObjectIdentifier> = [ObjectIdentifier(page1), ObjectIdentifier(page2)]
+        let setImpRecorder = SwizzleHookRecorder(trackedIDs: trackedIDs)
+        let exchangeRecorder = SwizzleHookRecorder(trackedIDs: trackedIDs)
+
+        ThirdPartySwizzleState.installPreHooksIfNeeded()
+        ThirdPartySwizzleState.preRecorders = (setImpRecorder, exchangeRecorder)
+        defer { ThirdPartySwizzleState.preRecorders = nil }
+
+        let wasEnabled = shared.isEnabled
+        var emitted: [String] = []
+        withTemporarySharedCallbacks(
+            shared,
+            isOptedOut: { false },
+            isManualLatched: { false },
+            emit: { name, _, _, _, completion in
+                emitted.append(name)
+                completion(true)
+            },
+            body: {
+                shared.resetAllState()
+                shared.setEnabled(true, installSwizzles: true)
+                defer {
+                    shared.setEnabled(wasEnabled, installSwizzles: false)
+                    shared.resetAllState()
+                }
+                waitForLifecyclePass()
+                emitted.removeAll()
+                setImpRecorder.reset()
+                exchangeRecorder.reset()
+
+                var page1Appear = 0
+                var page1Disappear = 0
+                var page2Appear = 0
+                var page2Disappear = 0
+                page1.onViewDidAppear = { _ in page1Appear += 1 }
+                page1.onViewDidDisappear = { _ in page1Disappear += 1 }
+                page2.onViewDidAppear = { _ in page2Appear += 1 }
+                page2.onViewDidDisappear = { _ in page2Disappear += 1 }
+
+                let window = makeTestWindow(rootViewController: page1)
+                defer { teardownWindow(window) }
+                waitForLifecyclePass()
+
+                let presentExp = expectation(description: "present detail vc (pre-hook coexistence)")
+                page1.present(page2, animated: false) { presentExp.fulfill() }
+                wait(for: [presentExp], timeout: 2.0)
+                waitForLifecyclePass()
+
+                let dismissExp = expectation(description: "dismiss detail vc (pre-hook coexistence)")
+                page1.dismiss(animated: false) { dismissExp.fulfill() }
+                wait(for: [dismissExp], timeout: 2.0)
+                waitForLifecyclePass()
+
+                XCTAssertEqual(page1Appear, 2)
+                XCTAssertEqual(page1Disappear, 1)
+                XCTAssertEqual(page2Appear, 1)
+                XCTAssertEqual(page2Disappear, 1)
+
+                XCTAssertFalse(setImpRecorder.reentryDetected)
+                XCTAssertFalse(exchangeRecorder.reentryDetected)
+                XCTAssertEqual(setImpRecorder.appearCount(for: page1), page1Appear)
+                XCTAssertEqual(setImpRecorder.disappearCount(for: page1), page1Disappear)
+                XCTAssertEqual(setImpRecorder.appearCount(for: page2), page2Appear)
+                XCTAssertEqual(setImpRecorder.disappearCount(for: page2), page2Disappear)
+                XCTAssertEqual(exchangeRecorder.appearCount(for: page1), page1Appear)
+                XCTAssertEqual(exchangeRecorder.disappearCount(for: page1), page1Disappear)
+                XCTAssertEqual(exchangeRecorder.appearCount(for: page2), page2Appear)
+                XCTAssertEqual(exchangeRecorder.disappearCount(for: page2), page2Disappear)
+                XCTAssertEqual(
+                    emitted,
+                    ["RealWindowHomeViewController", "RealWindowSheetDetailViewController", "RealWindowHomeViewController"]
+                )
+            }
+        )
+    }
+
+    func testThirdPartySwizzlesInstalledAfterAppearanceHooksCoexistOncePerPage() {
+        let shared = MPAutoScreenTracker.shared
+        let wasEnabled = shared.isEnabled
+        var emitted: [String] = []
+        withTemporarySharedCallbacks(
+            shared,
+            isOptedOut: { false },
+            isManualLatched: { false },
+            emit: { name, _, _, _, completion in
+                emitted.append(name)
+                completion(true)
+            },
+            body: {
+                shared.resetAllState()
+                shared.setEnabled(true, installSwizzles: true)
+                defer {
+                    shared.setEnabled(wasEnabled, installSwizzles: false)
+                    shared.resetAllState()
+                }
+                waitForLifecyclePass()
+
+                let page1 = RealWindowHomeViewController()
+                let page2 = RealWindowSheetDetailViewController()
+                page2.modalPresentationStyle = .fullScreen
+                let trackedIDs: Set<ObjectIdentifier> = [ObjectIdentifier(page1), ObjectIdentifier(page2)]
+                let setImpRecorder = SwizzleHookRecorder(trackedIDs: trackedIDs)
+                let exchangeRecorder = SwizzleHookRecorder(trackedIDs: trackedIDs)
+
+                let appearSel = #selector(UIViewController.viewDidAppear(_:))
+                let disappearSel = #selector(UIViewController.viewDidDisappear(_:))
+                let postAppearSel = #selector(UIViewController.mpTest_postThirdPartyAppear(_:))
+                let postDisappearSel = #selector(UIViewController.mpTest_postThirdPartyDisappear(_:))
+                guard let appearMethod = class_getInstanceMethod(UIViewController.self, appearSel),
+                      let disappearMethod = class_getInstanceMethod(UIViewController.self, disappearSel),
+                      let postAppearMethod = class_getInstanceMethod(UIViewController.self, postAppearSel),
+                      let postDisappearMethod = class_getInstanceMethod(UIViewController.self, postDisappearSel) else {
+                    XCTFail("Expected UIViewController lifecycle methods to exist")
+                    return
+                }
+
+                typealias ViewLifecycleIMP = @convention(c) (AnyObject, Selector, Bool) -> Void
+                let origAppearIMP = method_getImplementation(appearMethod)
+                let origDisappearIMP = method_getImplementation(disappearMethod)
+                let origAppear = unsafeBitCast(origAppearIMP, to: ViewLifecycleIMP.self)
+                let origDisappear = unsafeBitCast(origDisappearIMP, to: ViewLifecycleIMP.self)
+
+                // Style A: method_setImplementation wrapping (Sentry/Datadog/New Relic style).
+                let appearBlock: @convention(block) (AnyObject, Bool) -> Void = { receiver, animated in
+                    guard let vc = receiver as? UIViewController else {
+                        origAppear(receiver, appearSel, animated)
+                        return
+                    }
+                    if !setImpRecorder.enterAppear(vc) { return }
+                    defer { setImpRecorder.exitAppear(vc) }
+                    origAppear(receiver, appearSel, animated)
+                }
+                let disappearBlock: @convention(block) (AnyObject, Bool) -> Void = { receiver, animated in
+                    guard let vc = receiver as? UIViewController else {
+                        origDisappear(receiver, disappearSel, animated)
+                        return
+                    }
+                    if !setImpRecorder.enterDisappear(vc) { return }
+                    defer { setImpRecorder.exitDisappear(vc) }
+                    origDisappear(receiver, disappearSel, animated)
+                }
+                method_setImplementation(appearMethod, imp_implementationWithBlock(appearBlock))
+                method_setImplementation(disappearMethod, imp_implementationWithBlock(disappearBlock))
+
+                // Style B: method_exchangeImplementations wrapping (Firebase/Amplitude style).
+                ThirdPartySwizzleState.postExchangeRecorder = exchangeRecorder
+                method_exchangeImplementations(appearMethod, postAppearMethod)
+                method_exchangeImplementations(disappearMethod, postDisappearMethod)
+                defer {
+                    // Undo in reverse order so MPAutoScreenTracker's underlying hook remains intact.
+                    method_exchangeImplementations(disappearMethod, postDisappearMethod)
+                    method_exchangeImplementations(appearMethod, postAppearMethod)
+                    ThirdPartySwizzleState.postExchangeRecorder = nil
+                    method_setImplementation(disappearMethod, origDisappearIMP)
+                    method_setImplementation(appearMethod, origAppearIMP)
+                }
+
+                emitted.removeAll()
+                var page1Appear = 0
+                var page1Disappear = 0
+                var page2Appear = 0
+                var page2Disappear = 0
+                page1.onViewDidAppear = { _ in page1Appear += 1 }
+                page1.onViewDidDisappear = { _ in page1Disappear += 1 }
+                page2.onViewDidAppear = { _ in page2Appear += 1 }
+                page2.onViewDidDisappear = { _ in page2Disappear += 1 }
+
+                let window = makeTestWindow(rootViewController: page1)
+                defer { teardownWindow(window) }
+                waitForLifecyclePass()
+
+                let presentExp = expectation(description: "present detail vc (post-hook coexistence)")
+                page1.present(page2, animated: false) { presentExp.fulfill() }
+                wait(for: [presentExp], timeout: 2.0)
+                waitForLifecyclePass()
+
+                let dismissExp = expectation(description: "dismiss detail vc (post-hook coexistence)")
+                page1.dismiss(animated: false) { dismissExp.fulfill() }
+                wait(for: [dismissExp], timeout: 2.0)
+                waitForLifecyclePass()
+
+                XCTAssertEqual(page1Appear, 2)
+                XCTAssertEqual(page1Disappear, 1)
+                XCTAssertEqual(page2Appear, 1)
+                XCTAssertEqual(page2Disappear, 1)
+
+                XCTAssertFalse(setImpRecorder.reentryDetected)
+                XCTAssertFalse(exchangeRecorder.reentryDetected)
+                XCTAssertEqual(setImpRecorder.appearCount(for: page1), page1Appear)
+                XCTAssertEqual(setImpRecorder.disappearCount(for: page1), page1Disappear)
+                XCTAssertEqual(setImpRecorder.appearCount(for: page2), page2Appear)
+                XCTAssertEqual(setImpRecorder.disappearCount(for: page2), page2Disappear)
+                XCTAssertEqual(exchangeRecorder.appearCount(for: page1), page1Appear)
+                XCTAssertEqual(exchangeRecorder.disappearCount(for: page1), page1Disappear)
+                XCTAssertEqual(exchangeRecorder.appearCount(for: page2), page2Appear)
+                XCTAssertEqual(exchangeRecorder.disappearCount(for: page2), page2Disappear)
+                XCTAssertEqual(
+                    emitted,
+                    ["RealWindowHomeViewController", "RealWindowSheetDetailViewController", "RealWindowHomeViewController"]
+                )
+            }
+        )
+    }
+
     func testRealWindowPageSheetPresentationAndDismissalRelogsUnderlyingScreenAndMatchesPlacementId() {
         let tracker = MPAutoScreenTracker()
         let home = RealWindowHomeViewController()
@@ -2625,6 +2930,161 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
             dismissExp.fulfill()
         }
         wait(for: [dismissExp], timeout: 2.0)
+    }
+}
+
+private final class SwizzleHookRecorder {
+    private let trackedIDs: Set<ObjectIdentifier>
+    private var appearCounts: [ObjectIdentifier: Int] = [:]
+    private var disappearCounts: [ObjectIdentifier: Int] = [:]
+    private var inAppear: Set<ObjectIdentifier> = []
+    private var inDisappear: Set<ObjectIdentifier> = []
+    private(set) var reentryDetected = false
+
+    init(trackedIDs: Set<ObjectIdentifier>) {
+        self.trackedIDs = trackedIDs
+    }
+
+    func reset() {
+        appearCounts.removeAll()
+        disappearCounts.removeAll()
+        inAppear.removeAll()
+        inDisappear.removeAll()
+        reentryDetected = false
+    }
+
+    func enterAppear(_ vc: UIViewController) -> Bool {
+        let id = ObjectIdentifier(vc)
+        guard trackedIDs.contains(id) else { return true }
+        if inAppear.contains(id) {
+            reentryDetected = true
+            return false
+        }
+        inAppear.insert(id)
+        appearCounts[id, default: 0] += 1
+        return true
+    }
+
+    func exitAppear(_ vc: UIViewController) {
+        inAppear.remove(ObjectIdentifier(vc))
+    }
+
+    func enterDisappear(_ vc: UIViewController) -> Bool {
+        let id = ObjectIdentifier(vc)
+        guard trackedIDs.contains(id) else { return true }
+        if inDisappear.contains(id) {
+            reentryDetected = true
+            return false
+        }
+        inDisappear.insert(id)
+        disappearCounts[id, default: 0] += 1
+        return true
+    }
+
+    func exitDisappear(_ vc: UIViewController) {
+        inDisappear.remove(ObjectIdentifier(vc))
+    }
+
+    func appearCount(for vc: UIViewController) -> Int {
+        appearCounts[ObjectIdentifier(vc), default: 0]
+    }
+
+    func disappearCount(for vc: UIViewController) -> Int {
+        disappearCounts[ObjectIdentifier(vc), default: 0]
+    }
+}
+
+private enum ThirdPartySwizzleState {
+    static var preHooksInstalled = false
+    static var preRecorders: (setImp: SwizzleHookRecorder, exchange: SwizzleHookRecorder)?
+    static var postExchangeRecorder: SwizzleHookRecorder?
+
+    static func installPreHooksIfNeeded() {
+        guard !preHooksInstalled else { return }
+        preHooksInstalled = true
+
+        let appearSel = #selector(UIViewController.viewDidAppear(_:))
+        let disappearSel = #selector(UIViewController.viewDidDisappear(_:))
+        let preAppearSel = #selector(UIViewController.mpTest_preThirdPartyAppear(_:))
+        let preDisappearSel = #selector(UIViewController.mpTest_preThirdPartyDisappear(_:))
+        guard let appearMethod = class_getInstanceMethod(UIViewController.self, appearSel),
+              let disappearMethod = class_getInstanceMethod(UIViewController.self, disappearSel),
+              let preAppearMethod = class_getInstanceMethod(UIViewController.self, preAppearSel),
+              let preDisappearMethod = class_getInstanceMethod(UIViewController.self, preDisappearSel) else {
+            return
+        }
+
+        typealias ViewLifecycleIMP = @convention(c) (AnyObject, Selector, Bool) -> Void
+        let origAppear = unsafeBitCast(method_getImplementation(appearMethod), to: ViewLifecycleIMP.self)
+        let origDisappear = unsafeBitCast(method_getImplementation(disappearMethod), to: ViewLifecycleIMP.self)
+
+        // Style A: method_setImplementation wrapping (Sentry/Datadog/New Relic style).
+        let appearBlock: @convention(block) (AnyObject, Bool) -> Void = { receiver, animated in
+            guard let recorder = preRecorders?.setImp, let vc = receiver as? UIViewController else {
+                origAppear(receiver, appearSel, animated)
+                return
+            }
+            if !recorder.enterAppear(vc) { return }
+            defer { recorder.exitAppear(vc) }
+            origAppear(receiver, appearSel, animated)
+        }
+        let disappearBlock: @convention(block) (AnyObject, Bool) -> Void = { receiver, animated in
+            guard let recorder = preRecorders?.setImp, let vc = receiver as? UIViewController else {
+                origDisappear(receiver, disappearSel, animated)
+                return
+            }
+            if !recorder.enterDisappear(vc) { return }
+            defer { recorder.exitDisappear(vc) }
+            origDisappear(receiver, disappearSel, animated)
+        }
+        method_setImplementation(appearMethod, imp_implementationWithBlock(appearBlock))
+        method_setImplementation(disappearMethod, imp_implementationWithBlock(disappearBlock))
+
+        // Style B: method_exchangeImplementations wrapping (Firebase/Amplitude style).
+        method_exchangeImplementations(appearMethod, preAppearMethod)
+        method_exchangeImplementations(disappearMethod, preDisappearMethod)
+    }
+}
+
+private extension UIViewController {
+    @objc dynamic func mpTest_preThirdPartyAppear(_ animated: Bool) {
+        guard let recorder = ThirdPartySwizzleState.preRecorders?.exchange else {
+            mpTest_preThirdPartyAppear(animated)
+            return
+        }
+        if !recorder.enterAppear(self) { return }
+        defer { recorder.exitAppear(self) }
+        mpTest_preThirdPartyAppear(animated)
+    }
+
+    @objc dynamic func mpTest_preThirdPartyDisappear(_ animated: Bool) {
+        guard let recorder = ThirdPartySwizzleState.preRecorders?.exchange else {
+            mpTest_preThirdPartyDisappear(animated)
+            return
+        }
+        if !recorder.enterDisappear(self) { return }
+        defer { recorder.exitDisappear(self) }
+        mpTest_preThirdPartyDisappear(animated)
+    }
+
+    @objc dynamic func mpTest_postThirdPartyAppear(_ animated: Bool) {
+        guard let recorder = ThirdPartySwizzleState.postExchangeRecorder else {
+            mpTest_postThirdPartyAppear(animated)
+            return
+        }
+        if !recorder.enterAppear(self) { return }
+        defer { recorder.exitAppear(self) }
+        mpTest_postThirdPartyAppear(animated)
+    }
+
+    @objc dynamic func mpTest_postThirdPartyDisappear(_ animated: Bool) {
+        guard let recorder = ThirdPartySwizzleState.postExchangeRecorder else {
+            mpTest_postThirdPartyDisappear(animated)
+            return
+        }
+        if !recorder.enterDisappear(self) { return }
+        defer { recorder.exitDisappear(self) }
+        mpTest_postThirdPartyDisappear(animated)
     }
 }
 

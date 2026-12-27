@@ -469,6 +469,10 @@ func testSetATTStatus(mparticle: MParticle) {
     wait()
 }
 
+if ProcessInfo.processInfo.environment["MPARTICLE_INTEGRATION_MODE"] == "auto_screen_check" {
+    runAutoScreenIntegrationTest()
+}
+
 // Read API key and secret from environment variables, or use fake keys for verification mode
 // Fake keys must match the pattern us1-[a-f0-9]+ to work with WireMock mappings
 let apiKey = ProcessInfo.processInfo.environment["MPARTICLE_API_KEY"] ?? "us1-00000000000000000000000000000000"
