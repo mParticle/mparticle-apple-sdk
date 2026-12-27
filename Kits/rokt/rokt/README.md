@@ -48,6 +48,26 @@ MParticle.sharedInstance().rokt.selectPlacements("checkout",
 }
 ```
 
+### Cold-start behavior
+
+During app startup, the mParticle kit initialization callback (`onKitsInitialized:`) can fire
+before the Rokt SDK finishes its `/v2/init` request (it runs immediately if kits are already
+initialized). With the companion iOS SDK cold-start change, calls to `selectPlacements` or
+`selectShoppableAds` made while Rokt initialization is in flight wait up to 3 seconds (counted from
+when the app makes the call, including mParticle queue time) and run once initialization succeeds.
+Inside the Rokt SDK cold-start queue, if the active view controller is known at call time and
+differs when initialization finishes, the held call is dropped with `PlacementFailure`; if the
+screen is unknown at call time, the call is kept up to the 3-second limit. A second call while one
+is held in the Rokt SDK cold-start queue is refused with `PlacementFailure` rather than showing two
+offers. If initialization fails or times out, the call emits `PlacementFailure`. Calling
+`clearSession()` cancels calls queued inside the Rokt SDK and appearance-deferred kit entries (not
+messages already dispatched on the kit queue).
+
+No new public API is added; cold-start diagnostic reasons stay internal under `[NOT_INITIALIZED]`.
+
+If your app waits explicitly before requesting a placement, listen for the global
+`RoktEvent.InitComplete` event with `success == true` rather than `onKitsInitialized:`.
+
 ### Placement analytics
 
 Placement requests log `selectPlacements` or `selectShoppableAds` events with type
