@@ -7793,6 +7793,772 @@ final class MPAutoScreenTrackerTests: XCTestCase {
         XCTAssertEqual(emitted, ["modal", "home"])
     }
 
+    func testWrapperRouteSameRouteAfterModalDismissalLogsOnce() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["modal"])
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["modal", "home"])
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal holds route for re-report on lower host")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["modal", "home"])
+
+        tracker.evaluateVisibleScreenNow(root: lowerHost, scene: window.windowScene)
+        drainMainQueue(description: "settle after moving dismissed route does not re-emit")
+        XCTAssertEqual(emitted.map(\.name), ["modal", "home"])
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: lowerHost, scene: window.windowScene)
+        drainMainQueue(description: "session reset re-emits moved route on lower host")
+        XCTAssertEqual(emitted.map(\.name), ["modal", "home", "home"])
+        XCTAssertTrue(emitted.last?.controller === lowerHost)
+    }
+
+    func testWrapperRouteDifferentRouteAfterModalDismissalLogs() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["modal"])
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["modal", "home"])
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal holds route until next report")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.reportWrapperRoute(
+            name: "details",
+            routeKey: "/details/1",
+            attributes: nil,
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["modal", "home", "details"])
+        XCTAssertTrue(emitted.last?.controller === lowerHost)
+    }
+
+    func testWrapperRouteDifferentRouteKeySameNameAfterModalDismissalLogs() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let visit: String?
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, visit: attrs["visit"] as? String, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, attrs, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, visit: attrs["visit"] as? String, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: ["visit": "first"],
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home"])
+        XCTAssertEqual(emitted.map(\.visit), ["first"])
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "modal dismissal settles")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/2",
+            attributes: ["visit": "second"],
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home", "home"])
+        XCTAssertEqual(emitted.map(\.visit), ["first", "second"])
+        XCTAssertTrue(emitted.last?.controller === lowerHost)
+    }
+
+    func testWrapperRouteEmptyRouteKeyModalDismissalDoesNotRetainDismissedRoute() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        for routeKey in ["", nil] as [String?] {
+            emitted.removeAll()
+            let modalHost = RNSScreen()
+            modalHost.view.frame = window.bounds
+            window.addSubview(modalHost.view)
+            lowerHost.stubbedPresentedController = modalHost
+            modalHost.stubbedPresentingController = lowerHost
+
+            tracker.reportWrapperRoute(
+                name: "home",
+                routeKey: routeKey,
+                attributes: nil,
+                controller: modalHost,
+                scene: window.windowScene
+            )
+            XCTAssertEqual(emitted.map(\.name), ["home"])
+
+            lowerHost.stubbedPresentedController = nil
+            modalHost.view.removeFromSuperview()
+            modalHost.stubbedIsBeingDismissed = true
+            tracker.handleViewDidDisappear(modalHost)
+            drainMainQueue(description: "empty/nil routeKey modal dismissal settles")
+            modalHost.stubbedPresentingController = nil
+
+            tracker.reportWrapperRoute(
+                name: "home",
+                routeKey: routeKey,
+                attributes: nil,
+                controller: lowerHost,
+                scene: window.windowScene
+            )
+            XCTAssertEqual(emitted.map(\.name), ["home", "home"])
+            XCTAssertTrue(emitted.last?.controller === lowerHost)
+        }
+    }
+
+    func testWrapperRouteDismissingPresenterClearsDismissedRoute() {
+        let tracker = MPAutoScreenTracker()
+        let rootHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: rootHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let presenterHost = RNSScreen()
+        presenterHost.view.frame = window.bounds
+        window.addSubview(presenterHost.view)
+        rootHost.stubbedPresentedController = presenterHost
+        presenterHost.stubbedPresentingController = rootHost
+        defer {
+            presenterHost.stubbedPresentedController = nil
+            rootHost.stubbedPresentedController = nil
+            presenterHost.stubbedPresentingController = nil
+            presenterHost.view.removeFromSuperview()
+        }
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        presenterHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = presenterHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home"])
+
+        presenterHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "modal dismissal stores dismissed route for presenterHost")
+        modalHost.stubbedPresentingController = nil
+
+        rootHost.stubbedPresentedController = nil
+        presenterHost.view.removeFromSuperview()
+        presenterHost.stubbedIsBeingDismissed = true
+        presenterHost.stubbedPresentingController = nil
+        tracker.handleViewDidDisappear(presenterHost)
+        drainMainQueue(description: "dismissing presenterHost itself clears dismissed route")
+
+        presenterHost.stubbedIsBeingDismissed = false
+        presenterHost.view.frame = window.bounds
+        window.addSubview(presenterHost.view)
+        rootHost.stubbedPresentedController = presenterHost
+        presenterHost.stubbedPresentingController = rootHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: presenterHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home", "home"])
+        XCTAssertTrue(emitted.last?.controller === presenterHost)
+    }
+
+    func testWrapperRouteSwiftUIClaimClearsDismissedRoute() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home"])
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "modal dismissal holds dismissed route")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.claimSwiftUIScreen(
+            name: "SwiftUIPage",
+            claimId: "claim-clears-dismissed-route",
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        drainMainQueue(description: "SwiftUI claim clears dismissed route")
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home", "home"])
+        XCTAssertTrue(emitted.last?.controller === lowerHost)
+    }
+
+    func testWrapperRouteReopeningNewModalAfterDismissalLogs() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.reportWrapperRoute(
+            name: "root",
+            routeKey: "/root/1",
+            attributes: nil,
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["root"])
+
+        let firstModal = RNSScreen()
+        firstModal.view.frame = window.bounds
+        window.addSubview(firstModal.view)
+        lowerHost.stubbedPresentedController = firstModal
+        firstModal.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: firstModal,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["root", "modal"])
+
+        lowerHost.stubbedPresentedController = nil
+        firstModal.view.removeFromSuperview()
+        firstModal.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(firstModal)
+        drainMainQueue(description: "dismissing first modal records dismissed route")
+        firstModal.stubbedPresentingController = nil
+
+        let secondModal = RNSScreen()
+        secondModal.view.frame = window.bounds
+        window.addSubview(secondModal.view)
+        lowerHost.stubbedPresentedController = secondModal
+        secondModal.stubbedPresentingController = lowerHost
+        defer {
+            lowerHost.stubbedPresentedController = nil
+            secondModal.stubbedPresentingController = nil
+            secondModal.view.removeFromSuperview()
+        }
+
+        tracker.reportWrapperRoute(
+            name: "modal",
+            routeKey: "/modal/1",
+            attributes: nil,
+            controller: secondModal,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["root", "modal", "modal"])
+        XCTAssertTrue(emitted.last?.controller === secondModal)
+    }
+
+    func testWrapperRouteSiblingTabDoesNotSuppressOrClearDismissedRoute() {
+        let tracker = MPAutoScreenTracker()
+        let tabBar = SampleStubTabBarController()
+        let tab1 = CDVViewController()
+        let tab2 = CDVViewController()
+        tabBar.viewControllers = [tab1, tab2]
+        let window = makeTestWindow(rootViewController: tabBar)
+        defer { teardownWindow(window) }
+        selectTab(0, in: tabBar, window: window)
+
+        struct EmittedRouteEvent {
+            let name: String
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let firstModal = RNSScreen()
+        firstModal.view.frame = window.bounds
+        window.addSubview(firstModal.view)
+        tabBar.stubbedPresentedController = firstModal
+        firstModal.stubbedPresentingController = tabBar
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: firstModal,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home"])
+
+        tabBar.stubbedPresentedController = nil
+        firstModal.view.removeFromSuperview()
+        firstModal.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(firstModal)
+        drainMainQueue(description: "dismissing modal pins dismissed presenter to active tab")
+        firstModal.stubbedPresentingController = nil
+
+        tracker.setNoTrack(true, for: tab2)
+        selectTab(1, in: tabBar, window: window)
+        tracker.reportWrapperRoute(
+            name: "ignored",
+            routeKey: "/ignored/1",
+            attributes: nil,
+            controller: tab2,
+            scene: window.windowScene
+        )
+        selectTab(0, in: tabBar, window: window)
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: tab1,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home"])
+
+        tracker.setNoTrack(false, for: tab2)
+        let secondModal = RNSScreen()
+        secondModal.view.frame = window.bounds
+        window.addSubview(secondModal.view)
+        tabBar.stubbedPresentedController = secondModal
+        secondModal.stubbedPresentingController = tabBar
+
+        tracker.reportWrapperRoute(
+            name: "tabRoute",
+            routeKey: "/tab/1",
+            attributes: nil,
+            controller: secondModal,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home", "tabRoute"])
+
+        tabBar.stubbedPresentedController = nil
+        secondModal.view.removeFromSuperview()
+        secondModal.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(secondModal)
+        drainMainQueue(description: "dismissing second modal holds route for active tab only")
+        secondModal.stubbedPresentingController = nil
+
+        selectTab(1, in: tabBar, window: window)
+        tracker.reportWrapperRoute(
+            name: "tabRoute",
+            routeKey: "/tab/1",
+            attributes: nil,
+            controller: tab2,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.map(\.name), ["home", "tabRoute", "tabRoute"])
+        XCTAssertTrue(emitted.last?.controller === tab2)
+    }
+
+    func testWrapperRouteDismissedHandoffAdoptsUpdatedAttributes() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let source: String?
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, source: attrs["source"] as? String, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, attrs, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, source: attrs["source"] as? String, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: ["source": "modal"],
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertEqual(emitted.last?.source, "modal")
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal holds route for attribute handoff")
+        modalHost.stubbedPresentingController = nil
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: ["source": "host"],
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: lowerHost, scene: window.windowScene)
+        drainMainQueue(description: "session reset re-emits adopted host attributes")
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertTrue(emitted.last?.controller === lowerHost)
+        XCTAssertEqual(emitted.last?.source, "host")
+    }
+
+    func testWrapperRouteTemporarilyHiddenMatchingPresenterPreservesDismissedRoute() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        struct EmittedRouteEvent {
+            let name: String
+            let source: String?
+            let controller: UIViewController?
+        }
+        var emitted: [EmittedRouteEvent] = []
+        tracker.configureCallbacks(emitResolved: { name, attrs, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, source: attrs["source"] as? String, controller: controller))
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, attrs, controller, _, completion in
+            emitted.append(EmittedRouteEvent(name: name, source: attrs["source"] as? String, controller: controller))
+            completion(true)
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: ["source": "modal"],
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal records dismissed route")
+        modalHost.stubbedPresentingController = nil
+
+        lowerHost.view.isHidden = true
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: ["source": "hidden-host"],
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted.count, 1)
+
+        lowerHost.view.isHidden = false
+        tracker.evaluateVisibleScreenNow(root: lowerHost, scene: window.windowScene)
+        drainMainQueue(description: "revealing matching presenter adopts dismissed route without re-emitting")
+        XCTAssertEqual(emitted.count, 1)
+
+        tracker.resetSessionState()
+        tracker.evaluateVisibleScreenNow(root: lowerHost, scene: window.windowScene)
+        drainMainQueue(description: "session reset re-emits hidden-host attributes")
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertTrue(emitted.last?.controller === lowerHost)
+        XCTAssertEqual(emitted.last?.source, "hidden-host")
+    }
+
+    func testWrapperRouteLateFailureWithNoCachedIdDoesNotClearNewerDismissedRoute() {
+        let tracker = MPAutoScreenTracker()
+        let lowerHost = CDVViewController()
+        let window = makeTestWindow(rootViewController: lowerHost)
+        defer { teardownWindow(window) }
+
+        var emitted: [String] = []
+        var staleFailureCompletion: ((Bool) -> Void)?
+        tracker.configureCallbacks(emitResolved: { name, _, _, _, completion in
+            emitted.append(name)
+            completion(true)
+        })
+        tracker.configureWrapperEmitCallback { name, _, _, _, completion in
+            emitted.append(name)
+            if emitted.count == 1 {
+                staleFailureCompletion = completion
+            } else {
+                completion(true)
+            }
+        }
+        tracker.setEnabled(true, installSwizzles: false)
+
+        let modalHost = RNSScreen()
+        modalHost.view.frame = window.bounds
+        window.addSubview(modalHost.view)
+        lowerHost.stubbedPresentedController = modalHost
+        modalHost.stubbedPresentingController = lowerHost
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        tracker.reportWrapperRoute(
+            name: "other",
+            routeKey: "/other/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: modalHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["home", "other", "home"])
+
+        lowerHost.stubbedPresentedController = nil
+        modalHost.view.removeFromSuperview()
+        modalHost.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(modalHost)
+        drainMainQueue(description: "dismissing modal records newer dismissed route")
+        modalHost.stubbedPresentingController = nil
+
+        XCTAssertNotNil(staleFailureCompletion)
+        staleFailureCompletion?(false)
+        drainMainQueue(description: "late failure of older emission leaves newer dismissed route intact")
+
+        tracker.reportWrapperRoute(
+            name: "home",
+            routeKey: "/home/1",
+            attributes: nil,
+            controller: lowerHost,
+            scene: window.windowScene
+        )
+        XCTAssertEqual(emitted, ["home", "other", "home"])
+    }
+
     private func selectTab(_ index: Int, in tabBar: UITabBarController, window: UIWindow) {
         guard let controllers = tabBar.viewControllers, index < controllers.count else { return }
         tabBar.selectedIndex = index

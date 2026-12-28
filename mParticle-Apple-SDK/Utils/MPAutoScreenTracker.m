@@ -202,6 +202,8 @@ static const char *const kUnnamedHostingRootsCSV =
     NSMutableArray<MPAutoScreenClaimRecord *> *_presentedClaims;
     NSMutableArray<MPAutoScreenClaimRecord *> *_suspendedClaims;
     MPAutoScreenWrapperRouteRecord * _Nullable _wrapperRoute;
+    MPAutoScreenWrapperRouteRecord * _Nullable _dismissedRoute;
+    __weak UIViewController * _Nullable _dismissedPresenter;
     MPAutoScreenSceneState * _Nullable _next;
 }
 @end
@@ -1522,6 +1524,60 @@ static void MPStateClear(__unsafe_unretained MPAutoScreenSceneState *s, BOOL cle
     if (clearClaim) s->_activeClaim = nil;
 }
 
+static void MPClearDismissedRouteLocked(__unsafe_unretained MPAutoScreenSceneState *s) {
+    s->_dismissedRoute = nil;
+    s->_dismissedPresenter = nil;
+}
+
+static UIViewController * _Nullable MPActiveContainerSelection(__unsafe_unretained UIViewController *vc) {
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UIViewController *child = ((UINavigationController *)vc).topViewController;
+        return (child && child != vc) ? child : nil;
+    }
+    if ([vc isKindOfClass:[UITabBarController class]]) {
+        UIViewController *selected = ((UITabBarController *)vc).selectedViewController;
+        return (selected && selected != vc) ? selected : nil;
+    }
+    return nil;
+}
+
+static UIViewController * _Nullable MPActiveVisibleChild(__unsafe_unretained UIViewController *vc) {
+    UIViewController *selected = MPActiveContainerSelection(vc);
+    return selected ?: MPFullBoundsChild(vc);
+}
+
+static BOOL MPActiveChainContains(__unsafe_unretained UIViewController *root,
+                                  __unsafe_unretained UIViewController *target) {
+    UIViewController *cur = root;
+    for (NSInteger depth = 0; cur && depth < 32; depth++) {
+        if (cur == target) return YES;
+        UIViewController *child = MPActiveVisibleChild(cur);
+        if (!child || child == cur) break;
+        cur = child;
+    }
+    return NO;
+}
+
+static UIViewController * _Nullable MPRemappedDismissedPresenter(__unsafe_unretained UIViewController * _Nullable presenter) {
+    UIViewController *cur = presenter;
+    for (NSInteger depth = 0; cur && depth < 32; depth++) {
+        UIViewController *child = MPActiveContainerSelection(cur);
+        if (!child || child == cur) break;
+        cur = child;
+    }
+    return cur;
+}
+
+static BOOL MPDismissedPresenterMatches(__unsafe_unretained MPAutoScreenSceneState *s,
+                                        __unsafe_unretained UIViewController * _Nullable host) {
+    if (s->_dismissedRoute == nil || host == nil) return NO;
+    UIViewController *anchor = s->_dismissedPresenter;
+    if (anchor == nil) return NO;
+    return host == anchor ||
+           MPActiveChainContains(anchor, host) ||
+           MPActiveChainContains(host, anchor);
+}
+
 static MPAutoScreenSceneState * _Nullable MPFindStateLocked(__unsafe_unretained MPAutoScreenTracker *t, uintptr_t key) {
     for (__unsafe_unretained MPAutoScreenSceneState *cur = t->_headState; cur; cur = cur->_next) {
         if (cur->_key == key) return cur;
@@ -1657,6 +1713,7 @@ static MPAutoScreenDeferredSettle * _Nullable MPInvalidateSceneStateLocked(
         MPSaveSuspendedClaimLocked(cur, claim);
     }
     MPStateClear(cur, YES);
+    MPClearDismissedRouteLocked(cur);
     for (NSInteger i = (NSInteger)cur->_presentedClaims.count - 1; i >= 0; i--) {
         MPAutoScreenClaimRecord *rec = cur->_presentedClaims[(NSUInteger)i];
         if (rec->_controller == nil) {
@@ -1731,6 +1788,8 @@ static BOOL MPStateOwnsControllerLocked(__unsafe_unretained MPAutoScreenSceneSta
     }
     if (cur->_wrapperRoute && cur->_wrapperRoute->_hostController != nil &&
         MPIsSameOrParentDescendant(cur->_wrapperRoute->_hostController, vc)) return YES;
+    if (cur->_dismissedPresenter != nil &&
+        MPIsSameOrParentDescendant(cur->_dismissedPresenter, vc)) return YES;
     return NO;
 }
 
@@ -1830,6 +1889,7 @@ static void MPClearStateLocked(__unsafe_unretained MPAutoScreenTracker *t,
                 rec->_needsSessionReemit = YES;
             }
         }
+        MPClearDismissedRouteLocked(cur);
         if (!preserveWrapperRoutes) {
             cur->_wrapperRoute = nil;
         } else if (cur->_wrapperRoute != nil) {
@@ -2073,6 +2133,9 @@ static void MPRollbackWrapperEmission(__unsafe_unretained MPAutoScreenTracker *t
             if (s->_lastActivityOrder == activityOrder) {
                 s->_lastActivityOrder = prevActivityOrder;
             }
+            if (s->_dismissedRoute && s->_dismissedRoute->_emissionId == emitId) {
+                MPClearDismissedRouteLocked(s);
+            }
             if (s->_wrapperRoute && s->_wrapperRoute->_emissionId == emitId) {
                 s->_wrapperRoute->_hasEmitted = NO;
                 s->_wrapperRoute->_needsReemit = YES;
@@ -2151,6 +2214,59 @@ static void MPRecordWrapperRouteScreenViewIdLocked(__unsafe_unretained MPAutoScr
     }
 }
 
+static BOOL MPDismissedRouteMatchesLocked(__unsafe_unretained MPAutoScreenTracker *t,
+                                          __unsafe_unretained MPAutoScreenSceneState *s,
+                                          __unsafe_unretained NSString * _Nullable name,
+                                          __unsafe_unretained NSString * _Nullable routeKey,
+                                          __unsafe_unretained UIViewController *host) {
+    MPAutoScreenWrapperRouteRecord *dismissed = s->_dismissedRoute;
+    if (dismissed == nil ||
+        s->_wrapperRoute != nil ||
+        name.length == 0 ||
+        routeKey.length == 0 ||
+        host == dismissed->_hostController ||
+        (s->_emissionId != 0 && s->_emissionId != dismissed->_emissionId) ||
+        ![dismissed->_name isEqualToString:name] ||
+        !MPNullableStringsEqual(dismissed->_routeKey, routeKey) ||
+        !MPDismissedPresenterMatches(s, host)) {
+        return NO;
+    }
+    MPWrapperRouteScreenViewIdEntry *cachedEntry = t->_wrapperRouteScreenViewIds[routeKey];
+    if (cachedEntry != nil && cachedEntry->_emissionId != dismissed->_emissionId) {
+        return NO;
+    }
+    return YES;
+}
+
+static MPAutoScreenWrapperRouteRecord * _Nullable MPRestoreDismissedRouteIfMatchingLocked(
+    __unsafe_unretained MPAutoScreenTracker *t,
+    __unsafe_unretained MPAutoScreenSceneState *s,
+    __unsafe_unretained NSString * _Nullable name,
+    __unsafe_unretained NSString * _Nullable routeKey,
+    __unsafe_unretained NSDictionary<NSString *, id> * _Nullable attributes,
+    __unsafe_unretained UIViewController *host
+) {
+    MPAutoScreenWrapperRouteRecord *dismissed = s->_dismissedRoute;
+    BOOL matches = MPDismissedRouteMatchesLocked(t, s, name, routeKey, host);
+    MPClearDismissedRouteLocked(s);
+    if (matches && dismissed != nil) {
+        // The route was reported just before its modal closed: the same visit, now on the page below.
+        dismissed->_coveredHost = nil;
+        dismissed->_hostController = host;
+        dismissed->_attributes = MPWrapperAttributesWithoutScreenViewId(attributes);
+        s->_wrapperRoute = dismissed;
+        s->_activeController = host;
+        s->_activeScreenName = [name copy];
+        s->_emissionId = dismissed->_emissionId;
+        MPWrapperRouteScreenViewIdEntry *entry = t->_wrapperRouteScreenViewIds[routeKey];
+        if (entry && entry->_emissionId == dismissed->_emissionId) {
+            entry->_ownerController = host;
+        }
+        return dismissed;
+    }
+    return nil;
+}
+
 static void MPRemoveWrapperRouteScreenViewIdLocked(__unsafe_unretained MPAutoScreenTracker *t,
                                                    NSString * _Nullable routeKey) {
     if (![routeKey isKindOfClass:[NSString class]] || routeKey.length == 0) return;
@@ -2158,27 +2274,45 @@ static void MPRemoveWrapperRouteScreenViewIdLocked(__unsafe_unretained MPAutoScr
     [t->_wrapperRouteScreenViewIdOrder removeObject:routeKey];
 }
 
+static void MPInvalidateWrapperRoutesAfterCacheRemovalLocked(__unsafe_unretained MPAutoScreenTracker *t,
+                                                             NSString * _Nullable routeKey,
+                                                             UIViewController * _Nullable controller,
+                                                             uint64_t expectedEmitId) {
+    if (![routeKey isKindOfClass:[NSString class]] || routeKey.length == 0) return;
+    for (MPAutoScreenSceneState *cur = t->_headState; cur; cur = cur->_next) {
+        if (controller != nil &&
+            cur->_wrapperRoute &&
+            cur->_wrapperRoute->_hostController == controller &&
+            MPNullableStringsEqual(cur->_wrapperRoute->_routeKey, routeKey)) {
+            cur->_wrapperRoute->_needsReemit = YES;
+        }
+        if (cur->_dismissedRoute &&
+            cur->_dismissedRoute->_hostController == controller &&
+            MPNullableStringsEqual(cur->_dismissedRoute->_routeKey, routeKey) &&
+            (expectedEmitId == 0 || cur->_dismissedRoute->_emissionId == expectedEmitId)) {
+            MPClearDismissedRouteLocked(cur);
+        }
+    }
+}
+
 static void MPRemoveWrapperRouteScreenViewIdForControllerLocked(__unsafe_unretained MPAutoScreenTracker *t,
                                                                 NSString * _Nullable routeKey,
-                                                                UIViewController * _Nullable controller) {
+                                                                UIViewController * _Nullable controller,
+                                                                uint64_t expectedEmitId) {
     if (![routeKey isKindOfClass:[NSString class]] || routeKey.length == 0) return;
     MPWrapperRouteScreenViewIdEntry *cached = t->_wrapperRouteScreenViewIds[routeKey];
     if (cached != nil) {
+        if (expectedEmitId != 0 && cached->_emissionId > expectedEmitId) {
+            return;
+        }
         UIViewController *cachedOwner = cached->_ownerController;
-        if (cachedOwner != nil && cachedOwner != controller) {
+        if (cachedOwner != nil && cachedOwner != controller &&
+            (expectedEmitId == 0 || cached->_emissionId != expectedEmitId)) {
             return;
         }
         MPRemoveWrapperRouteScreenViewIdLocked(t, routeKey);
     }
-    if (controller != nil) {
-        for (MPAutoScreenSceneState *cur = t->_headState; cur; cur = cur->_next) {
-            if (cur->_wrapperRoute &&
-                cur->_wrapperRoute->_hostController == controller &&
-                MPNullableStringsEqual(cur->_wrapperRoute->_routeKey, routeKey)) {
-                cur->_wrapperRoute->_needsReemit = YES;
-            }
-        }
-    }
+    MPInvalidateWrapperRoutesAfterCacheRemovalLocked(t, routeKey, controller, expectedEmitId);
 }
 
 static void MPDispatchWrapperEmission(
@@ -2204,7 +2338,7 @@ static void MPDispatchWrapperEmission(
             [t->_lock lock];
             MPWrapperRouteScreenViewIdEntry *cached = t->_wrapperRouteScreenViewIds[emitRouteKey];
             if (cached == nil || emitId >= cached->_emissionId) {
-                MPRemoveWrapperRouteScreenViewIdForControllerLocked(t, emitRouteKey, emitController);
+                MPRemoveWrapperRouteScreenViewIdForControllerLocked(t, emitRouteKey, emitController, emitId);
             }
             [t->_lock unlock];
         }
@@ -2231,8 +2365,13 @@ static void MPDispatchWrapperEmission(
                 }
                 if (matched && strongSelf->_enabled && strongSelf->_stateGeneration == evalGen) {
                     MPAutoScreenSceneState *state = MPFindStateLocked(strongSelf, key);
-                    if (state && state->_wrapperRoute && state->_wrapperRoute->_emissionId == emitId) {
-                        state->_wrapperRoute->_didRetryOnFailure = NO;
+                    if (state) {
+                        if (state->_wrapperRoute && state->_wrapperRoute->_emissionId == emitId) {
+                            state->_wrapperRoute->_didRetryOnFailure = NO;
+                        }
+                        if (state->_dismissedRoute && state->_dismissedRoute->_emissionId == emitId) {
+                            state->_dismissedRoute->_didRetryOnFailure = NO;
+                        }
                     }
                     toSettle = MPInvalidateOtherScenesLocked(strongSelf, key, activityOrder);
                 }
@@ -2251,10 +2390,14 @@ static void MPDispatchWrapperEmission(
                         if (cached &&
                             cached->_emissionId == emitId &&
                             [cached->_screenViewId isEqualToString:mintedScreenViewId]) {
-                            MPRemoveWrapperRouteScreenViewIdForControllerLocked(strongSelf, emitRouteKey, emitController);
+                            MPRemoveWrapperRouteScreenViewIdLocked(strongSelf, emitRouteKey);
+                            MPInvalidateWrapperRoutesAfterCacheRemovalLocked(strongSelf, emitRouteKey, emitController, emitId);
                         }
-                    } else if (cached == nil || emitId >= cached->_emissionId) {
-                        MPRemoveWrapperRouteScreenViewIdForControllerLocked(strongSelf, emitRouteKey, emitController);
+                    } else if (cached != nil && cached->_emissionId == emitId) {
+                        MPRemoveWrapperRouteScreenViewIdLocked(strongSelf, emitRouteKey);
+                        MPInvalidateWrapperRoutesAfterCacheRemovalLocked(strongSelf, emitRouteKey, emitController, emitId);
+                    } else if (cached == nil || emitId > cached->_emissionId) {
+                        MPRemoveWrapperRouteScreenViewIdForControllerLocked(strongSelf, emitRouteKey, emitController, emitId);
                     }
                     [strongSelf->_lock unlock];
                 }
@@ -2777,6 +2920,7 @@ static void MPEvaluateInitialIfNeeded(__unsafe_unretained MPAutoScreenTracker * 
                     cur->_activeController = pendingController;
                     cur->_activeScreenName = [rec->_name copy];
                     cur->_emissionId = emitId;
+                    MPClearDismissedRouteLocked(cur);
                     cur->_committedClaim = nil;
                     t->_hasLoggedInitialScreenInSession = YES;
                     activityOrder = MPBeginPendingAutoEmissionLocked(t, cur, emitId, evalGen, &prevActivityOrder);
@@ -3464,7 +3608,7 @@ static void MPInstallHooksOnce(void) {
         MPILogDebug(@"Ignoring wrapper route report: host controller is required.");
         if (copiedRouteKey) {
             [_lock lock];
-            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, nil);
+            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, nil, 0);
             [_lock unlock];
         }
         return;
@@ -3472,7 +3616,7 @@ static void MPInstallHooksOnce(void) {
     if (![screenName isKindOfClass:[NSString class]] || screenName.length == 0) {
         if (copiedRouteKey) {
             [_lock lock];
-            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller);
+            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller, 0);
             [_lock unlock];
         }
         return;
@@ -3480,7 +3624,7 @@ static void MPInstallHooksOnce(void) {
     if ([MPStateMachine_PRIVATE isAppExtension]) {
         if (copiedRouteKey) {
             [_lock lock];
-            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller);
+            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller, 0);
             [_lock unlock];
         }
         return;
@@ -3513,7 +3657,7 @@ static void MPInstallHooksOnce(void) {
     if (isOptedOut) {
         if (copiedRouteKey) {
             [_lock lock];
-            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller);
+            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller, 0);
             [_lock unlock];
         }
         return;
@@ -3523,7 +3667,7 @@ static void MPInstallHooksOnce(void) {
     if (isLatched) {
         if (copiedRouteKey) {
             [_lock lock];
-            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller);
+            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, controller, 0);
             [_lock unlock];
         }
         if (active) {
@@ -3565,13 +3709,19 @@ static void MPInstallHooksOnce(void) {
         [_lock lock];
         [_pendingUnattachedWrapperRoutes removeObjectForKey:resolvedController];
         MPAutoScreenSceneState *s = MPFindStateLocked(self, key);
+        if (s && s->_dismissedRoute != nil &&
+            (!s->_dismissedRoute->_hadHostController ||
+             s->_dismissedRoute->_hostController == resolvedController ||
+             MPDismissedPresenterMatches(s, resolvedController))) {
+            MPClearDismissedRouteLocked(s);
+        }
         if (s && s->_wrapperRoute != nil &&
             (!s->_wrapperRoute->_hadHostController ||
              s->_wrapperRoute->_hostController == nil ||
              s->_wrapperRoute->_hostController == resolvedController)) {
             s->_wrapperRoute = nil;
         }
-        MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, resolvedController);
+        MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, resolvedController, 0);
         [_lock unlock];
         return;
     }
@@ -3649,9 +3799,14 @@ static void MPInstallHooksOnce(void) {
                 matchesEmittedRoute = YES;
                 break;
             }
+            if (cur->_key == key &&
+                MPDismissedRouteMatchesLocked(self, cur, copiedName, copiedRouteKey, resolvedController)) {
+                matchesEmittedRoute = YES;
+                break;
+            }
         }
         if (!matchesEmittedRoute) {
-            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, resolvedController);
+            MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, resolvedController, 0);
         }
         [_lock unlock];
         return;
@@ -3659,7 +3814,30 @@ static void MPInstallHooksOnce(void) {
     [_pendingUnattachedWrapperRoutes removeObjectForKey:resolvedController];
     MPAutoScreenSceneState *s = MPStateLocked(self, key);
     MPStateRecordContainerLocked(s, resolvedScene, resolvedWindow);
+    BOOL blockedByState = (!_enabled || !sceneEligible || coveredByModal || !hostAttachedAndVisible);
     MPAutoScreenWrapperRouteRecord *existing = s->_wrapperRoute;
+    if (!blockedByState) {
+        MPAutoScreenWrapperRouteRecord *restored =
+            MPRestoreDismissedRouteIfMatchingLocked(self, s, copiedName, copiedRouteKey, copiedAttributes, resolvedController);
+        if (restored != nil) {
+            existing = restored;
+        }
+    } else if (!_enabled || !sceneEligible ||
+               !MPDismissedRouteMatchesLocked(self, s, copiedName, copiedRouteKey, resolvedController)) {
+        MPClearDismissedRouteLocked(s);
+    } else {
+        MPAutoScreenWrapperRouteRecord *stored = [[MPAutoScreenWrapperRouteRecord alloc] init];
+        stored->_name = copiedName;
+        stored->_routeKey = copiedRouteKey;
+        stored->_attributes = copiedAttributes;
+        stored->_hostController = resolvedController;
+        stored->_hadHostController = YES;
+        stored->_hasEmitted = NO;
+        stored->_needsReemit = YES;
+        [_pendingUnattachedWrapperRoutes setObject:stored forKey:resolvedController];
+        [_lock unlock];
+        return;
+    }
     BOOL sameHost = (existing != nil && existing->_hostController == resolvedController);
     BOOL isUnchangedEmitted =
         (existing != nil &&
@@ -3668,7 +3846,6 @@ static void MPInstallHooksOnce(void) {
          (sameHost || (copiedRouteKey.length > 0 && hostAttachedAndVisible)) &&
          [existing->_name isEqualToString:copiedName] &&
          MPNullableStringsEqual(existing->_routeKey, copiedRouteKey));
-    BOOL blockedByState = (!_enabled || !sceneEligible || coveredByModal || !hostAttachedAndVisible);
     if (isUnchangedEmitted) {
         if (!sameHost) {
             // The same visit can move to another controller, for example once a modal is presented.
@@ -3678,14 +3855,16 @@ static void MPInstallHooksOnce(void) {
             existing->_hostController = resolvedController;
             s->_activeController = resolvedController;
             MPWrapperRouteScreenViewIdEntry *entry = _wrapperRouteScreenViewIds[copiedRouteKey];
-            if (entry) entry->_ownerController = resolvedController;
+            if (entry && entry->_emissionId == existing->_emissionId) {
+                entry->_ownerController = resolvedController;
+            }
         }
         [_lock unlock];
         return;
     }
 
     if (blockedByState) {
-        MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, resolvedController);
+        MPRemoveWrapperRouteScreenViewIdForControllerLocked(self, copiedRouteKey, resolvedController, 0);
         if (!hostAttachedAndVisible &&
             existing != nil &&
             existing->_hadHostController &&
@@ -4011,6 +4190,7 @@ static void MPInstallHooksOnce(void) {
                 s->_activeController = suppressionTarget;
                 s->_activeScreenName = copiedName;
                 s->_emissionId = token;
+                MPClearDismissedRouteLocked(s);
                 s->_committedClaim = claim;
             }
             if (_enabled) {
@@ -4492,11 +4672,19 @@ static BOOL MPHostMatchesPresenterChain(__unsafe_unretained UIViewController *ho
             }
         }
         coveredKey = s->_key;
+        if (s->_dismissedPresenter != nil &&
+            MPIsSameOrParentDescendant(s->_dismissedPresenter, viewController)) {
+            MPClearDismissedRouteLocked(s);
+        }
         if (s->_wrapperRoute && s->_wrapperRoute->_hadHostController &&
             s->_wrapperRoute->_hasEmitted && !s->_wrapperRoute->_needsReemit &&
             s->_wrapperRoute->_hostController != nil &&
             MPIsSameOrParentDescendant(s->_wrapperRoute->_hostController, viewController)) {
             coveredHost = s->_wrapperRoute->_coveredHost;
+            if (s->_wrapperRoute->_routeKey.length > 0 && (presenter != nil || coveredHost != nil)) {
+                s->_dismissedRoute = s->_wrapperRoute;
+                s->_dismissedPresenter = MPRemappedDismissedPresenter(coveredHost ?: presenter);
+            }
             s->_wrapperRoute = nil;
         }
         if (wasTrackedActive) {
@@ -5581,6 +5769,15 @@ static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained 
                         [_lock unlock];
                         return;
                     }
+                    if (wrapperRec == nil) {
+                        MPAutoScreenWrapperRouteRecord *restored =
+                            MPRestoreDismissedRouteIfMatchingLocked(self, s, pendingRec->_name, pendingRec->_routeKey, pendingRec->_attributes, adoptedUnattachedHost);
+                        if (restored != nil) {
+                            MPNoteSuppressedEvaluationLocked(self, s, resolvedScene, root);
+                            [_lock unlock];
+                            return;
+                        }
+                    }
                     s->_wrapperRoute = pendingRec;
                     wrapperRec = pendingRec;
                 } else {
@@ -5628,6 +5825,7 @@ static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained 
             s->_activeController = resolvedWrapperController;
             s->_activeScreenName = [wrapperRec->_name copy];
             s->_emissionId = emitId;
+            MPClearDismissedRouteLocked(s);
             if (wrapperSuspendsClaim &&
                 (s->_committedClaim == wrapperSnapshotClaim || s->_activeClaim == wrapperSnapshotClaim)) {
                 MPSaveSuspendedClaimLocked(s, wrapperSnapshotClaim);
@@ -5672,6 +5870,7 @@ static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained 
         s->_activeController = suspended->_suppressionController ?: suspended->_controller;
         s->_activeScreenName = [suspended->_name copy];
         s->_emissionId = emitId;
+        MPClearDismissedRouteLocked(s);
         s->_committedClaim = suspended;
         s->_activeClaim = nil;
         if (s->_wrapperRoute != nil) {
@@ -5783,6 +5982,7 @@ static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained 
             s->_activeController = leaf;
             s->_activeScreenName = [name copy];
             s->_emissionId = claim->_claimToken;
+            MPClearDismissedRouteLocked(s);
             claim->_suppressionController = leaf;
             s->_committedClaim = claim;
             if (!claim->_needsSessionReemit || claim->_name.length == 0) {
@@ -5848,6 +6048,7 @@ static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained 
                 suspended->_hasDeferredSuppressionTarget = NO;
             }
             s->_emissionId = emitId;
+            MPClearDismissedRouteLocked(s);
             s->_committedClaim = suspended;
             if (s->_wrapperRoute != nil) {
                 s->_wrapperRoute->_needsReemit = YES;
@@ -5890,6 +6091,7 @@ static void MPScheduleMissingSwiftUIScreenWarningEvaluation(__unsafe_unretained 
         s->_activeController = leaf;
         s->_activeScreenName = [name copy];
         s->_emissionId = emitId;
+        MPClearDismissedRouteLocked(s);
         s->_committedClaim = nil;
         if (s->_wrapperRoute != nil) {
             s->_wrapperRoute->_needsReemit = YES;
