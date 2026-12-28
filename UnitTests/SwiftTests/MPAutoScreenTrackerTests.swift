@@ -248,6 +248,19 @@ private final class STDSProgressViewController: UIViewController {}
 private final class SFSafariViewController: UIViewController {}
 private final class SFAuthenticationViewController: UIViewController {}
 
+private final class CDVWKInAppBrowserViewController: UIViewController {
+    var stubbedIsBeingDismissed = false
+    weak var stubbedPresenting: UIViewController?
+
+    override var isBeingDismissed: Bool {
+        stubbedIsBeingDismissed
+    }
+
+    override var presentingViewController: UIViewController? {
+        stubbedPresenting ?? super.presentingViewController
+    }
+}
+
 private enum PayPalCheckout {
     final class NativeCheckoutViewController: UIViewController {}
 }
@@ -2098,6 +2111,83 @@ final class MPAutoScreenTrackerTests: XCTestCase {
 
         XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
         XCTAssertEqual(idManager.currentScreenViewId(snapshot: homeSnapshot), firstId)
+    }
+
+    func testCordovaInAppBrowserIsSkippedAndPreservesPriorScreenOnDismiss() {
+        let tracker = MPAutoScreenTracker()
+        let browser = CDVWKInAppBrowserViewController()
+        XCTAssertTrue(MPScreenViewIdManager.isOverlayViewController(browser))
+        XCTAssertTrue(
+            MPScreenViewIdManager.isOverlayViewController(
+                browser,
+                includeExpandedSDKInterstitials: false
+            )
+        )
+        XCTAssertTrue(tracker.shouldSkipController(browser))
+
+        let home = SamplePresentingViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.view.frame = window.bounds
+
+        let homeSnapshot = MPScreenSnapshot(controller: home, scene: window.windowScene, isOverlay: false)
+        let idManager = MPScreenViewIdManager(snapshotProvider: { homeSnapshot })
+        var emitted: [(String, String?)] = []
+        tracker.configureCallbacks(emit: { name, _, completion in
+            let mintedId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false, snapshot: homeSnapshot)
+            emitted.append((name, mintedId))
+            completion(true)
+        })
+        tracker.setEnabled(true, installSwizzles: false)
+
+        tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+        let firstId = emitted.first?.1
+        XCTAssertNotNil(firstId)
+
+        browser.modalPresentationStyle = .fullScreen
+        browser.view.frame = window.bounds
+        window.addSubview(browser.view)
+        home.stubbedPresentedController = browser
+        browser.stubbedPresenting = home
+        tracker.handleViewDidAppear(browser)
+        drainMainQueue(description: "cordova in-app browser appear")
+        tracker.evaluateVisibleScreenNow(root: home, scene: window.windowScene)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+        let liveDuringBrowser = MPScreenViewIdManager.resolveFromRoot(
+            home,
+            scene: window.windowScene,
+            autoTrackingEnabled: true
+        )
+        XCTAssertTrue(liveDuringBrowser.isOverlay)
+        XCTAssertTrue(liveDuringBrowser.controller === home)
+        XCTAssertEqual(idManager.currentScreenViewId(snapshot: liveDuringBrowser), firstId)
+        let manualDuringBrowser = MPScreenViewIdManager.resolveFromRoot(
+            home,
+            scene: window.windowScene,
+            autoTrackingEnabled: false
+        )
+        XCTAssertTrue(manualDuringBrowser.isOverlay)
+        XCTAssertTrue(manualDuringBrowser.controller === home)
+        XCTAssertEqual(idManager.currentScreenViewId(snapshot: manualDuringBrowser), firstId)
+
+        home.stubbedPresentedController = nil
+        browser.stubbedPresenting = nil
+        browser.view.removeFromSuperview()
+        browser.stubbedIsBeingDismissed = true
+        tracker.handleViewDidDisappear(browser)
+        tracker.handleViewDidAppear(home)
+        drainMainQueue(description: "return after cordova in-app browser dismiss")
+
+        let liveAfterDismiss = MPScreenViewIdManager.resolveFromRoot(
+            home,
+            scene: window.windowScene,
+            autoTrackingEnabled: true
+        )
+        XCTAssertFalse(liveAfterDismiss.isOverlay)
+        XCTAssertTrue(liveAfterDismiss.controller === home)
+        XCTAssertEqual(emitted.map(\.0), ["SamplePresentingViewController"])
+        XCTAssertEqual(idManager.currentScreenViewId(snapshot: liveAfterDismiss), firstId)
     }
 
     func testNoTrackRootStillTracksPresentedModal() {

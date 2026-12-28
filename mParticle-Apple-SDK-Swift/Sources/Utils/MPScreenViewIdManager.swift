@@ -468,6 +468,9 @@ internal final class MPScreenViewIdManager {
                 for prefix in ["RoktModal", "RoktUX", "RoktOverlay"] where slice.hasPrefix(prefix) {
                     return true
                 }
+                if slice == "CDVWKInAppBrowserViewController" {
+                    return true
+                }
                 for key in [
                     "SFSafariViewController", "SFAuthenticationViewController",
                     "PayPal", "STPPayment", "PaymentSheet"
@@ -489,7 +492,8 @@ internal final class MPScreenViewIdManager {
         let exactClasses: Set<String> = [
             "BTDropInController", "BTDropInBaseViewController",
             "SFSafariViewController", "SFAuthenticationViewController",
-            "STDSChallengeResponseViewController", "STDSProgressViewController"
+            "STDSChallengeResponseViewController", "STDSProgressViewController",
+            "CDVWKInAppBrowserViewController"
         ]
         let leafCls: AnyClass = type(of: viewController)
         var cur: AnyClass? = leafCls

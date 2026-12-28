@@ -101,7 +101,8 @@ static const char *const kWrapperViewsCSV =
 static const char *const kOverlayExactClassesCSV =
     ",BTDropInController,BTDropInBaseViewController,"
     "SFSafariViewController,SFAuthenticationViewController,"
-    "STDSChallengeResponseViewController,STDSProgressViewController,";
+    "STDSChallengeResponseViewController,STDSProgressViewController,"
+    "CDVWKInAppBrowserViewController,";
 
 static const char *const kUnnamedHostingRootsCSV =
     ",AnyView,EmptyView,TupleView,_ConditionalContent,Group,_VariadicView,"
