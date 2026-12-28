@@ -118,6 +118,21 @@ static const NSTimeInterval kMPRoktDrainTimeout = 5.0;
                         capturedUserId:(NSNumber * _Nullable)capturedUserId
                placementCancelSequence:(uint64_t)capturedCancelSequence
                            forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody;
+- (void)deferPlacementWithStateMachine:(id<MPStateMachineProtocol>)stateMachine
+                    capturedGeneration:(uint64_t)capturedGeneration
+                        capturedUserId:(NSNumber * _Nullable)capturedUserId
+          capturedUserSwitchGeneration:(uint64_t)capturedUserSwitchGeneration
+               placementCancelSequence:(uint64_t)capturedCancelSequence
+                           forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody;
+@end
+
+@interface MParticleUser ()
+- (void)setUserId:(NSNumber *)userId;
+@end
+
+@interface MPIdentityApi ()
+@property (strong, readwrite, nonnull) MParticleUser *currentUser;
+- (uint64_t)mp_nonZeroUserSwitchGeneration;
 @end
 
 @interface MParticle ()
@@ -1831,6 +1846,161 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
     } @finally {
         MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousTimeout;
         stateMachine.optOut = wasOptOut;
+    }
+}
+
+- (void)testDeferredPlacementPreservesScreenViewIdAcrossUserZeroStartupAndDropsUserChanges {
+    MParticle *instance = [MParticle sharedInstance];
+    MPIdentityApi *identity = instance.identity;
+    MParticleUser *originalUser = identity.currentUser;
+
+    MParticleUser * (^makeUser)(NSNumber *) = ^MParticleUser *(NSNumber *userId) {
+        MParticleUser *user = [[MParticleUser alloc] init];
+        [user setUserId:userId];
+        return user;
+    };
+
+    self.mockInstance = OCMPartialMock(instance);
+    id stateMachineMock = OCMProtocolMock(@protocol(MPStateMachineProtocol));
+    uint64_t generation = 7;
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(generation)] screenViewIdGeneration];
+    [[[stateMachineMock stub] andReturn:@"sv-deferred"] resolvePlacementScreenViewIdWithCallerId:nil];
+    [[[self.mockInstance stub] andReturn:stateMachineMock] stateMachine];
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+
+    @try {
+        identity.currentUser = makeUser(@0);
+        uint64_t startupSwitchGen = [identity mp_nonZeroUserSwitchGeneration];
+
+        // User 0 -> first real user (101) preserves the deferred screen_view_id.
+        identity.currentUser = makeUser(@101);
+        XCTestExpectation *zeroToRealExp = [self expectationWithDescription:@"user 0 to 101 deferred placement"];
+        __block NSString *zeroToRealId = nil;
+        MPRokt *zeroToRealRokt = [[MPRokt alloc] init];
+        [zeroToRealRokt deferPlacementWithStateMachine:stateMachineMock
+                                    capturedGeneration:generation
+                                        capturedUserId:@0
+                          capturedUserSwitchGeneration:startupSwitchGen
+                               placementCancelSequence:0
+                                           forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            zeroToRealId = resolvedScreenViewId;
+            [zeroToRealExp fulfill];
+        }];
+        [self waitForExpectations:@[zeroToRealExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertEqualObjects(zeroToRealId, @"sv-deferred");
+
+        // User 0 placement after 101 -> 202 drops the deferred screen_view_id.
+        identity.currentUser = makeUser(@202);
+        XCTestExpectation *zeroAfterSwitchExp = [self expectationWithDescription:@"user 0 after 101->202 deferred placement"];
+        __block NSString *zeroAfterSwitchId = @"sentinel";
+        MPRokt *zeroAfterSwitchRokt = [[MPRokt alloc] init];
+        [zeroAfterSwitchRokt deferPlacementWithStateMachine:stateMachineMock
+                                         capturedGeneration:generation
+                                             capturedUserId:@0
+                               capturedUserSwitchGeneration:startupSwitchGen
+                                    placementCancelSequence:0
+                                                forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            zeroAfterSwitchId = resolvedScreenViewId;
+            [zeroAfterSwitchExp fulfill];
+        }];
+        [self waitForExpectations:@[zeroAfterSwitchExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertNil(zeroAfterSwitchId);
+
+        // Real user A -> real user B still drops the deferred screen_view_id.
+        XCTestExpectation *userSwitchExp = [self expectationWithDescription:@"user 101 to 202 deferred placement"];
+        __block NSString *userSwitchId = @"sentinel";
+        MPRokt *userSwitchRokt = [[MPRokt alloc] init];
+        [userSwitchRokt deferPlacementWithStateMachine:stateMachineMock
+                                    capturedGeneration:generation
+                                        capturedUserId:@101
+                               placementCancelSequence:0
+                                           forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            userSwitchId = resolvedScreenViewId;
+            [userSwitchExp fulfill];
+        }];
+        [self waitForExpectations:@[userSwitchExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertNil(userSwitchId);
+
+        // Real user A -> user 0 still drops the deferred screen_view_id.
+        identity.currentUser = makeUser(@0);
+        XCTestExpectation *logoutExp = [self expectationWithDescription:@"user 101 to 0 deferred placement"];
+        __block NSString *logoutId = @"sentinel";
+        MPRokt *logoutRokt = [[MPRokt alloc] init];
+        [logoutRokt deferPlacementWithStateMachine:stateMachineMock
+                                capturedGeneration:generation
+                                    capturedUserId:@101
+                           placementCancelSequence:0
+                                       forwardBody:^(NSString * _Nullable resolvedScreenViewId) {
+            logoutId = resolvedScreenViewId;
+            [logoutExp fulfill];
+        }];
+        [self waitForExpectations:@[logoutExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertNil(logoutId);
+    } @finally {
+        identity.currentUser = originalUser;
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testSelectPlacementsKeepsCapturedZeroAndSwitchGenerationWithoutRebinding {
+    MParticle *instance = [MParticle sharedInstance];
+    MPIdentityApi *identity = instance.identity;
+    MParticleUser *originalUser = identity.currentUser;
+
+    MParticleUser * (^makeUser)(NSNumber *) = ^MParticleUser *(NSNumber *userId) {
+        MParticleUser *user = [[MParticleUser alloc] init];
+        [user setUserId:userId];
+        return user;
+    };
+
+    self.mockInstance = OCMPartialMock(instance);
+    self.mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    [[[self.mockInstance stub] andReturn:self.mockContainer] kitContainer_PRIVATE];
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+
+    SEL roktSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    __block NSNumber *forwardedUserId = @(-1);
+    __block NSNumber *forwardedSwitchGen = nil;
+    __block NSString *forwardedScreenViewId = nil;
+    XCTestExpectation *forwardedExp = [self expectationWithDescription:@"selectPlacements forwarded"];
+    OCMExpect([self.mockContainer forwardSDKCall:roktSelector
+                                           event:nil
+                                      parameters:[OCMArg checkWithBlock:^BOOL(MPForwardQueueParameters *params) {
+        forwardedScreenViewId = params.scopedScreenViewId;
+        forwardedUserId = params.scopedScreenViewIdUserId;
+        forwardedSwitchGen = MPForwardQueueParametersGetScopedUserSwitchGeneration(params);
+        return YES;
+    }]
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        [forwardedExp fulfill];
+    });
+
+    @try {
+        identity.currentUser = makeUser(@0);
+        uint64_t startupSwitchGen = [identity mp_nonZeroUserSwitchGeneration];
+        dispatch_semaphore_t release = dispatch_semaphore_create(0);
+        __block long gateWaitResult = -1;
+        dispatch_async([MParticle messageQueue], ^{
+            gateWaitResult = dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPRoktForwardTimeout * NSEC_PER_SEC)));
+        });
+
+        [self.rokt selectPlacements:@"testView" attributes:@{@"screen_view_id": @"sv-startup"}];
+        identity.currentUser = makeUser(@101);
+        identity.currentUser = makeUser(@202);
+        dispatch_semaphore_signal(release);
+
+        [self waitForExpectations:@[forwardedExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertEqual(gateWaitResult, 0, @"messageQueue gate must not time out before the user switch runs");
+        XCTAssertEqualObjects(forwardedScreenViewId, @"sv-startup");
+        XCTAssertEqualObjects(forwardedUserId, @0);
+        XCTAssertEqualObjects(forwardedSwitchGen, @(startupSwitchGen));
+        XCTAssertNotEqual([identity mp_nonZeroUserSwitchGeneration], startupSwitchGen);
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        identity.currentUser = originalUser;
     }
 }
 

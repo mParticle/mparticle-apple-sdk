@@ -175,5 +175,7 @@ typedef NS_ENUM(NSInteger, MPWrapperRouteScreenViewIdStatus) {
 FOUNDATION_EXTERN const NSTimeInterval kMPEarlyPlacementAppearTimeout;
 FOUNDATION_EXTERN void MPForwardQueueParametersSetWrapperRouteKey(id parameters, NSString * _Nullable routeKey);
 FOUNDATION_EXTERN NSString * _Nullable MPForwardQueueParametersGetWrapperRouteKey(id parameters);
+FOUNDATION_EXTERN void MPForwardQueueParametersSetScopedUserSwitchGeneration(id parameters, uint64_t generation);
+FOUNDATION_EXTERN NSNumber * _Nullable MPForwardQueueParametersGetScopedUserSwitchGeneration(id parameters);
 
 NS_ASSUME_NONNULL_END

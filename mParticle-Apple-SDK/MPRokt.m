@@ -30,6 +30,7 @@
 @interface MPIdentityApi ()
 
 + (BOOL)hasRequestInFlight;
+- (uint64_t)mp_nonZeroUserSwitchGeneration;
 
 @end
 
@@ -51,6 +52,19 @@ static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenVi
         return NO;
     }
     return [callerScreenViewId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+}
+
+// mParticle uses 0 before the first identity response assigns an MPID.
+static BOOL MPRoktIsKnownUserId(NSNumber * _Nullable userId) {
+    return userId != nil && userId.longLongValue != 0;
+}
+
+static uint64_t MPRoktCurrentUserSwitchGeneration(void) {
+    MPIdentityApi *identity = [[MParticle sharedInstance] identity];
+    if ([identity respondsToSelector:@selector(mp_nonZeroUserSwitchGeneration)]) {
+        return [identity mp_nonZeroUserSwitchGeneration];
+    }
+    return 0;
 }
 
 @interface MPStateMachine_PRIVATE (MPRoktEarlyPlacement)
@@ -196,6 +210,20 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
                         capturedUserId:(NSNumber * _Nullable)capturedUserId
                placementCancelSequence:(uint64_t)capturedCancelSequence
                            forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody {
+    [self deferPlacementWithStateMachine:stateMachine
+                      capturedGeneration:capturedGeneration
+                          capturedUserId:capturedUserId
+            capturedUserSwitchGeneration:MPRoktCurrentUserSwitchGeneration()
+                 placementCancelSequence:capturedCancelSequence
+                             forwardBody:forwardBody];
+}
+
+- (void)deferPlacementWithStateMachine:(id<MPStateMachineProtocol>)stateMachine
+                    capturedGeneration:(uint64_t)capturedGeneration
+                        capturedUserId:(NSNumber * _Nullable)capturedUserId
+          capturedUserSwitchGeneration:(uint64_t)capturedUserSwitchGeneration
+               placementCancelSequence:(uint64_t)capturedCancelSequence
+                           forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody {
     if (MPRoktShouldDeferForAutoLogPageView(stateMachine)) {
         [MPAutoScreenTracker installAppearanceHooksIfNeeded];
     }
@@ -233,10 +261,13 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
         }
         id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
         NSNumber *liveUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
+        BOOL userMatches = MPRoktIsKnownUserId(capturedUserId)
+            ? (liveUserId == nil || [capturedUserId isEqual:liveUserId])
+            : (MPRoktCurrentUserSwitchGeneration() == capturedUserSwitchGeneration);
         BOOL valid = (liveStateMachine == stateMachine &&
                       [liveStateMachine screenViewIdGeneration] == capturedGeneration &&
                       !liveStateMachine.optOut &&
-                      (capturedUserId == nil || liveUserId == nil || [capturedUserId isEqual:liveUserId]));
+                      userMatches);
         NSString *effectiveId = valid ? resolvedId : nil;
         @synchronized (self) {
             if (!entry->_cancelled && self->_placementCancelSequence == capturedCancelSequence) {
@@ -370,6 +401,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     NSString *callerScreenViewId = [rawCallerScreenViewId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerScreenViewId copy] : nil;
     id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
     uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
+    uint64_t capturedUserSwitchGeneration = MPRoktCurrentUserSwitchGeneration();
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
     MPILogVerbose(@"MParticle.Rokt selectPlacements called with attributes: %@", attributesSnapshot);
 
@@ -395,6 +427,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
             queueParameters.scopedScreenViewId = effectiveScreenViewId;
             queueParameters.scopedScreenViewIdGeneration = @(capturedGeneration);
             queueParameters.scopedScreenViewIdUserId = capturedUserId;
+            MPForwardQueueParametersSetScopedUserSwitchGeneration(queueParameters, capturedUserSwitchGeneration);
         }
         if (attachRouteKey) {
             MPForwardQueueParametersSetWrapperRouteKey(queueParameters, routeKeySnapshot);
@@ -426,6 +459,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
         [self deferPlacementWithStateMachine:stateMachine
                           capturedGeneration:capturedGeneration
                               capturedUserId:capturedUserId
+                capturedUserSwitchGeneration:capturedUserSwitchGeneration
                      placementCancelSequence:cancelSeq
                                  forwardBody:dispatchPlacement];
         return;
@@ -745,6 +779,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     NSString *callerScreenViewId = [rawCallerScreenViewId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerScreenViewId copy] : nil;
     id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
     uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
+    uint64_t capturedUserSwitchGeneration = MPRoktCurrentUserSwitchGeneration();
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
     MPILogVerbose(@"MParticle.Rokt selectShoppableAds called with attributes: %@", attributesSnapshot);
 
@@ -762,6 +797,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
             queueParameters.scopedScreenViewId = effectiveScreenViewId;
             queueParameters.scopedScreenViewIdGeneration = @(capturedGeneration);
             queueParameters.scopedScreenViewIdUserId = capturedUserId;
+            MPForwardQueueParametersSetScopedUserSwitchGeneration(queueParameters, capturedUserSwitchGeneration);
         }
 
         SEL roktSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
@@ -789,6 +825,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
         [self deferPlacementWithStateMachine:stateMachine
                           capturedGeneration:capturedGeneration
                               capturedUserId:capturedUserId
+                capturedUserSwitchGeneration:capturedUserSwitchGeneration
                      placementCancelSequence:cancelSeq
                                  forwardBody:dispatchShoppable];
         return;

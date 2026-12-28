@@ -330,6 +330,10 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     return started;
 }
 
+@interface MPIdentityApi ()
+- (uint64_t)mp_nonZeroUserSwitchGeneration;
+@end
+
 @interface MPKitContainerExecutionAdapter () {
     dispatch_semaphore_t kitsSemaphore;
     // brackets is guarded by its own semaphore rather than kitsSemaphore, because
@@ -2341,10 +2345,29 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
                 [stateMachine screenViewIdGeneration] != parameters.scopedScreenViewIdGeneration.unsignedLongLongValue) {
                 scopedChecksValid = NO;
             }
-            if (scopedChecksValid && parameters.scopedScreenViewIdUserId != nil) {
-                NSNumber *liveUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
-                if (liveUserId != nil && ![parameters.scopedScreenViewIdUserId isEqual:liveUserId]) {
-                    scopedChecksValid = NO;
+            if (scopedChecksValid) {
+                if (parameters.scopedScreenViewIdUserId != nil &&
+                    parameters.scopedScreenViewIdUserId.longLongValue != 0) {
+                    NSNumber *liveUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
+                    if (liveUserId != nil && ![parameters.scopedScreenViewIdUserId isEqual:liveUserId]) {
+                        scopedChecksValid = NO;
+                    }
+                } else {
+                    NSNumber *capturedSwitchGeneration = MPForwardQueueParametersGetScopedUserSwitchGeneration(parameters);
+                    if (capturedSwitchGeneration != nil) {
+                        MPIdentityApi *identity = [[MParticle sharedInstance] identity];
+                        uint64_t liveSwitchGeneration = [identity respondsToSelector:@selector(mp_nonZeroUserSwitchGeneration)]
+                            ? [identity mp_nonZeroUserSwitchGeneration]
+                            : 0;
+                        if (liveSwitchGeneration != capturedSwitchGeneration.unsignedLongLongValue) {
+                            scopedChecksValid = NO;
+                        }
+                    } else if (parameters.scopedScreenViewIdUserId != nil) {
+                        NSNumber *liveUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
+                        if (liveUserId != nil && ![parameters.scopedScreenViewIdUserId isEqual:liveUserId]) {
+                            scopedChecksValid = NO;
+                        }
+                    }
                 }
             }
             if (!scopedChecksValid) {

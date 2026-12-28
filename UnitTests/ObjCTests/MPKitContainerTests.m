@@ -72,6 +72,7 @@ static NSDictionary<NSString *, NSString *> *MPOptionalMethodTypes(Protocol *pro
 
 @property (strong, readwrite, nonnull) MParticleUser *currentUser;
 - (MPNetworkCommunication_PRIVATE *)networkCommunication;
+- (uint64_t)mp_nonZeroUserSwitchGeneration;
 
 @end
 
@@ -6297,6 +6298,269 @@ static atomic_bool gKitsInitializedBlockReturned;
         [currentUser setUserId:originalUserId];
         window.hidden = YES;
         window.rootViewController = nil;
+    }
+}
+
+- (void)testForwardSDKCallPreservesScopedScreenViewIdAcrossUserZeroStartupAndDropsUserChanges {
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+    [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    MPIdentityApi *identity = [MParticle sharedInstance].identity;
+    MParticleUser *originalUser = identity.currentUser;
+    NSNumber *originalMpid = [MPPersistenceUtilities mpId];
+    MPUserDefaults *userDefaults = MPUserDefaultsConnector.userDefaults;
+    id previousLastIdentifiedDate = [userDefaults mpObjectForKey:kMPLastIdentifiedDate userId:@101];
+    id previousIsLoggedIn = [userDefaults mpObjectForKey:kMPIsLoggedInKey userId:@101];
+    BOOL wasOptOut = stateMachine.optOut;
+    SEL placementSel = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+
+    MParticleUser * (^makeUser)(NSNumber *) = ^MParticleUser *(NSNumber *userId) {
+        MParticleUser *user = [[MParticleUser alloc] init];
+        [user setUserId:userId];
+        return user;
+    };
+
+    MPForwardQueueParameters * (^makeParams)(NSString *, NSString *, uint64_t, NSNumber *, NSNumber *) =
+        ^MPForwardQueueParameters *(NSString *identifier,
+                                    NSString *scopedId,
+                                    uint64_t generation,
+                                    NSNumber *userId,
+                                    NSNumber *switchGeneration) {
+            MPForwardQueueParameters *params = [[MPForwardQueueParameters alloc] init];
+            [params addParameter:identifier];
+            [params addParameter:@{}];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            params.scopedScreenViewId = scopedId;
+            params.scopedScreenViewIdGeneration = @(generation);
+            params.scopedScreenViewIdUserId = userId;
+            if (switchGeneration != nil) {
+                MPForwardQueueParametersSetScopedUserSwitchGeneration(params, switchGeneration.unsignedLongLongValue);
+            }
+            return params;
+        };
+
+    id (^dispatchAndWait)(MPForwardQueueParameters *, NSString *) =
+        ^id (MPForwardQueueParameters *params, NSString *label) {
+            gCapturedScopedScreenViewIds = [NSMutableArray array];
+            XCTestExpectation *done = [self expectationWithDescription:label];
+            gOnScopedPlacementInvoked = ^{
+                [done fulfill];
+            };
+            [kitContainer forwardSDKCall:placementSel
+                                   event:nil
+                              parameters:params
+                             messageType:MPMessageTypeEvent
+                                userInfo:nil];
+            [self waitForExpectations:@[done] timeout:5.0];
+            gOnScopedPlacementInvoked = nil;
+            XCTAssertEqual(gCapturedScopedScreenViewIds.count, (NSUInteger)1, @"%@", label);
+            return gCapturedScopedScreenViewIds.firstObject;
+        };
+
+    @try {
+        stateMachine.optOut = NO;
+        uint64_t generation = [stateMachine screenViewIdGeneration];
+
+        identity.currentUser = makeUser(@0);
+        uint64_t startupSwitchGen = [identity mp_nonZeroUserSwitchGeneration];
+
+        // Unknown startup user (0) transitioning to first real user (101) preserves the scoped ID.
+        identity.currentUser = makeUser(@101);
+        XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-zero-to-101", @"sv-from-user-zero", generation, @0, @(startupSwitchGen)),
+                                              @"user 0 to 101 placement reaches kit"),
+                              @"sv-from-user-zero");
+
+        // Startup placement captured at 0, then 101 -> 202 before dispatch, drops the scoped ID.
+        identity.currentUser = makeUser(@202);
+        XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-zero-after-switch", @"sv-from-user-zero-switched", generation, @0, @(startupSwitchGen)),
+                                              @"user 0 after 101->202 placement reaches kit"),
+                              [NSNull null]);
+
+        // Direct caller with user 0 and no switch generation keeps the base mismatch check.
+        XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-zero-no-switch-gen", @"sv-user-zero-no-gen", generation, @0, nil),
+                                              @"user 0 without switch gen placement reaches kit"),
+                              [NSNull null]);
+
+        // Startup placement captured at 0 across logout (from 0 or same-MPID logged-out -> logged-out) drops the ID.
+        MPIdentityHTTPSuccessResponse *firstLogoutResponse = [[MPIdentityHTTPSuccessResponse alloc] init];
+        firstLogoutResponse.mpid = @101;
+        firstLogoutResponse.isLoggedIn = NO;
+        id logoutNetwork = OCMClassMock([MPNetworkCommunication_PRIVATE class]);
+        id logoutIdentityMock = OCMPartialMock(identity);
+        OCMStub([logoutIdentityMock networkCommunication]).andReturn(logoutNetwork);
+        OCMStub([(MPNetworkCommunication_PRIVATE *)logoutNetwork logout:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+            void (^__unsafe_unretained completion)(MPIdentityHTTPBaseSuccessResponse *, NSError *) = nil;
+            [invocation getArgument:&completion atIndex:3];
+            completion(firstLogoutResponse, nil);
+        });
+        @try {
+            identity.currentUser = makeUser(@0);
+            uint64_t beforeFirstLogoutGen = [identity mp_nonZeroUserSwitchGeneration];
+            XCTestExpectation *firstLogoutDone = [self expectationWithDescription:@"logout from 0 completed"];
+            [identity logout:[MPIdentityApiRequest requestWithEmptyUser] completion:^(MPIdentityApiResult *result, NSError *error) {
+                XCTAssertNil(error);
+                [firstLogoutDone fulfill];
+            }];
+            [self waitForExpectations:@[firstLogoutDone] timeout:5.0];
+            XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-zero-first-logout", @"sv-user-zero-first-logout", generation, @0, @(beforeFirstLogoutGen)),
+                                                  @"user 0 after logout from 0 reaches kit"),
+                                  [NSNull null]);
+
+            // Same-MPID logout when already logged out still advances the generation and drops the ID.
+            MParticleUser *loggedOutUser = makeUser(@101);
+            loggedOutUser.isLoggedIn = NO;
+            identity.currentUser = loggedOutUser;
+            uint64_t beforeSameMpidLogoutGen = [identity mp_nonZeroUserSwitchGeneration];
+            XCTestExpectation *sameMpidLogoutDone = [self expectationWithDescription:@"same-MPID logout completed"];
+            [identity logout:[MPIdentityApiRequest requestWithEmptyUser] completion:^(MPIdentityApiResult *result, NSError *error) {
+                XCTAssertNil(error);
+                [sameMpidLogoutDone fulfill];
+            }];
+            [self waitForExpectations:@[sameMpidLogoutDone] timeout:5.0];
+            XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-zero-after-logout", @"sv-user-zero-logout", generation, @0, @(beforeSameMpidLogoutGen)),
+                                                  @"user 0 after same-MPID logout reaches kit"),
+                                  [NSNull null]);
+        } @finally {
+            [logoutIdentityMock stopMocking];
+            [logoutNetwork stopMocking];
+        }
+
+        // Anonymous identify followed by same-MPID login drops the startup placement.
+        MParticleUser *anonUser = makeUser(@101);
+        anonUser.isLoggedIn = NO;
+        identity.currentUser = anonUser;
+        uint64_t beforeLoginGen = [identity mp_nonZeroUserSwitchGeneration];
+        MParticleUser *loggedInUser = makeUser(@101);
+        loggedInUser.isLoggedIn = YES;
+        identity.currentUser = loggedInUser;
+        XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-zero-after-login", @"sv-user-zero-login", generation, @0, @(beforeLoginGen)),
+                                              @"user 0 after same-MPID login reaches kit"),
+                              [NSNull null]);
+
+        // Real user A transitioning to real user B still drops the scoped ID.
+        identity.currentUser = makeUser(@202);
+        XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-101-to-202", @"sv-user-101-to-202", generation, @101, nil),
+                                              @"user 101 to 202 placement reaches kit"),
+                              [NSNull null]);
+
+        // Real user A transitioning back to 0 still drops the scoped ID.
+        identity.currentUser = makeUser(@0);
+        XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-101-to-0", @"sv-user-101-to-0", generation, @101, nil),
+                                              @"user 101 to 0 placement reaches kit"),
+                              [NSNull null]);
+
+        // Opt-out still drops the scoped ID even when captured under user 0.
+        stateMachine.optOut = YES;
+        uint64_t optOutGeneration = [stateMachine screenViewIdGeneration];
+        uint64_t optOutSwitchGen = [identity mp_nonZeroUserSwitchGeneration];
+        identity.currentUser = makeUser(@101);
+        XCTAssertEqualObjects(dispatchAndWait(makeParams(@"user-zero-opt-out", @"sv-user-zero-optout", optOutGeneration, @0, @(optOutSwitchGen)),
+                                              @"opt-out user 0 placement reaches kit"),
+                              [NSNull null]);
+
+        XCTAssertNil([[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId]);
+    } @finally {
+        gOnScopedPlacementInvoked = nil;
+        stateMachine.optOut = wasOptOut;
+        identity.currentUser = originalUser;
+        if (originalMpid != nil) {
+            [MPPersistenceUtilities setMpid:originalMpid];
+        }
+        [userDefaults setMPObject:previousLastIdentifiedDate forKey:kMPLastIdentifiedDate userId:@101];
+        [userDefaults setMPObject:previousIsLoggedIn forKey:kMPIsLoggedInKey userId:@101];
+    }
+}
+
+- (void)testForwardSDKCallReplayPreservesUserZeroStartupAndDropsAfterUserSwitch {
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    MPIdentityApi *identity = [MParticle sharedInstance].identity;
+    MParticleUser *originalUser = identity.currentUser;
+    BOOL wasOptOut = stateMachine.optOut;
+    SEL placementSel = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+
+    MParticleUser * (^makeUser)(NSNumber *) = ^MParticleUser *(NSNumber *userId) {
+        MParticleUser *user = [[MParticleUser alloc] init];
+        [user setUserId:userId];
+        return user;
+    };
+
+    MPForwardQueueParameters * (^makeParams)(NSString *, NSString *, uint64_t, uint64_t) =
+        ^MPForwardQueueParameters *(NSString *identifier,
+                                    NSString *scopedId,
+                                    uint64_t generation,
+                                    uint64_t switchGeneration) {
+            MPForwardQueueParameters *params = [[MPForwardQueueParameters alloc] init];
+            [params addParameter:identifier];
+            [params addParameter:@{}];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            [params addParameter:nil];
+            params.scopedScreenViewId = scopedId;
+            params.scopedScreenViewIdGeneration = @(generation);
+            params.scopedScreenViewIdUserId = @0;
+            MPForwardQueueParametersSetScopedUserSwitchGeneration(params, switchGeneration);
+            return params;
+        };
+
+    @try {
+        stateMachine.optOut = NO;
+        uint64_t generation = [stateMachine screenViewIdGeneration];
+
+        // Queue while uninitialized under user 0; replay after 0 -> 101 preserves the ID.
+        kitContainer.kitsInitialized = NO;
+        identity.currentUser = makeUser(@0);
+        uint64_t startupSwitchGen = [identity mp_nonZeroUserSwitchGeneration];
+        gCapturedScopedScreenViewIds = [NSMutableArray array];
+        XCTestExpectation *replayPreserved = [self expectationWithDescription:@"pre-init replay 0->101"];
+        gOnScopedPlacementInvoked = ^{
+            [replayPreserved fulfill];
+        };
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"replay-zero-to-101", @"sv-replay-zero-to-101", generation, startupSwitchGen)
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        identity.currentUser = makeUser(@101);
+        [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+        [self waitForExpectations:@[replayPreserved] timeout:5.0];
+        gOnScopedPlacementInvoked = nil;
+        XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[@"sv-replay-zero-to-101"]));
+
+        // Queue while uninitialized under user 0; replay after 0 -> 101 -> 202 drops the ID.
+        kitContainer.kitsInitialized = NO;
+        identity.currentUser = makeUser(@0);
+        uint64_t switchedGen = [identity mp_nonZeroUserSwitchGeneration];
+        gCapturedScopedScreenViewIds = [NSMutableArray array];
+        XCTestExpectation *replayDropped = [self expectationWithDescription:@"pre-init replay 0->101->202"];
+        gOnScopedPlacementInvoked = ^{
+            [replayDropped fulfill];
+        };
+        [kitContainer forwardSDKCall:placementSel
+                               event:nil
+                          parameters:makeParams(@"replay-zero-after-switch", @"sv-replay-switched", generation, switchedGen)
+                         messageType:MPMessageTypeEvent
+                            userInfo:nil];
+        identity.currentUser = makeUser(@101);
+        identity.currentUser = makeUser(@202);
+        [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+        [self waitForExpectations:@[replayDropped] timeout:5.0];
+        gOnScopedPlacementInvoked = nil;
+        XCTAssertEqualObjects(gCapturedScopedScreenViewIds, (@[[NSNull null]]));
+    } @finally {
+        gOnScopedPlacementInvoked = nil;
+        stateMachine.optOut = wasOptOut;
+        identity.currentUser = originalUser;
     }
 }
 

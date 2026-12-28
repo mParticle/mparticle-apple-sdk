@@ -76,7 +76,9 @@ typedef NS_ENUM(NSUInteger, MPIdentityRequestType) {
 // wait on the message queue. Read from any thread, so guarded by the class.
 static NSInteger MPIdentityRequestsInFlight = 0;
 
-@implementation MPIdentityApi
+@implementation MPIdentityApi {
+    uint64_t _nonZeroUserSwitchGeneration;
+}
 
 + (void)markRequestStarted {
     @synchronized ([MPIdentityApi class]) {
@@ -194,7 +196,7 @@ static NSInteger MPIdentityRequestsInFlight = 0;
     user.isLoggedIn = httpResponse.isLoggedIn;
     apiResult.user = user;
     apiResult.previousUser = previousUser;
-    self.currentUser = user;
+    [self setCurrentUser:user forceSwitchGenerationBump:(identityRequestType == MPIdentityRequestLogout)];
     MPSession *session = [MParticle sharedInstance].backendController.session;
     session.userId = httpResponse.mpid;
     NSString *userIdsString = session.sessionUserIds;
@@ -361,8 +363,26 @@ static NSInteger MPIdentityRequestsInFlight = 0;
 }
 
 - (void)setCurrentUser:(MParticleUser *)currentUser {
+    [self setCurrentUser:currentUser forceSwitchGenerationBump:NO];
+}
+
+- (void)setCurrentUser:(MParticleUser *)currentUser forceSwitchGenerationBump:(BOOL)forceBump {
     @synchronized(self) {
+        NSNumber *previousUserId = _currentUser.userId;
+        NSNumber *newUserId = currentUser.userId;
+        if (forceBump ||
+            (previousUserId != nil && previousUserId.longLongValue != 0 &&
+             (newUserId == nil || ![previousUserId isEqual:newUserId] ||
+              (_currentUser.isLoggedIn != currentUser.isLoggedIn)))) {
+            _nonZeroUserSwitchGeneration += 1;
+        }
         _currentUser = currentUser;
+    }
+}
+
+- (uint64_t)mp_nonZeroUserSwitchGeneration {
+    @synchronized(self) {
+        return _nonZeroUserSwitchGeneration;
     }
 }
 

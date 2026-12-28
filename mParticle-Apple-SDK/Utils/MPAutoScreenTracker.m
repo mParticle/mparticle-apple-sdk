@@ -28,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 static const void *kMPForwardQueueParametersRouteKey = &kMPForwardQueueParametersRouteKey;
+static const void *kMPForwardQueueParametersUserSwitchGenerationKey = &kMPForwardQueueParametersUserSwitchGenerationKey;
 
 void MPForwardQueueParametersSetWrapperRouteKey(id parameters, NSString * _Nullable routeKey) {
     if (!parameters) return;
@@ -38,6 +39,17 @@ NSString * _Nullable MPForwardQueueParametersGetWrapperRouteKey(id parameters) {
     if (!parameters) return nil;
     id value = objc_getAssociatedObject(parameters, kMPForwardQueueParametersRouteKey);
     return [value isKindOfClass:[NSString class]] ? (NSString *)value : nil;
+}
+
+void MPForwardQueueParametersSetScopedUserSwitchGeneration(id parameters, uint64_t generation) {
+    if (!parameters) return;
+    objc_setAssociatedObject(parameters, kMPForwardQueueParametersUserSwitchGenerationKey, @(generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+NSNumber * _Nullable MPForwardQueueParametersGetScopedUserSwitchGeneration(id parameters) {
+    if (!parameters) return nil;
+    id value = objc_getAssociatedObject(parameters, kMPForwardQueueParametersUserSwitchGenerationKey);
+    return [value isKindOfClass:[NSNumber class]] ? (NSNumber *)value : nil;
 }
 
 static BOOL (^ _Nullable sIsWindowSceneEligibleOverride)(UIWindowScene *scene) = nil;
