@@ -226,6 +226,8 @@ When `AutoLogPageView` is turned on for your workspace, the SDK logs screen view
 | SwiftUI screen                              | `.mpScreen("Name")` from [`mParticle-SwiftUI`](mParticle-SwiftUI/README.md)                                             |
 | React Native, Flutter, Cordova or MAUI      | Follow the README of that SDK                                                                                           |
 
+An otherwise eligible `UIViewController` subclass whose root view is a `WKWebView` is tracked by its class name (a `WKWebView` root does not skip tracking on its own; overlays, wrapper controllers, and `mpNoTrack` below still apply).
+
 Do not also log screens by hand with `logScreen` or `logScreenEvent` in these apps. One call turns automatic UIKit tracking off until the next app version or build (except in app extensions or when opted out).
 
 To leave a screen out:
