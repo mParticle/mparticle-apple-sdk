@@ -80,3 +80,9 @@ preparedConfigurations:(nullable NSArray *)preparedConfigurations;
 + (void)leaveKitTeardownGroup;
 + (void)notifyWhenKitTeardownComplete:(nonnull dispatch_queue_t)queue block:(nonnull void (^)(void))block;
 @end
+
+/// Marks the cold-start wait guard attached to a queued Rokt placement call as finished.
+/// Must be called on the main queue right before invoking a responding kit.
+/// Returns YES when the call may proceed (no guard attached, or not yet finished),
+/// or NO if the guard already timed out or finished.
+FOUNDATION_EXTERN BOOL MPForwardQueueParametersConsumeColdStartWait(id _Nullable parameters);

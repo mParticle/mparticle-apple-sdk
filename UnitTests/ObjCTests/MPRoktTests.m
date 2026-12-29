@@ -12,6 +12,12 @@
 #import "MPRoktSession.h"
 @import mParticle_Apple_SDK_Swift;
 
+@interface MPRokt (MPRoktColdStartTests)
++ (NSTimeInterval)coldStartTimeoutOverride;
++ (void)setColdStartTimeoutOverride:(NSTimeInterval)override;
++ (NSTimeInterval)effectiveColdStartTimeout;
+@end
+
 @interface MPIdentityApi (MPRoktTests)
 - (MPNetworkCommunication_PRIVATE *)networkCommunication;
 @end
@@ -2931,6 +2937,460 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
         instance.stateMachine.optOut = wasOptOut;
         window.hidden = YES;
         window.rootViewController = nil;
+    }
+}
+
+#pragma mark - Cold-Start Config Timeout Tests (S7)
+
+- (void)testColdStartDefaultTimeoutIsThreeSeconds {
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    @try {
+        [MPRokt setColdStartTimeoutOverride:-1.0];
+        XCTAssertEqualWithAccuracy([MPRokt effectiveColdStartTimeout], 3.0, 0.001);
+    } @finally {
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+    }
+}
+
+- (void)testSelectPlacementsTimesOutDuringSlowConfigAndDropsLateForward {
+    MParticle *instance = [MParticle sharedInstance];
+    self.mockInstance = OCMPartialMock(instance);
+    self.mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    __block BOOL kitsInitialized = NO;
+    OCMStub([self.mockContainer kitsInitialized]).andDo(^(NSInvocation *invocation) {
+        BOOL value = kitsInitialized;
+        [invocation setReturnValue:&value];
+    });
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    [[[self.mockInstance stub] andReturn:self.mockContainer] kitContainer_PRIVATE];
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    NSMutableArray<MPForwardQueueParameters *> *capturedParams = [NSMutableArray array];
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained MPForwardQueueParameters *params = nil;
+        [invocation getArgument:&params atIndex:4];
+        if (params) {
+            [capturedParams addObject:params];
+        }
+    });
+
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.15];
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    __block BOOL semaphoreSignaled = NO;
+    @try {
+        // Hold the message queue like a slow synchronous /config fetch (8s in production).
+        dispatch_async([MParticle messageQueue], ^{
+            dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPRoktForwardTimeout * NSEC_PER_SEC)));
+        });
+
+        XCTestExpectation *failureExp = [self expectationWithDescription:@"selectPlacements emits PlacementFailure on timeout"];
+        NSMutableArray<RoktEvent *> *receivedEvents = [NSMutableArray array];
+        [self.rokt selectPlacements:@"checkout"
+                         attributes:@{@"sandbox": @"true"}
+                      embeddedViews:nil
+                             config:nil
+                            onEvent:^(RoktEvent * _Nonnull event) {
+            [receivedEvents addObject:event];
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [failureExp fulfill];
+            }
+        }];
+
+        [self waitForExpectations:@[failureExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertEqual(receivedEvents.count, 1u);
+        XCTAssertTrue([receivedEvents.firstObject isKindOfClass:[RoktPlacementFailure class]]);
+        XCTAssertEqualObjects(((RoktPlacementFailure *)receivedEvents.firstObject).identifier, @"checkout");
+        XCTAssertEqual(capturedParams.count, 0u);
+
+        // Unblock the slow config request and mark kits initialized: the timed-out offer must carry a finished guard.
+        kitsInitialized = YES;
+        dispatch_semaphore_signal(release);
+        semaphoreSignaled = YES;
+        [self drainPendingAsyncWork];
+        XCTAssertEqual(capturedParams.count, 1u);
+        XCTAssertFalse(MPForwardQueueParametersConsumeColdStartWait(capturedParams.firstObject),
+                       @"timed-out placement guard must be finished so attemptToLogEventToKit skips it");
+        XCTAssertEqual(receivedEvents.count, 1u, @"PlacementFailure must be emitted only once");
+
+        // Subsequent placements after kits are initialized must carry no cold-start guard.
+        [self.rokt selectPlacements:@"checkout-after" attributes:@{@"sandbox": @"true"}];
+        [self drainPendingAsyncWork];
+        XCTAssertEqual(capturedParams.count, 2u);
+        XCTAssertTrue(MPForwardQueueParametersConsumeColdStartWait(capturedParams.lastObject));
+    } @finally {
+        if (!semaphoreSignaled) {
+            dispatch_semaphore_signal(release);
+        }
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+    }
+}
+
+- (void)testEventsSubscriberReceivesPlacementFailureWhenColdStartSelectPlacementsTimesOut {
+    MParticle *instance = [MParticle sharedInstance];
+    self.mockInstance = OCMPartialMock(instance);
+    self.mockContainer = OCMClassMock([MPKitContainer_PRIVATE class]);
+    __block BOOL kitsInitialized = NO;
+    OCMStub([self.mockContainer kitsInitialized]).andDo(^(NSInvocation *invocation) {
+        BOOL value = kitsInitialized;
+        [invocation setReturnValue:&value];
+    });
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    [[[self.mockInstance stub] andReturn:self.mockContainer] kitContainer_PRIVATE];
+    [[[self.mockInstance stub] andReturn:self.mockInstance] sharedInstance];
+
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    __block MPForwardQueueParameters *capturedLateParams = nil;
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained MPForwardQueueParameters *params = nil;
+        [invocation getArgument:&params atIndex:4];
+        capturedLateParams = params;
+    });
+    OCMStub([self.mockContainer forwardSDKCall:@selector(events:onEvent:)
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]);
+
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.15];
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    __block BOOL semaphoreSignaled = NO;
+    @try {
+        dispatch_async([MParticle messageQueue], ^{
+            dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPRoktForwardTimeout * NSEC_PER_SEC)));
+        });
+
+        XCTestExpectation *failureExp = [self expectationWithDescription:@"events subscriber receives PlacementFailure"];
+        NSMutableArray<RoktEvent *> *eventsReceived = [NSMutableArray array];
+        [self.rokt events:@"wrapper-placement" onEvent:^(RoktEvent * _Nonnull event) {
+            [eventsReceived addObject:event];
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [failureExp fulfill];
+            }
+        }];
+        // Wrappers (Flutter, Cordova, React Native) pass onEvent:nil to selectPlacements.
+        [self.rokt selectPlacements:@"wrapper-placement"
+                         attributes:@{@"sandbox": @"true"}
+                      embeddedViews:nil
+                             config:nil
+                            onEvent:nil];
+
+        [self waitForExpectations:@[failureExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertEqual(eventsReceived.count, 1u);
+        XCTAssertEqualObjects(((RoktPlacementFailure *)eventsReceived.firstObject).identifier, @"wrapper-placement");
+        XCTAssertNil(capturedLateParams);
+
+        kitsInitialized = YES;
+        dispatch_semaphore_signal(release);
+        semaphoreSignaled = YES;
+        [self drainPendingAsyncWork];
+        XCTAssertNotNil(capturedLateParams);
+        XCTAssertFalse(MPForwardQueueParametersConsumeColdStartWait(capturedLateParams),
+                       @"timed-out wrapper placement guard must be finished so replay skips it");
+    } @finally {
+        if (!semaphoreSignaled) {
+            dispatch_semaphore_signal(release);
+        }
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+    }
+}
+
+- (void)testQueuedForwardGuardDropsPlacementAfterTimeoutAndAllowsUnguardedParameters {
+    MPForwardQueueParameters *unguarded = [[MPForwardQueueParameters alloc] init];
+    XCTAssertTrue(MPForwardQueueParametersConsumeColdStartWait(unguarded));
+    XCTAssertTrue(MPForwardQueueParametersConsumeColdStartWait(nil));
+
+    [self mp_stubSharedInstanceWithOriginalConfig:@[] kitsInitialized:NO];
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    __block MPForwardQueueParameters *capturedParameters = nil;
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.6];
+    @try {
+        XCTestExpectation *capturedExp = [self expectationWithDescription:@"queued placement parameters captured before timeout"];
+        XCTestExpectation *failureExp = [self expectationWithDescription:@"queued placement times out before kit replay"];
+        OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                             event:nil
+                                        parameters:[OCMArg any]
+                                       messageType:MPMessageTypeEvent
+                                          userInfo:nil]).andDo(^(NSInvocation *invocation) {
+            __unsafe_unretained MPForwardQueueParameters *params = nil;
+            [invocation getArgument:&params atIndex:4];
+            capturedParameters = params;
+            [capturedExp fulfill];
+        });
+        [self.rokt selectPlacements:@"queued-timeout"
+                         attributes:@{@"sandbox": @"true"}
+                      embeddedViews:nil
+                             config:nil
+                            onEvent:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [failureExp fulfill];
+            }
+        }];
+        [self waitForExpectations:@[capturedExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertNotNil(capturedParameters);
+
+        [self waitForExpectations:@[failureExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertFalse(MPForwardQueueParametersConsumeColdStartWait(capturedParameters),
+                       @"replay path must drop a placement whose cold-start wait already timed out");
+    } @finally {
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+    }
+}
+
+- (void)testSelectShoppableAdsTimesOutDuringSlowConfig {
+    [self mp_stubSharedInstanceWithOriginalConfig:@[] kitsInitialized:NO];
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    SEL shoppableSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    __block MPForwardQueueParameters *capturedLateParams = nil;
+    OCMStub([self.mockContainer forwardSDKCall:shoppableSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained MPForwardQueueParameters *params = nil;
+        [invocation getArgument:&params atIndex:4];
+        capturedLateParams = params;
+    });
+
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.15];
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    __block BOOL semaphoreSignaled = NO;
+    @try {
+        dispatch_async([MParticle messageQueue], ^{
+            dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPRoktForwardTimeout * NSEC_PER_SEC)));
+        });
+
+        XCTestExpectation *failureExp = [self expectationWithDescription:@"selectShoppableAds emits PlacementFailure on timeout"];
+        [self.rokt selectShoppableAds:@"shoppable-timeout"
+                           attributes:@{@"sandbox": @"true"}
+                               config:nil
+                              onEvent:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [failureExp fulfill];
+            }
+        }];
+        [self waitForExpectations:@[failureExp] timeout:kMPRoktForwardTimeout];
+        XCTAssertNil(capturedLateParams);
+
+        dispatch_semaphore_signal(release);
+        semaphoreSignaled = YES;
+        [self drainPendingAsyncWork];
+        XCTAssertNotNil(capturedLateParams);
+        XCTAssertFalse(MPForwardQueueParametersConsumeColdStartWait(capturedLateParams));
+    } @finally {
+        if (!semaphoreSignaled) {
+            dispatch_semaphore_signal(release);
+        }
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+    }
+}
+
+- (void)testClearSessionCancelsPendingColdStartWait {
+    [self mp_stubSharedInstanceWithOriginalConfig:@[] kitsInitialized:NO];
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    id trackerClassMock = OCMClassMock([MPAutoScreenTracker class]);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+    OCMStub(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded]));
+    OCMStub(ClassMethod([trackerClassMock resolveEarlyPlacementScreenViewIdWithStateMachine:[OCMArg any]
+                                                                         capturedGeneration:0
+                                                                                   deadline:0
+                                                                                 completion:[OCMArg any]])).ignoringNonObjectArgs();
+
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    __block NSInteger forwardCount = 0;
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        forwardCount += 1;
+    });
+    OCMStub([self.mockContainer forwardSDKCall:@selector(clearSession)
+                                         event:nil
+                                    parameters:nil
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]);
+
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.15];
+    @try {
+        XCTestExpectation *noFailureExp = [self expectationWithDescription:@"clearSession suppresses timeout PlacementFailure for deferred cold placement"];
+        noFailureExp.inverted = YES;
+        [self.rokt selectPlacements:@"cancelled-placement"
+                         attributes:@{@"sandbox": @"true"}
+                      embeddedViews:nil
+                             config:nil
+                            onEvent:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [noFailureExp fulfill];
+            }
+        }];
+        [self.rokt clearSession];
+
+        [self waitForExpectations:@[noFailureExp] timeout:kMPRoktNegativeTimeout];
+        [self drainPendingAsyncWork];
+        XCTAssertEqual(forwardCount, 0);
+    } @finally {
+        [trackerClassMock stopMocking];
+        [stateMachineMock stopMocking];
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+    }
+}
+
+- (void)testDeferredColdStartPlacementUsesCallTimeBudgetNotPostDeferBudget {
+    [self mp_stubSharedInstanceWithOriginalConfig:@[] kitsInitialized:NO];
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+
+    // Hold appearance deferral open without completing so the test proves the cold-start budget
+    // starts at call time instead of after deferral completes.
+    id trackerClassMock = OCMClassMock([MPAutoScreenTracker class]);
+    __block BOOL deferStarted = NO;
+    __block void (^heldDeferCompletion)(NSString * _Nullable) = nil;
+    OCMStub(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded]));
+    OCMStub(ClassMethod([trackerClassMock resolveEarlyPlacementScreenViewIdWithStateMachine:[OCMArg any]
+                                                                         capturedGeneration:0
+                                                                                   deadline:0
+                                                                                 completion:[OCMArg any]]))
+        .ignoringNonObjectArgs()
+        .andDo(^(NSInvocation *invocation) {
+            __unsafe_unretained void (^completion)(NSString * _Nullable) = nil;
+            [invocation getArgument:&completion atIndex:5];
+            heldDeferCompletion = [completion copy];
+            deferStarted = YES;
+        });
+
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    __block MPForwardQueueParameters *capturedLateParams = nil;
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained MPForwardQueueParameters *params = nil;
+        [invocation getArgument:&params atIndex:4];
+        capturedLateParams = params;
+    });
+
+    NSTimeInterval previousAppearTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
+    NSTimeInterval previousColdStartTimeout = [MPRokt coldStartTimeoutOverride];
+    MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = 1.5;
+    [MPRokt setColdStartTimeoutOverride:0.25];
+    @try {
+        XCTestExpectation *failureExp = [self expectationWithDescription:@"cold-start timeout fires while deferred for AutoLogPageView"];
+        CFTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+        __block CFTimeInterval failureTime = 0;
+        [self.rokt selectPlacements:@"deferred-slow-config"
+                         attributes:@{@"sandbox": @"true"}
+                      embeddedViews:nil
+                             config:nil
+                            onEvent:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                failureTime = NSProcessInfo.processInfo.systemUptime;
+                [failureExp fulfill];
+            }
+        }];
+        XCTAssertTrue(deferStarted, @"placement must have entered appearance deferral");
+        [self waitForExpectations:@[failureExp] timeout:1.0];
+        XCTAssertLessThan(failureTime - start, 1.0, @"cold-start timeout must fire before the appearance deferral completes");
+        XCTAssertNil(capturedLateParams);
+
+        // Even when appearance deferral later completes, the guard is already finished so the kit skips it.
+        if (heldDeferCompletion) {
+            heldDeferCompletion(@"late-screen-id");
+            heldDeferCompletion = nil;
+        }
+        [self drainPendingAsyncWork];
+        XCTAssertNotNil(capturedLateParams);
+        XCTAssertFalse(MPForwardQueueParametersConsumeColdStartWait(capturedLateParams));
+    } @finally {
+        heldDeferCompletion = nil;
+        [trackerClassMock stopMocking];
+        MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride = previousAppearTimeout;
+        [MPRokt setColdStartTimeoutOverride:previousColdStartTimeout];
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testGlobalEventsAndEmptyIdentifierSubscriberReceiveColdStartTimeout {
+    [self mp_stubSharedInstanceWithOriginalConfig:@[] kitsInitialized:NO];
+    OCMStub([self.mockContainer activeKitsRegistryWithoutWaiting]).andReturn(@[]);
+    OCMStub([self.mockContainer forwardSDKCall:@selector(events:onEvent:)
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]);
+    OCMStub([self.mockContainer forwardSDKCall:@selector(globalEvents:)
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]);
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    OCMStub([self.mockContainer forwardSDKCall:placementSelector
+                                         event:nil
+                                    parameters:[OCMArg any]
+                                   messageType:MPMessageTypeEvent
+                                      userInfo:nil]);
+
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.15];
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    __block BOOL semaphoreSignaled = NO;
+    @try {
+        dispatch_async([MParticle messageQueue], ^{
+            dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPRoktForwardTimeout * NSEC_PER_SEC)));
+        });
+
+        XCTestExpectation *emptyExp = [self expectationWithDescription:@"empty-identifier subscriber receives PlacementFailure"];
+        XCTestExpectation *globalExp = [self expectationWithDescription:@"globalEvents subscriber receives PlacementFailure"];
+        [self.rokt events:@"" onEvent:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [emptyExp fulfill];
+            }
+        }];
+        [self.rokt globalEvents:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [globalExp fulfill];
+            }
+        }];
+        [self.rokt selectPlacements:@""
+                         attributes:@{@"sandbox": @"true"}
+                      embeddedViews:nil
+                             config:nil
+                            onEvent:nil];
+
+        [self waitForExpectations:@[emptyExp, globalExp] timeout:kMPRoktForwardTimeout];
+        dispatch_semaphore_signal(release);
+        semaphoreSignaled = YES;
+        [self drainPendingAsyncWork];
+    } @finally {
+        if (!semaphoreSignaled) {
+            dispatch_semaphore_signal(release);
+        }
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
     }
 }
 

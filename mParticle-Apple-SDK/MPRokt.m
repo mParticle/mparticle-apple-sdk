@@ -6,6 +6,7 @@
 //
 
 #import "MPRokt.h"
+#import "MPRokt+MParticlePrivate.h"
 #import "MPAutoScreenTracker.h"
 #import "MPRoktSession.h"
 @import RoktContracts;
@@ -14,6 +15,7 @@
 #import "MPILogger.h"
 #import "MPExtensionProtocol.h"
 #import "Kits/MPKitContainer+MParticlePrivate.h"
+#import <objc/runtime.h>
 
 // The placement-attribute mapping and hashed-email identity constants that used to live here
 // moved into the kit alongside the logic that reads them, in MPRoktKitImplementation.swift. The
@@ -46,6 +48,49 @@ static NSInteger const kMPRoktKitCode = 181;
 // Main-queue turns a queued Rokt call waits for the kits replay before it is forwarded anyway, so a
 // replay count that never returns to zero delays Rokt calls rather than stopping them.
 static NSInteger const kMPRoktMaxReplayWaitTurns = 100;
+
+// Matches Android COLD_START_TIMEOUT_MS (3,000 ms) and the Rokt iOS SDK cold-start wait budget.
+static NSTimeInterval const kMPRoktColdStartTimeout = 3.0;
+static NSTimeInterval sColdStartTimeoutOverride = -1.0;
+static const void *kMPForwardQueueParametersColdStartWaitKey = &kMPForwardQueueParametersColdStartWaitKey;
+
+static void MPRoktRunOnMain(dispatch_block_t block) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
+@interface MPRoktColdStartWait : NSObject {
+@public
+    // Read and written only on the main queue (timer fire, kit invoke, clearSession cancel).
+    BOOL _finished;
+}
+@end
+
+@implementation MPRoktColdStartWait
+@end
+
+@interface MPRoktPendingCall : NSObject {
+@public
+    BOOL _ready;
+    BOOL _cancelled;
+    BOOL _isDeferredPlacement;
+    MPRoktColdStartWait *_coldStartWait;
+    dispatch_block_t _block;
+}
+@end
+
+@implementation MPRoktPendingCall
+@end
+
+static void MPForwardQueueParametersSetColdStartWait(id parameters, MPRoktColdStartWait *wait) {
+    if (!parameters || !wait) {
+        return;
+    }
+    objc_setAssociatedObject(parameters, kMPForwardQueueParametersColdStartWaitKey, wait, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 
 static BOOL MPRoktHasValidCallerScreenViewId(NSString * _Nullable callerScreenViewId) {
     if (callerScreenViewId == nil || callerScreenViewId.length > 4096) {
@@ -82,28 +127,96 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     return stateMachine.enableAutoLogPageView;
 }
 
-@interface MPRoktPendingCall : NSObject {
-@public
-    BOOL _ready;
-    BOOL _cancelled;
-    BOOL _isDeferredPlacement;
-    dispatch_block_t _block;
-}
-@end
-
-@implementation MPRoktPendingCall
-@end
-
 @interface MPRokt () {
     NSInteger _queuedRoktCallCount;
     NSMutableArray<dispatch_block_t> *_forwardsAwaitingReplay;
     NSMutableArray<MPRoktPendingCall *> *_pendingDeferredOrder;
     BOOL _drainingDeferredOrder;
     uint64_t _placementCancelSequence;
+    // Accessed only on the main queue.
+    NSMutableDictionary<NSString *, void (^)(RoktEvent * _Nonnull)> *_pendingColdStartEventHandlers;
+    NSMutableArray<void (^)(RoktEvent * _Nonnull)> *_pendingColdStartGlobalEventHandlers;
+    NSInteger _pendingColdStartWaitCount;
 }
 @end
 
+BOOL MPForwardQueueParametersConsumeColdStartWait(id _Nullable parameters) {
+    if (!parameters) {
+        return YES;
+    }
+    MPRoktColdStartWait *wait = objc_getAssociatedObject(parameters, kMPForwardQueueParametersColdStartWaitKey);
+    if (!wait) {
+        return YES;
+    }
+    if (wait->_finished) {
+        return NO;
+    }
+    wait->_finished = YES;
+    return YES;
+}
+
 @implementation MPRokt
+
++ (NSTimeInterval)coldStartTimeoutOverride {
+    return sColdStartTimeoutOverride;
+}
+
++ (void)setColdStartTimeoutOverride:(NSTimeInterval)override {
+    sColdStartTimeoutOverride = override;
+}
+
++ (NSTimeInterval)effectiveColdStartTimeout {
+    return sColdStartTimeoutOverride >= 0.0 ? sColdStartTimeoutOverride : kMPRoktColdStartTimeout;
+}
+
+- (MPRoktColdStartWait *)createColdStartWaitWithIdentifier:(NSString * _Nullable)identifier
+                                                   onEvent:(void (^ _Nullable)(RoktEvent * _Nonnull))onEvent {
+    NSTimeInterval timeout = [MPRokt effectiveColdStartTimeout];
+    NSString *handlerKey = identifier ?: @"";
+    MPRoktColdStartWait *wait = [[MPRoktColdStartWait alloc] init];
+
+    __weak MPRokt *weakSelf = self;
+    MPRoktRunOnMain(^{
+        __strong MPRokt *strongSelf = weakSelf;
+        if (!strongSelf || wait->_finished) {
+            return;
+        }
+        strongSelf->_pendingColdStartWaitCount += 1;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(),
+                       ^{
+            __strong MPRokt *innerSelf = weakSelf;
+            if (!wait->_finished) {
+                wait->_finished = YES;
+                MPILogWarning(@"Rokt Kit did not initialize within %.1fs; dropping placement '%@'.",
+                              timeout, handlerKey);
+                RoktPlacementFailure *failure = [[RoktPlacementFailure alloc] initWithIdentifier:handlerKey];
+                if (onEvent) {
+                    onEvent(failure);
+                }
+                if (innerSelf) {
+                    void (^eventHandler)(RoktEvent * _Nonnull) = innerSelf->_pendingColdStartEventHandlers[handlerKey];
+                    NSArray<void (^)(RoktEvent * _Nonnull)> *globalHandlers = [innerSelf->_pendingColdStartGlobalEventHandlers copy];
+                    if (eventHandler) {
+                        eventHandler(failure);
+                    }
+                    for (void (^globalHandler)(RoktEvent * _Nonnull) in globalHandlers) {
+                        globalHandler(failure);
+                    }
+                }
+            }
+            if (innerSelf) {
+                innerSelf->_pendingColdStartWaitCount -= 1;
+                if (innerSelf->_pendingColdStartWaitCount == 0 &&
+                    [MParticle sharedInstance].kitContainer_PRIVATE.kitsInitialized) {
+                    [innerSelf->_pendingColdStartEventHandlers removeAllObjects];
+                    [innerSelf->_pendingColdStartGlobalEventHandlers removeAllObjects];
+                }
+            }
+        });
+    });
+    return wait;
+}
 
 /// Forwards a Rokt call to the kit container straight away once kits are running, and otherwise
 /// through the message queue. Every Rokt call stays on the queued path while an earlier Rokt call
@@ -178,6 +291,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
 
 - (void)cancelDeferredPlacementsAndForward:(dispatch_block_t)forward {
     BOOL deferBehindPending;
+    NSMutableArray<MPRoktColdStartWait *> *cancelledWaits = nil;
     @synchronized (self) {
         _placementCancelSequence += 1;
         for (MPRoktPendingCall *entry in _pendingDeferredOrder) {
@@ -185,6 +299,13 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
                 entry->_cancelled = YES;
                 entry->_ready = YES;
                 entry->_block = nil;
+                if (entry->_coldStartWait) {
+                    if (!cancelledWaits) {
+                        cancelledWaits = [NSMutableArray array];
+                    }
+                    [cancelledWaits addObject:entry->_coldStartWait];
+                    entry->_coldStartWait = nil;
+                }
             }
         }
         deferBehindPending = _drainingDeferredOrder || _pendingDeferredOrder.count > 0;
@@ -197,6 +318,13 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
             entry->_block = [forward copy];
             [_pendingDeferredOrder addObject:entry];
         }
+    }
+    if (cancelledWaits.count > 0) {
+        MPRoktRunOnMain(^{
+            for (MPRoktColdStartWait *wait in cancelledWaits) {
+                wait->_finished = YES;
+            }
+        });
     }
     if (deferBehindPending) {
         [self drainPendingDeferredOrder];
@@ -215,6 +343,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
                           capturedUserId:capturedUserId
             capturedUserSwitchGeneration:MPRoktCurrentUserSwitchGeneration()
                  placementCancelSequence:capturedCancelSequence
+                           coldStartWait:nil
                              forwardBody:forwardBody];
 }
 
@@ -224,19 +353,46 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
           capturedUserSwitchGeneration:(uint64_t)capturedUserSwitchGeneration
                placementCancelSequence:(uint64_t)capturedCancelSequence
                            forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody {
+    [self deferPlacementWithStateMachine:stateMachine
+                      capturedGeneration:capturedGeneration
+                          capturedUserId:capturedUserId
+            capturedUserSwitchGeneration:capturedUserSwitchGeneration
+                 placementCancelSequence:capturedCancelSequence
+                           coldStartWait:nil
+                             forwardBody:forwardBody];
+}
+
+- (void)deferPlacementWithStateMachine:(id<MPStateMachineProtocol>)stateMachine
+                    capturedGeneration:(uint64_t)capturedGeneration
+                        capturedUserId:(NSNumber * _Nullable)capturedUserId
+          capturedUserSwitchGeneration:(uint64_t)capturedUserSwitchGeneration
+               placementCancelSequence:(uint64_t)capturedCancelSequence
+                         coldStartWait:(MPRoktColdStartWait * _Nullable)coldStartWait
+                           forwardBody:(void (^)(NSString * _Nullable resolvedScreenViewId))forwardBody {
     if (MPRoktShouldDeferForAutoLogPageView(stateMachine)) {
         [MPAutoScreenTracker installAppearanceHooksIfNeeded];
     }
     MPRoktPendingCall *entry = [[MPRoktPendingCall alloc] init];
     entry->_isDeferredPlacement = YES;
+    BOOL cancelledBeforeDefer = NO;
     @synchronized (self) {
         if (self->_placementCancelSequence != capturedCancelSequence) {
-            return;
+            cancelledBeforeDefer = YES;
+        } else {
+            entry->_coldStartWait = coldStartWait;
+            if (!self->_pendingDeferredOrder) {
+                self->_pendingDeferredOrder = [NSMutableArray array];
+            }
+            [self->_pendingDeferredOrder addObject:entry];
         }
-        if (!self->_pendingDeferredOrder) {
-            self->_pendingDeferredOrder = [NSMutableArray array];
+    }
+    if (cancelledBeforeDefer) {
+        if (coldStartWait) {
+            MPRoktRunOnMain(^{
+                coldStartWait->_finished = YES;
+            });
         }
-        [self->_pendingDeferredOrder addObject:entry];
+        return;
     }
 
     NSTimeInterval overrideTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
@@ -409,6 +565,13 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
     MPILogVerbose(@"MParticle.Rokt selectPlacements called with attributes: %@", attributesSnapshot);
 
+    void (^onEventCopy)(RoktEvent * _Nonnull) = [onEvent copy];
+    NSString *identifierCopy = [identifier copy];
+    BOOL kitsInitializedAtCall = [MParticle sharedInstance].kitContainer_PRIVATE.kitsInitialized;
+    MPRoktColdStartWait *coldStartWait = kitsInitializedAtCall
+        ? nil
+        : [self createColdStartWaitWithIdentifier:identifierCopy onEvent:onEventCopy];
+
     void (^dispatchPlacement)(NSString * _Nullable) = ^(NSString * _Nullable capturedScreenViewId) {
         id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
         if (liveStateMachine.optOut) {
@@ -424,11 +587,11 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
         NSString *effectiveScreenViewId = sameGeneration ? capturedScreenViewId : nil;
         NSDictionary<NSString *, NSString *> *effectiveAttributes = attributesSnapshot ?: @{};
         MPForwardQueueParameters *queueParameters = [[MPForwardQueueParameters alloc] init];
-        [queueParameters addParameter:identifier];
+        [queueParameters addParameter:identifierCopy];
         [queueParameters addParameter:effectiveAttributes];
         [queueParameters addParameter:embeddedViews];
         [queueParameters addParameter:config];
-        [queueParameters addParameter:onEvent];
+        [queueParameters addParameter:onEventCopy];
         [queueParameters addParameter:placementOptions];
         BOOL attachRouteKey = (sameGeneration && routeKeySnapshot.length > 0 && !MPRoktHasValidCallerScreenViewId(callerScreenViewId));
         if (effectiveScreenViewId != nil || attachRouteKey) {
@@ -441,12 +604,17 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
             MPForwardQueueParametersSetWrapperRouteKey(queueParameters, routeKeySnapshot);
         }
 
+        MPKitContainer_PRIVATE *liveContainer = [MParticle sharedInstance].kitContainer_PRIVATE;
+        if (coldStartWait) {
+            MPForwardQueueParametersSetColdStartWait(queueParameters, coldStartWait);
+        }
+
         SEL roktSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
-        [[MParticle sharedInstance].kitContainer_PRIVATE forwardSDKCall:roktSelector
-                                                                  event:nil
-                                                             parameters:queueParameters
-                                                            messageType:MPMessageTypeEvent
-                                                               userInfo:nil
+        [liveContainer forwardSDKCall:roktSelector
+                                event:nil
+                           parameters:queueParameters
+                          messageType:MPMessageTypeEvent
+                             userInfo:nil
         ];
     };
 
@@ -469,6 +637,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
                               capturedUserId:capturedUserId
                 capturedUserSwitchGeneration:capturedUserSwitchGeneration
                      placementCancelSequence:cancelSeq
+                               coldStartWait:coldStartWait
                                  forwardBody:dispatchPlacement];
         return;
     }
@@ -513,15 +682,37 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     [self logRoktApiDiagnostic:@"ROKT_EVENTS"];
     MPILogDebug(@"MPRokt events called - identifier: %@, onEvent: %@",
                 identifier, onEvent ? @"present" : @"nil");
+    void (^onEventCopy)(RoktEvent * _Nonnull) = [onEvent copy];
+    NSString *identifierCopy = [identifier copy];
+    NSString *handlerKey = identifierCopy ?: @"";
+    __weak MPRokt *weakSelf = self;
+    MPRoktRunOnMain(^{
+        __strong MPRokt *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (!onEventCopy) {
+            [strongSelf->_pendingColdStartEventHandlers removeObjectForKey:handlerKey];
+        } else if (![MParticle sharedInstance].kitContainer_PRIVATE.kitsInitialized ||
+                   strongSelf->_pendingColdStartWaitCount > 0) {
+            if (!strongSelf->_pendingColdStartEventHandlers) {
+                strongSelf->_pendingColdStartEventHandlers = [NSMutableDictionary dictionary];
+            }
+            strongSelf->_pendingColdStartEventHandlers[handlerKey] = onEventCopy;
+        } else {
+            [strongSelf->_pendingColdStartEventHandlers removeAllObjects];
+            [strongSelf->_pendingColdStartGlobalEventHandlers removeAllObjects];
+        }
+    });
     [self forwardRoktCall:^{
         MPForwardQueueParameters *queueParameters = [[MPForwardQueueParameters alloc] init];
-        [queueParameters addParameter:identifier];
-        [queueParameters addParameter:onEvent];
+        [queueParameters addParameter:identifierCopy];
+        [queueParameters addParameter:onEventCopy];
 
         SEL roktSelector = @selector(events:onEvent:);
         [[MParticle sharedInstance].kitContainer_PRIVATE forwardSDKCall:roktSelector
                                                                   event:nil
-                                                                 parameters:queueParameters
+                                                             parameters:queueParameters
                                                             messageType:MPMessageTypeEvent
                                                                userInfo:nil
         ];
@@ -534,9 +725,28 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
 ///   - onEvent: Callback block that receives RoktEvent objects when events occur
 - (void)globalEvents:(void (^ _Nonnull)(RoktEvent * _Nonnull))onEvent {
     [self logRoktApiDiagnostic:@"ROKT_GLOBAL_EVENTS"];
+    void (^onEventCopy)(RoktEvent * _Nonnull) = [onEvent copy];
+    __weak MPRokt *weakSelf = self;
+    MPRoktRunOnMain(^{
+        __strong MPRokt *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (onEventCopy && (![MParticle sharedInstance].kitContainer_PRIVATE.kitsInitialized ||
+                            strongSelf->_pendingColdStartWaitCount > 0)) {
+            if (!strongSelf->_pendingColdStartGlobalEventHandlers) {
+                strongSelf->_pendingColdStartGlobalEventHandlers = [NSMutableArray array];
+            }
+            [strongSelf->_pendingColdStartGlobalEventHandlers addObject:onEventCopy];
+        } else if ([MParticle sharedInstance].kitContainer_PRIVATE.kitsInitialized &&
+                   strongSelf->_pendingColdStartWaitCount == 0) {
+            [strongSelf->_pendingColdStartEventHandlers removeAllObjects];
+            [strongSelf->_pendingColdStartGlobalEventHandlers removeAllObjects];
+        }
+    });
     [self forwardRoktCall:^{
         MPForwardQueueParameters *queueParameters = [[MPForwardQueueParameters alloc] init];
-        [queueParameters addParameter:onEvent];
+        [queueParameters addParameter:onEventCopy];
 
         SEL roktSelector = @selector(globalEvents:);
         [[MParticle sharedInstance].kitContainer_PRIVATE forwardSDKCall:roktSelector
@@ -795,6 +1005,13 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
     MPILogVerbose(@"MParticle.Rokt selectShoppableAds called with attributes: %@", attributesSnapshot);
 
+    void (^onEventCopy)(RoktEvent * _Nonnull) = [onEvent copy];
+    NSString *identifierCopy = [identifier copy];
+    BOOL kitsInitializedAtCall = [MParticle sharedInstance].kitContainer_PRIVATE.kitsInitialized;
+    MPRoktColdStartWait *coldStartWait = kitsInitializedAtCall
+        ? nil
+        : [self createColdStartWaitWithIdentifier:identifierCopy onEvent:onEventCopy];
+
     void (^dispatchShoppable)(NSString * _Nullable) = ^(NSString * _Nullable capturedScreenViewId) {
         id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
         if (liveStateMachine.optOut) {
@@ -805,10 +1022,10 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
         NSString *effectiveScreenViewId = sameGeneration ? capturedScreenViewId : nil;
         NSDictionary<NSString *, NSString *> *effectiveAttributes = attributesSnapshot ?: @{};
         MPForwardQueueParameters *queueParameters = [[MPForwardQueueParameters alloc] init];
-        [queueParameters addParameter:identifier];
+        [queueParameters addParameter:identifierCopy];
         [queueParameters addParameter:effectiveAttributes];
         [queueParameters addParameter:config];
-        [queueParameters addParameter:onEvent];
+        [queueParameters addParameter:onEventCopy];
         if (effectiveScreenViewId != nil) {
             queueParameters.scopedScreenViewId = effectiveScreenViewId;
             queueParameters.scopedScreenViewIdGeneration = @(capturedGeneration);
@@ -816,12 +1033,17 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
             MPForwardQueueParametersSetScopedUserSwitchGeneration(queueParameters, capturedUserSwitchGeneration);
         }
 
+        MPKitContainer_PRIVATE *liveContainer = [MParticle sharedInstance].kitContainer_PRIVATE;
+        if (coldStartWait) {
+            MPForwardQueueParametersSetColdStartWait(queueParameters, coldStartWait);
+        }
+
         SEL roktSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
-        [[MParticle sharedInstance].kitContainer_PRIVATE forwardSDKCall:roktSelector
-                                                                  event:nil
-                                                             parameters:queueParameters
-                                                            messageType:MPMessageTypeEvent
-                                                               userInfo:nil
+        [liveContainer forwardSDKCall:roktSelector
+                                event:nil
+                           parameters:queueParameters
+                          messageType:MPMessageTypeEvent
+                             userInfo:nil
         ];
     };
 
@@ -843,6 +1065,7 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
                               capturedUserId:capturedUserId
                 capturedUserSwitchGeneration:capturedUserSwitchGeneration
                      placementCancelSequence:cancelSeq
+                               coldStartWait:coldStartWait
                                  forwardBody:dispatchShoppable];
         return;
     }

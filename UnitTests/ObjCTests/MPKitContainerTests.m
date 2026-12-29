@@ -1,5 +1,6 @@
 #import <XCTest/XCTest.h>
 #import <OCMock/OCMock.h>
+@import RoktContracts;
 #import <objc/runtime.h>
 #import <stdatomic.h>
 #import "mParticle.h"
@@ -27,6 +28,11 @@
 #import "MPKitProtocol.h"
 #import "MPKitTestClassSideloaded.h"
 #import "MPCCPAConsent.h"
+
+@interface MPRokt (MPKitContainerColdStartTests)
++ (NSTimeInterval)coldStartTimeoutOverride;
++ (void)setColdStartTimeoutOverride:(NSTimeInterval)override;
+@end
 #import "MPGDPRConsent.h"
 #import "MPUserDefaultsConnector.h"
 #import "MPAutoScreenTracker.h"
@@ -6990,6 +6996,142 @@ static atomic_bool gKitsInitializedBlockReturned;
           (unsigned long)iterations, syncMainAvgMs, offMainPrepareAvgMs, preparedMainAvgMs);
 
     XCTAssertGreaterThan(offMainPrepareAvgMs, 0.0);
+}
+
+- (void)testColdStartTimeoutSkipsKitReplayAndAllowsSecondOffer {
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+    [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+    // Drain the replay scheduled by configureKits before resetting kitsInitialized to NO.
+    XCTestExpectation *setupDrained = [self expectationWithDescription:@"configureKits replay drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [setupDrained fulfill];
+    });
+    [self waitForExpectations:@[setupDrained] timeout:5.0];
+    kitContainer.kitsInitialized = NO;
+
+    id mockInstance = OCMPartialMock([MParticle sharedInstance]);
+    [[[mockInstance stub] andReturn:kitContainer] kitContainer_PRIVATE];
+    [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+
+    __block NSInteger kitInvokedCount = 0;
+    __block XCTestExpectation *secondOfferExp = nil;
+    gOnScopedPlacementInvoked = ^{
+        kitInvokedCount += 1;
+        if (secondOfferExp) {
+            [secondOfferExp fulfill];
+        }
+    };
+
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.25];
+    MPRokt *rokt = [[MPRokt alloc] init];
+    @try {
+        XCTestExpectation *failureExp = [self expectationWithDescription:@"cold-start timeout fires for queued kit placement"];
+        __block NSInteger failureCount = 0;
+        [rokt selectPlacements:@"real-container-timeout"
+                    attributes:@{@"sandbox": @"true"}
+                 embeddedViews:nil
+                        config:nil
+                       onEvent:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                failureCount += 1;
+                [failureExp fulfill];
+            }
+        }];
+
+        XCTestExpectation *queuedExp = [self expectationWithDescription:@"placement enqueued into real kit forward queue"];
+        dispatch_async([MParticle messageQueue], ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [queuedExp fulfill];
+            });
+        });
+        [self waitForExpectations:@[queuedExp] timeout:5.0];
+        XCTAssertEqual(kitContainer.forwardQueue.count, (NSUInteger)1);
+
+        [self waitForExpectations:@[failureExp] timeout:5.0];
+        XCTAssertEqual(failureCount, 1);
+
+        // Late kits initialization replays the queue, but the timed-out placement must be skipped.
+        kitContainer.kitsInitialized = YES;
+        XCTestExpectation *replayedExp = [self expectationWithDescription:@"queued replay and kit dispatch drained"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [replayedExp fulfill];
+                });
+            });
+        });
+        [self waitForExpectations:@[replayedExp] timeout:5.0];
+        XCTAssertEqual(kitInvokedCount, 0, @"timed-out placement must not be invoked after kits initialize");
+
+        // Second offer after the failure must reach the kit normally.
+        secondOfferExp = [self expectationWithDescription:@"second offer delivered after timeout"];
+        [rokt selectPlacements:@"second-offer-after-failure"
+                    attributes:@{@"sandbox": @"true"}
+                 embeddedViews:nil
+                        config:nil
+                       onEvent:nil];
+        [self waitForExpectations:@[secondOfferExp] timeout:5.0];
+        XCTAssertEqual(kitInvokedCount, 1);
+        XCTAssertEqual(failureCount, 1, @"PlacementFailure must be emitted only once");
+    } @finally {
+        gOnScopedPlacementInvoked = nil;
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+        [mockInstance stopMocking];
+    }
+}
+
+- (void)testColdStartTimelyConfigSendsOfferWithoutFailure {
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+    [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @YES}}]];
+    XCTestExpectation *setupDrained = [self expectationWithDescription:@"configureKits replay drained"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [setupDrained fulfill];
+    });
+    [self waitForExpectations:@[setupDrained] timeout:5.0];
+    kitContainer.kitsInitialized = NO;
+
+    id mockInstance = OCMPartialMock([MParticle sharedInstance]);
+    [[[mockInstance stub] andReturn:kitContainer] kitContainer_PRIVATE];
+    [[[mockInstance stub] andReturn:mockInstance] sharedInstance];
+
+    XCTestExpectation *offerExp = [self expectationWithDescription:@"timely offer reaches kit"];
+    __block NSInteger kitInvokedCount = 0;
+    gOnScopedPlacementInvoked = ^{
+        kitInvokedCount += 1;
+        [offerExp fulfill];
+    };
+
+    NSTimeInterval previousOverride = [MPRokt coldStartTimeoutOverride];
+    [MPRokt setColdStartTimeoutOverride:0.8];
+    MPRokt *rokt = [[MPRokt alloc] init];
+    @try {
+        XCTestExpectation *noFailureExp = [self expectationWithDescription:@"timely offer emits no PlacementFailure"];
+        noFailureExp.inverted = YES;
+        [rokt selectPlacements:@"timely-offer"
+                    attributes:@{@"sandbox": @"true"}
+                 embeddedViews:nil
+                        config:nil
+                       onEvent:^(RoktEvent * _Nonnull event) {
+            if ([event isKindOfClass:[RoktPlacementFailure class]]) {
+                [noFailureExp fulfill];
+            }
+        }];
+
+        kitContainer.kitsInitialized = YES;
+        [self waitForExpectations:@[offerExp] timeout:5.0];
+        XCTAssertEqual(kitInvokedCount, 1);
+
+        [self waitForExpectations:@[noFailureExp] timeout:1.0];
+    } @finally {
+        gOnScopedPlacementInvoked = nil;
+        [MPRokt setColdStartTimeoutOverride:previousOverride];
+        [mockInstance stopMocking];
+    }
 }
 
 @end

@@ -2396,6 +2396,9 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
                     scopedScreenViewId = nil;
                 }
             }
+            if (isPlacementSelector && [kit respondsToSelector:effectiveSelector] && !MPForwardQueueParametersConsumeColdStartWait(parameters)) {
+                return;
+            }
             if (stateMachine != nil &&
                 [stateMachine respondsToSelector:@selector(withScopedPlacementScreenViewId:perform:)]) {
                 [stateMachine withScopedPlacementScreenViewId:scopedScreenViewId perform:^{
