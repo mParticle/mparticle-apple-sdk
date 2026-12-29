@@ -219,6 +219,11 @@ public class MPRoktLayout {
                     "attributes:\(attributes)"
             )
 
+        let sdkTriggered = Binding(
+            get: { sdkTriggered.wrappedValue && !MParticle.sharedInstance().optOut },
+            set: { sdkTriggered.wrappedValue = $0 }
+        )
+
         roktLayout = Self.makeRoktLayout(
             sdkTriggered,
             identifier,

@@ -1200,6 +1200,112 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
     XCTAssertTrue(forwarded, @"a placement must not wait behind the message queue once kits are running");
 }
 
+- (void)testSelectPlacementsSkipsForwardingWhenOptedOut {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] optOut];
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    OCMReject([self.mockContainer forwardSDKCall:placementSelector
+                                           event:[OCMArg any]
+                                      parameters:[OCMArg any]
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:[OCMArg any]]);
+
+    @try {
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true"}];
+        [self drainPendingAsyncWork];
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testSelectShoppableAdsSkipsForwardingWhenOptedOut {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] optOut];
+    SEL shoppableSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    OCMReject([self.mockContainer forwardSDKCall:shoppableSelector
+                                           event:[OCMArg any]
+                                      parameters:[OCMArg any]
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:[OCMArg any]]);
+
+    @try {
+        [self.rokt selectShoppableAds:@"shoppableView" attributes:@{@"sandbox": @"true"}];
+        [self drainPendingAsyncWork];
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testQueuedSelectPlacementsSkipsForwardingWhenOptedOutBeforeDispatch {
+    [self mp_stubRunningKitContainerWithLockFree:NO];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    __block BOOL isOptedOut = NO;
+    [[[stateMachineMock stub] andDo:^(NSInvocation *invocation) {
+        [invocation setReturnValue:&isOptedOut];
+    }] optOut];
+    SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+    OCMReject([self.mockContainer forwardSDKCall:placementSelector
+                                           event:[OCMArg any]
+                                      parameters:[OCMArg any]
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:[OCMArg any]]);
+
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    dispatch_async([MParticle messageQueue], ^{
+        dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    });
+
+    @try {
+        [self.rokt selectPlacements:@"RoktLayout" attributes:@{@"sandbox": @"true", @"screen_view_id": @"sv-caller"}];
+        isOptedOut = YES;
+        dispatch_semaphore_signal(gate);
+        [self drainPendingAsyncWork];
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        dispatch_semaphore_signal(gate);
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testQueuedSelectShoppableAdsSkipsForwardingWhenOptedOutBeforeDispatch {
+    [self mp_stubRunningKitContainerWithLockFree:NO];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    __block BOOL isOptedOut = NO;
+    [[[stateMachineMock stub] andDo:^(NSInvocation *invocation) {
+        [invocation setReturnValue:&isOptedOut];
+    }] optOut];
+    SEL shoppableSelector = @selector(selectShoppableAdsWithIdentifier:attributes:config:onEvent:filteredUser:);
+    OCMReject([self.mockContainer forwardSDKCall:shoppableSelector
+                                           event:[OCMArg any]
+                                      parameters:[OCMArg any]
+                                     messageType:MPMessageTypeEvent
+                                        userInfo:[OCMArg any]]);
+
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    dispatch_async([MParticle messageQueue], ^{
+        dispatch_semaphore_wait(gate, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    });
+
+    @try {
+        [self.rokt selectShoppableAds:@"shoppableView" attributes:@{@"sandbox": @"true", @"screen_view_id": @"sv-caller"}];
+        isOptedOut = YES;
+        dispatch_semaphore_signal(gate);
+        [self drainPendingAsyncWork];
+        OCMVerifyAll(self.mockContainer);
+    } @finally {
+        dispatch_semaphore_signal(gate);
+        [stateMachineMock stopMocking];
+    }
+}
+
 - (void)testSelectPlacementsFlagOffForwardsBeforeReturningWithActiveWindow {
     [self mp_stubRunningKitContainerWithLockFree:YES];
     MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;

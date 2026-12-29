@@ -192,6 +192,7 @@ completionHandler:(void (^)(NSArray<MPEvent *> *projectedEvents,
 @end
 
 static NSMutableArray<id> *gCapturedScopedScreenViewIds = nil;
+static NSMutableArray<NSString *> *gCapturedPlacementIdentifiers = nil;
 static dispatch_block_t gOnScopedPlacementInvoked = nil;
 
 @interface MPScopedPlacementTestKit : MPKitTestClass
@@ -209,6 +210,9 @@ static dispatch_block_t gOnScopedPlacementInvoked = nil;
                                                     options:(RoktPlacementOptions * _Nullable)options {
     NSString *scopedId = [[MParticle sharedInstance] mp_currentScopedPlacementScreenViewId];
     [gCapturedScopedScreenViewIds addObject:scopedId ?: [NSNull null]];
+    if (gCapturedPlacementIdentifiers) {
+        [gCapturedPlacementIdentifiers addObject:identifier ?: @""];
+    }
     if (gOnScopedPlacementInvoked) {
         gOnScopedPlacementInvoked();
     }
@@ -224,6 +228,22 @@ static dispatch_block_t gOnScopedPlacementInvoked = nil;
     if (gOnScopedPlacementInvoked) {
         gOnScopedPlacementInvoked();
     }
+    return [[MPKitExecStatus alloc] initWithSDKCode:[[self class] kitCode] returnCode:MPKitReturnCodeSuccess];
+}
+@end
+
+@interface MPOptOutReplayTestKit : MPKitTestClass
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *receivedOptOuts;
+@end
+@implementation MPOptOutReplayTestKit
++ (NSNumber *)kitCode {
+    return @123465;
+}
+- (nonnull MPKitExecStatus *)setOptOut:(BOOL)optOut {
+    if (!self.receivedOptOuts) {
+        self.receivedOptOuts = [NSMutableArray array];
+    }
+    [self.receivedOptOuts addObject:@(optOut)];
     return [[MPKitExecStatus alloc] initWithSDKCode:[[self class] kitCode] returnCode:MPKitReturnCodeSuccess];
 }
 @end
@@ -4455,6 +4475,120 @@ static atomic_bool gKitsInitializedBlockReturned;
 
     [self applyKitReplayTestConfiguration:@{kMPMessageTypeKey: @"ac", kMPRemoteConfigKitsKey: @[]} fromServer:YES];
     XCTAssertNil([kitContainer launchConfigurationForKitCode:@42]);
+}
+
+- (void)testOptOutConfigArrivalThenOptInRestartsKitsAndForwardsPlacement {
+    MParticle *instance = [MParticle sharedInstance];
+    MPStateMachine_PRIVATE *stateMachine = instance.stateMachine;
+    BOOL previousOptOut = stateMachine.optOut;
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"ScopedPlacementTest" className:@"MPScopedPlacementTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+
+    gCapturedScopedScreenViewIds = [NSMutableArray array];
+    gCapturedPlacementIdentifiers = [NSMutableArray array];
+
+    @try {
+        stateMachine.optOut = NO;
+        [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @"initial"}}]];
+        XCTAssertTrue([[kitContainer activeKitsRegistry] containsObject:registration]);
+
+        // Opt out and receive a new server kit config while opted out.
+        instance.optOut = YES;
+        [kitContainer configureKits:@[@{@"id": @123463, @"as": @{@"test": @"updated"}}]];
+        XCTAssertFalse([[kitContainer activeKitsRegistry] containsObject:registration]);
+        XCTAssertEqualObjects([kitContainer launchConfigurationForKitCode:@123463][@"as"][@"test"], @"updated");
+
+        // No offer request may be forwarded while opted out.
+        id containerMock = OCMPartialMock(kitContainer);
+        @try {
+            SEL placementSelector = @selector(selectPlacementsWithIdentifier:attributes:embeddedViews:config:onEvent:filteredUser:options:);
+            OCMReject([containerMock forwardSDKCall:placementSelector
+                                              event:[OCMArg any]
+                                         parameters:[OCMArg any]
+                                        messageType:MPMessageTypeEvent
+                                           userInfo:[OCMArg any]]);
+            [instance.rokt selectPlacements:@"while-opted-out" attributes:@{}];
+            [self waitForKitConfigurationOnMain];
+            OCMVerifyAll(containerMock);
+        } @finally {
+            [containerMock stopMocking];
+        }
+        XCTAssertEqualObjects(gCapturedPlacementIdentifiers, @[]);
+
+        // Opt back in and immediately request a placement without waiting for another config fetch.
+        XCTestExpectation *placementForwarded = [self expectationWithDescription:@"post opt-in placement reaches restarted kit"];
+        gOnScopedPlacementInvoked = ^{
+            [placementForwarded fulfill];
+        };
+        instance.optOut = NO;
+        [instance.rokt selectPlacements:@"after-opt-in" attributes:@{}];
+
+        [self waitForExpectations:@[placementForwarded] timeout:5.0];
+        [self waitForKitConfigurationOnMain];
+
+        XCTAssertTrue([[kitContainer activeKitsRegistry] containsObject:registration]);
+        MPKitTestClass *restartedKit = (MPKitTestClass *)registration.wrapperInstance;
+        XCTAssertEqualObjects(restartedKit.configuration[@"test"], @"updated");
+        XCTAssertEqualObjects([kitContainer launchConfigurationForKitCode:@123463][@"as"][@"test"], @"updated");
+        XCTAssertEqualObjects(gCapturedPlacementIdentifiers, (@[@"after-opt-in"]));
+    } @finally {
+        gOnScopedPlacementInvoked = nil;
+        gCapturedPlacementIdentifiers = nil;
+        gCapturedScopedScreenViewIds = nil;
+        stateMachine.optOut = previousOptOut;
+        [self waitForKitConfigurationOnMain];
+    }
+}
+
+- (void)testQueuedOptInIsDroppedWhenUserOptsOutBeforeReplay {
+    MParticle *instance = [MParticle sharedInstance];
+    MPStateMachine_PRIVATE *stateMachine = instance.stateMachine;
+    BOOL previousOptOut = stateMachine.optOut;
+    MPKitRegister *registration = [[MPKitRegister alloc] initWithName:@"OptOutReplayTest" className:@"MPOptOutReplayTestKit"];
+    self.consentTestRegister = registration;
+    [MPKitContainer_PRIVATE registerKit:registration];
+
+    @try {
+        stateMachine.optOut = NO;
+        [kitContainer configureKits:@[@{@"id": @123465, @"as": @{@"test": @"initial"}}]];
+        XCTAssertTrue([[kitContainer activeKitsRegistry] containsObject:registration]);
+
+        MPOptOutReplayTestKit *kit = (MPOptOutReplayTestKit *)registration.wrapperInstance;
+        XCTAssertNotNil(kit);
+
+        stateMachine.optOut = YES;
+        kitContainer.kitsInitialized = NO;
+
+        MPForwardQueueParameters *optInParameters = [[MPForwardQueueParameters alloc] init];
+        [optInParameters addParameter:@(NO)];
+        [kitContainer forwardSDKCall:@selector(setOptOut:)
+                               event:nil
+                          parameters:optInParameters
+                         messageType:MPMessageTypeOptOut
+                            userInfo:@{@"state": @(NO)}];
+
+        MPForwardQueueParameters *optOutParameters = [[MPForwardQueueParameters alloc] init];
+        [optOutParameters addParameter:@(YES)];
+        [kitContainer forwardSDKCall:@selector(setOptOut:)
+                               event:nil
+                          parameters:optOutParameters
+                         messageType:MPMessageTypeOptOut
+                            userInfo:@{@"state": @(YES)}];
+
+        XCTAssertEqual(kitContainer.forwardQueue.count, (NSUInteger)2);
+
+        // Drain three main-queue hops: replayQueuedItems, item dispatch, and attemptToLogEventToKit.
+        kitContainer.kitsInitialized = YES;
+        [self waitForKitConfigurationOnMain];
+        [self waitForKitConfigurationOnMain];
+        [self waitForKitConfigurationOnMain];
+
+        XCTAssertEqualObjects(kit.receivedOptOuts, (@[@(YES)]));
+    } @finally {
+        stateMachine.optOut = previousOptOut;
+        [self waitForKitConfigurationOnMain];
+    }
 }
 
 - (void)testCachedServerConfigurationCannotAddressASideloadedKit {

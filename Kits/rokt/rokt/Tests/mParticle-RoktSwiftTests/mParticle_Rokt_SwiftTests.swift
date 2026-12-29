@@ -3189,6 +3189,175 @@ struct mParticle_Rokt_SwiftTests {
     }
 
     @MainActor @available(iOS 15, *)
+    @Test func optedOutLayoutSkipsPreparationAndCompletesWithNil() async throws {
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 123, email: nil))
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        let originalOptOut = MParticle.sharedInstance().optOut
+        defer {
+            MParticle.sharedInstance().optOut = originalOptOut
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        func prepare(_ preparer: (@escaping ([String: String]?) -> Void) -> Void) async -> [String: String]? {
+            await withCheckedContinuation { continuation in
+                preparer { continuation.resume(returning: $0) }
+            }
+        }
+
+        let layout = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "opted_out_layout",
+            attributes: ["email": "ada@example.com"]
+        )
+        _ = layout
+        let preparer = try #require(capturedPreparer)
+
+        MParticle.sharedInstance().optOut = true
+        #expect(await prepare(preparer) == nil)
+        #expect(identity.identifyCount == 0)
+
+        MParticle.sharedInstance().optOut = false
+        #expect(await prepare(preparer) != nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func layoutOptedOutDuringAttributePreparationCompletesWithNil() async throws {
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 123, email: "ada@example.com"))
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        let originalOptOut = MParticle.sharedInstance().optOut
+        defer {
+            MParticle.sharedInstance().optOut = originalOptOut
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.afterPendingAttributeWrites = nil
+            implementation.filterUserAttributes = nil
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        var pendingBarriers: [() -> Void] = []
+        implementation.filterUserAttributes = nil
+        implementation.afterPendingAttributeWrites = { completion in
+            pendingBarriers.append(completion)
+        }
+
+        let layout = MPRoktLayout(
+            sdkTriggered: .constant(true),
+            identifier: "opt_out_mid_prepare_layout",
+            attributes: ["cartvalue": "10"]
+        )
+        _ = layout
+        let preparer = try #require(capturedPreparer)
+
+        MParticle.sharedInstance().optOut = false
+        var prepared: [String: String]? = ["sentinel": "1"]
+        var completed = false
+        preparer { attributes in
+            prepared = attributes
+            completed = true
+        }
+        let finish = try #require(pendingBarriers.first)
+        MParticle.sharedInstance().optOut = true
+        finish()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(completed)
+        #expect(prepared == nil)
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func preparedLayoutOptedOutBeforeRetriggerDisablesTriggeredBinding() async throws {
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 123, email: "ada@example.com"))
+        let owner = MPKitRokt()
+        let kitAPI = LayoutProfileKitAPI(user: LayoutProfileUser(stored: [:]))
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        let originalOptOut = MParticle.sharedInstance().optOut
+        defer {
+            MParticle.sharedInstance().optOut = originalOptOut
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+
+        var capturedSdkTriggered: Binding<Bool>?
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedSdkTriggered = sdkTriggered
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+        func prepare(_ preparer: (@escaping ([String: String]?) -> Void) -> Void) async -> [String: String]? {
+            await withCheckedContinuation { continuation in
+                preparer { continuation.resume(returning: $0) }
+            }
+        }
+
+        var isTriggered = true
+        let layout = MPRoktLayout(
+            sdkTriggered: Binding(get: { isTriggered }, set: { isTriggered = $0 }),
+            identifier: "prepared_then_opted_out_layout",
+            attributes: ["cartvalue": "10"]
+        )
+        _ = layout
+        let sdkTriggered = try #require(capturedSdkTriggered)
+        let preparer = try #require(capturedPreparer)
+
+        MParticle.sharedInstance().optOut = false
+        #expect(sdkTriggered.wrappedValue)
+        #expect(await prepare(preparer) != nil)
+
+        MParticle.sharedInstance().optOut = true
+        #expect(!sdkTriggered.wrappedValue)
+        isTriggered = false
+        isTriggered = true
+        #expect(!sdkTriggered.wrappedValue)
+        #expect(await prepare(preparer) == nil)
+
+        sdkTriggered.wrappedValue = false
+        #expect(!isTriggered)
+        sdkTriggered.wrappedValue = true
+        #expect(isTriggered)
+        #expect(!sdkTriggered.wrappedValue)
+
+        MParticle.sharedInstance().optOut = false
+        #expect(sdkTriggered.wrappedValue)
+    }
+
+    @MainActor @available(iOS 15, *)
     @Test func retainedLayoutCreatedBeforeTheKitIsActiveBindsToItsFirstPreparedUser() async throws {
         let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(userID: 456, email: "ada@example.com"))
         let owner = MPKitRokt()

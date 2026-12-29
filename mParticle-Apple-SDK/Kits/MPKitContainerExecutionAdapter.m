@@ -939,6 +939,17 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
                 
             case MPQueueItemTypeGeneralPurpose: {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (forwardQueueItem.messageType == MPMessageTypeOptOut &&
+                        [forwardQueueItem.queueParameters isKindOfClass:[MPForwardQueueParameters class]]) {
+                        MPForwardQueueParameters *queueParameters = (MPForwardQueueParameters *)forwardQueueItem.queueParameters;
+                        id queuedOptOut = queueParameters.count > 0 ? queueParameters[0] : nil;
+                        if ([queuedOptOut isKindOfClass:[NSNumber class]] &&
+                            ![queuedOptOut boolValue] &&
+                            [MParticle sharedInstance].stateMachine.optOut) {
+                            [self markForwardReplayed];
+                            return;
+                        }
+                    }
                     [self forwardSDKCall:forwardQueueItem.selector event:nil parameters:forwardQueueItem.queueParameters messageType:forwardQueueItem.messageType userInfo:nil];
                     [self markForwardReplayed];
                 });
@@ -1866,12 +1877,13 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
     MPILogDebug(@"configureKits - received %lu kit configuration(s) from server", (unsigned long)kitConfigurations.count);
     
     if (stateMachine.optOut) {
-        // Opt-out alone is temporary, but a server clear must survive it.
-        if (kitConfigurations.count == 0) {
-            dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_FOREVER);
-            self.originalConfig = @[];
-            dispatch_semaphore_signal(kitsSemaphore);
-        }
+        // Opt-out alone is temporary: keep the latest configuration, so opting in can start the kits again.
+        NSPredicate *isDictionary = [NSPredicate predicateWithBlock:^BOOL(id row, NSDictionary *bindings) {
+            return [row isKindOfClass:[NSDictionary class]];
+        }];
+        dispatch_semaphore_wait(kitsSemaphore, DISPATCH_TIME_FOREVER);
+        self.originalConfig = [kitConfigurations filteredArrayUsingPredicate:isDictionary];
+        dispatch_semaphore_signal(kitsSemaphore);
         MPILogDebug(@"configureKits - opted out, flushing kits");
         [self flushSerializedKits];
         self.kitsInitialized = YES;

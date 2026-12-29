@@ -378,6 +378,12 @@ MPLog* logger;
     _optOut = optOut;
     self.stateMachine.optOut = optOut;
     [[MPAutoScreenTracker shared] notifyAutoScreenActiveStateDidChange];
+
+    if (!optOut && self.kitContainer_PRIVATE.originalConfig != nil) {
+        // A configuration that arrives while opted out removes the kits. Start them again, and hold calls until then.
+        self.kitContainer_PRIVATE.kitsInitialized = NO;
+        [self.kitContainer_PRIVATE reconfigureKits];
+    }
     
     // Forwarding calls to kits
     MPForwardQueueParameters *optOutParameters = [[MPForwardQueueParameters alloc] init];

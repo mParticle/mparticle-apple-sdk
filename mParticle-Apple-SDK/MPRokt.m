@@ -400,18 +400,26 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     id rawCallerScreenViewId = attributesSnapshot[@"screen_view_id"];
     NSString *callerScreenViewId = [rawCallerScreenViewId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerScreenViewId copy] : nil;
     id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
+    if (stateMachine.optOut) {
+        MPILogDebug(@"MPRokt selectPlacements skipped - user is opted out");
+        return;
+    }
     uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
     uint64_t capturedUserSwitchGeneration = MPRoktCurrentUserSwitchGeneration();
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
     MPILogVerbose(@"MParticle.Rokt selectPlacements called with attributes: %@", attributesSnapshot);
 
     void (^dispatchPlacement)(NSString * _Nullable) = ^(NSString * _Nullable capturedScreenViewId) {
+        id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
+        if (liveStateMachine.optOut) {
+            MPILogDebug(@"MPRokt selectPlacements skipped - user is opted out");
+            return;
+        }
         // Like the Android SDK, a placement does not wait for an identity request, so it can go out
         // for the user from before that request.
         if ([MPIdentityApi hasRequestInFlight]) {
             MPILogWarning(@"MParticle.Rokt selectPlacements ran while an identity request was in flight; the placement uses the current user, which may not reflect that request yet.");
         }
-        id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
         BOOL sameGeneration = (liveStateMachine == stateMachine && [liveStateMachine screenViewIdGeneration] == capturedGeneration);
         NSString *effectiveScreenViewId = sameGeneration ? capturedScreenViewId : nil;
         NSDictionary<NSString *, NSString *> *effectiveAttributes = attributesSnapshot ?: @{};
@@ -778,6 +786,10 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
     id rawCallerScreenViewId = attributesSnapshot[@"screen_view_id"];
     NSString *callerScreenViewId = [rawCallerScreenViewId isKindOfClass:[NSString class]] ? [(NSString *)rawCallerScreenViewId copy] : nil;
     id<MPStateMachineProtocol> stateMachine = [MParticle sharedInstance].stateMachine;
+    if (stateMachine.optOut) {
+        MPILogDebug(@"MPRokt selectShoppableAds skipped - user is opted out");
+        return;
+    }
     uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
     uint64_t capturedUserSwitchGeneration = MPRoktCurrentUserSwitchGeneration();
     NSNumber *capturedUserId = [[[MParticle sharedInstance] identity] currentUser].userId;
@@ -785,6 +797,10 @@ static BOOL MPRoktShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> state
 
     void (^dispatchShoppable)(NSString * _Nullable) = ^(NSString * _Nullable capturedScreenViewId) {
         id<MPStateMachineProtocol> liveStateMachine = [MParticle sharedInstance].stateMachine;
+        if (liveStateMachine.optOut) {
+            MPILogDebug(@"MPRokt selectShoppableAds skipped - user is opted out");
+            return;
+        }
         BOOL sameGeneration = (liveStateMachine == stateMachine && [liveStateMachine screenViewIdGeneration] == capturedGeneration);
         NSString *effectiveScreenViewId = sameGeneration ? capturedScreenViewId : nil;
         NSDictionary<NSString *, NSString *> *effectiveAttributes = attributesSnapshot ?: @{};
