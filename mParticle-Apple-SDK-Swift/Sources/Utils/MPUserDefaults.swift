@@ -32,6 +32,67 @@ public protocol MPUserDefaultsProtocol {
 
 @objc public class MPUserDefaults: NSObject, MPUserDefaultsProtocol {
     private let connector: MPUserDefaultsConnectorProtocol
+    private let configGenerationLock = NSLock()
+    private var configurationGenerationValue: UInt64 = 0
+    private var initialConfigRequestTokenValue: UInt64 = 0
+    private var activeInitialConfigRequestToken: UInt64 = 0
+
+    @objc public var configurationGeneration: UInt64 {
+        configGenerationLock.lock()
+        defer { configGenerationLock.unlock() }
+        return configurationGenerationValue
+    }
+
+    @objc public func advanceConfigurationGeneration() {
+        configGenerationLock.lock()
+        configurationGenerationValue &+= 1
+        configGenerationLock.unlock()
+    }
+
+    func beginInitialConfigRequest() -> UInt64 {
+        configGenerationLock.lock()
+        initialConfigRequestTokenValue &+= 1
+        if initialConfigRequestTokenValue == 0 {
+            initialConfigRequestTokenValue = 1
+        }
+        let token = initialConfigRequestTokenValue
+        activeInitialConfigRequestToken = token
+        configGenerationLock.unlock()
+        return token
+    }
+
+    func endInitialConfigRequest(token: UInt64) -> Bool {
+        configGenerationLock.lock()
+        defer { configGenerationLock.unlock() }
+        guard activeInitialConfigRequestToken == token else {
+            return false
+        }
+        activeInitialConfigRequestToken = 0
+        return true
+    }
+
+    @objc public var isInitialConfigRequestInFlight: Bool {
+        get {
+            configGenerationLock.lock()
+            defer { configGenerationLock.unlock() }
+            return activeInitialConfigRequestToken != 0
+        }
+        set {
+            configGenerationLock.lock()
+            if newValue {
+                if activeInitialConfigRequestToken == 0 {
+                    initialConfigRequestTokenValue &+= 1
+                    if initialConfigRequestTokenValue == 0 {
+                        initialConfigRequestTokenValue = 1
+                    }
+                    activeInitialConfigRequestToken = initialConfigRequestTokenValue
+                }
+            } else {
+                activeInitialConfigRequestToken = 0
+            }
+            configGenerationLock.unlock()
+        }
+    }
 
     @objc public init(connector: MPUserDefaultsConnectorProtocol) {
         self.connector = connector
@@ -233,6 +294,12 @@ public protocol MPUserDefaultsProtocol {
         return swiftDict
     }
 
+    /// Returns whether a raw configuration entry is stored without running migrations or unarchiving.
+    @objc public func hasCachedConfiguration() -> Bool {
+        guard let userID = connector.userId() else { return false }
+        return mpObject(forKey: kMResponseConfigurationKey, userId: userID) != nil
+    }
+
     /// Reads the persisted `AutoLogPageView` flag without running migrations or writes.
     /// Returns `nil` when no cached configuration can be read.
     @objc public func cachedAutoLogPageViewFlag() -> NSNumber? {
@@ -370,6 +437,7 @@ public protocol MPUserDefaultsProtocol {
     }
 
     @objc public func deleteConfiguration() {
+        advanceConfigurationGeneration()
         removeMPObject(forKey: kMResponseConfigurationKey)
         removeMPObject(forKey: Miscellaneous.kMPHTTPETagHeaderKey)
         removeMPObject(forKey: Miscellaneous.kMPConfigProvisionedTimestampKey)
@@ -381,6 +449,7 @@ public protocol MPUserDefaultsProtocol {
     }
 
     @objc public func resetDefaults() {
+        advanceConfigurationGeneration()
         // Reset upload settings through their app-local path, not the merged defaults search list.
         removeLastUploadSettings()
 

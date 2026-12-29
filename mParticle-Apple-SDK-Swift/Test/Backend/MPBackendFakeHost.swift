@@ -297,6 +297,7 @@ final class MPBackendMemoryUserDefaults: MPUserDefaults {
     override func synchronize() {}
 
     override func resetDefaults() {
+        advanceConfigurationGeneration()
         values.removeAll()
     }
 }

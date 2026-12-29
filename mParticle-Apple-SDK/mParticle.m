@@ -91,6 +91,7 @@ static NSString *const kMPStateKey = @"state";
 @property (nonatomic, strong, nonnull) MParticleOptions *options;
 @property (nonatomic, strong, nullable) MPKitActivity *kitActivity;
 @property (nonatomic, strong, nullable) NSArray<NSDictionary *> *deferredKitConfiguration_PRIVATE;
+@property (atomic) BOOL startupIdentifyCompleted;
 @property (nonatomic) BOOL initialized;
 @property (nonatomic, strong, nonnull) NSMutableArray *kitsInitializedBlocks;
 @property (nonatomic, readwrite, nullable) MPNetworkOptions *networkOptions;
@@ -479,14 +480,7 @@ MPLog* logger;
     _sharedInstance = instance;
 }
 
-- (void)identifyNoDispatchCallback:(MPIdentityApiResult * _Nullable)apiResult
-                             error:(NSError * _Nullable)error
-                           options:(MParticleOptions * _Nonnull)options {
-    if (error) {
-        NSString* message = [NSString stringWithFormat: @"Identify request failed with error: %@", error];
-        [logger error:message];
-    }
-    
+- (void)processDeferredKitConfigurationIfNeeded {
     NSArray<NSDictionary *> *deferredKitConfiguration = self.deferredKitConfiguration_PRIVATE;
     
     if (deferredKitConfiguration != nil && [deferredKitConfiguration isKindOfClass:[NSArray class]]) {
@@ -503,11 +497,25 @@ MPLog* logger;
             } else {
                 [self.kitContainer configureKits:deferredKitConfiguration];
             }
-            self.deferredKitConfiguration_PRIVATE = nil;
+            if (self.deferredKitConfiguration_PRIVATE == deferredKitConfiguration) {
+                self.deferredKitConfiguration_PRIVATE = nil;
+            }
         }];
     } else {
         MPILogDebug(@"No deferred kit configuration to process");
     }
+}
+
+- (void)identifyNoDispatchCallback:(MPIdentityApiResult * _Nullable)apiResult
+                             error:(NSError * _Nullable)error
+                           options:(MParticleOptions * _Nonnull)options {
+    if (error) {
+        NSString* message = [NSString stringWithFormat: @"Identify request failed with error: %@", error];
+        [logger error:message];
+    }
+
+    self.startupIdentifyCompleted = YES;
+    [self processDeferredKitConfigurationIfNeeded];
     
     if (options.onIdentifyComplete) {
         MPILogDebug(@"Invoking onIdentifyComplete callback - result: %@, error: %@",
@@ -718,6 +726,7 @@ MPLog* logger;
 
 - (void)resetForSwitchingWorkspaces:(void (^)(void))completion {
     self.isRetiring = YES;
+    [[MPUserDefaults cached] advanceConfigurationGeneration];
     [self.stateMachine clearScreenViewIds];
     [[MPAutoScreenTracker shared] resetWorkspaceState];
     [executor executeOnMessage:^{
@@ -754,6 +763,7 @@ MPLog* logger;
 }
 
 - (void)switchWorkspaceWithOptions:(MParticleOptions *)options {
+    [[MPUserDefaults cached] advanceConfigurationGeneration];
     [self.rokt logRoktApiDiagnostic:@"SWITCH_WORKSPACE"];
     void (^finishReset)(void) = ^void(void) {
         // Reset SDK (config, database--except uploads, user defaults, kits, etc)
@@ -846,6 +856,7 @@ MPLog* logger;
 
 - (void)reset:(void (^)(void))completion {
     self.isRetiring = YES;
+    [[MPUserDefaults cached] advanceConfigurationGeneration];
     [self.rokt logRoktApiDiagnostic:@"RESET"];
     [[MPAutoScreenTracker shared] resetWorkspaceState];
     [executor executeOnMessage:^{
@@ -871,6 +882,7 @@ MPLog* logger;
 
 - (void)reset {
     self.isRetiring = YES;
+    [[MPUserDefaults cached] advanceConfigurationGeneration];
     [self.rokt logRoktApiDiagnostic:@"RESET"];
     [[MPAutoScreenTracker shared] resetWorkspaceState];
     [executor executeOnMessageSync:^{
@@ -892,12 +904,23 @@ MPLog* logger;
         NSString *message = [NSString stringWithFormat:@"Began timed event: %@", event];
         [logger debug:message];
         
-        MPEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForEvent:event] : event;
+        MPDataPlanFilter *filter = self.dataPlanFilter;
+        BOOL dataPlanFiltered = (filter != nil);
+        MPEvent *kitEvent = dataPlanFiltered ? [filter transformEventForEvent:event] : event;
         if (kitEvent) {
             // Forwarding calls to kits
             [executor executeOnMain: ^{
+                MPEvent *eventToForward = kitEvent;
+                if (!dataPlanFiltered && self.dataPlanFilter != nil) {
+                    eventToForward = [self.dataPlanFilter transformEventForEvent:kitEvent];
+                    if (!eventToForward) {
+                        NSString *message = [NSString stringWithFormat:@"Blocked timed event begin from kits: %@", kitEvent];
+                        [logger debug:message];
+                        return;
+                    }
+                }
                 [self.kitContainer forwardSDKCall:@selector(beginTimedEvent:)
-                                            event:kitEvent
+                                            event:eventToForward
                                        parameters:nil
                                       messageType:MPMessageTypeEvent
                                          userInfo:nil
@@ -920,19 +943,30 @@ MPLog* logger;
 
 - (void)logEventCallback:(MPEvent *)event execStatus:(MPExecStatus)execStatus {
     if (execStatus == MPExecStatusSuccess) {
-        MPEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForEvent:event] : event;
+        MPDataPlanFilter *filter = self.dataPlanFilter;
+        BOOL dataPlanFiltered = (filter != nil);
+        MPEvent *kitEvent = dataPlanFiltered ? [filter transformEventForEvent:event] : event;
         if (kitEvent) {
             [executor executeOnMain: ^{
+                MPEvent *eventToForward = kitEvent;
+                if (!dataPlanFiltered && self.dataPlanFilter != nil) {
+                    eventToForward = [self.dataPlanFilter transformEventForEvent:kitEvent];
+                    if (!eventToForward) {
+                        NSString *message = [NSString stringWithFormat:@"Blocked timed event end from kits: %@", kitEvent];
+                        [logger debug:message];
+                        return;
+                    }
+                }
                 // Forwarding calls to kits
                 [self.kitContainer forwardSDKCall:@selector(endTimedEvent:)
-                                            event:kitEvent
+                                            event:eventToForward
                                        parameters:nil
                                       messageType:MPMessageTypeEvent
                                          userInfo:nil
                 ];
                 
                 [self.kitContainer forwardSDKCall:@selector(logEvent:)
-                                            event:kitEvent
+                                            event:eventToForward
                                        parameters:nil
                                       messageType:MPMessageTypeEvent
                                          userInfo:nil
@@ -975,14 +1009,25 @@ MPLog* logger;
             [self.backendController logBaseEvent:event
                                completionHandler:^(MPBaseEvent *event, MPExecStatus execStatus) {
                                }];
-            MPBaseEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForBaseEvent:event] : event;
+            MPDataPlanFilter *filter = self.dataPlanFilter;
+            BOOL dataPlanFiltered = (filter != nil);
+            MPBaseEvent *kitEvent = dataPlanFiltered ? [filter transformEventForBaseEvent:event] : event;
             if (kitEvent) {
                 // Forwarding calls to kits
                 [executor executeOnMain: ^{
+                    MPBaseEvent *eventToForward = kitEvent;
+                    if (!dataPlanFiltered && self.dataPlanFilter != nil) {
+                        eventToForward = [self.dataPlanFilter transformEventForBaseEvent:kitEvent];
+                        if (!eventToForward) {
+                            NSString *message = [NSString stringWithFormat:@"Blocked base event from kits: %@", kitEvent];
+                            [logger debug:message];
+                            return;
+                        }
+                    }
                     [self.kitContainer forwardSDKCall:@selector(logBaseEvent:)
-                                                event:kitEvent
+                                                event:eventToForward
                                            parameters:nil
-                                          messageType:kitEvent.messageType
+                                          messageType:eventToForward.messageType
                                              userInfo:nil
                     ];
                 }];
@@ -1006,12 +1051,23 @@ MPLog* logger;
         [self.backendController logEvent:event
                        completionHandler:^(MPEvent *event, MPExecStatus execStatus) {
                        }];
-        MPEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForEvent:event] : event;
+        MPDataPlanFilter *filter = self.dataPlanFilter;
+        BOOL dataPlanFiltered = (filter != nil);
+        MPEvent *kitEvent = dataPlanFiltered ? [filter transformEventForEvent:event] : event;
         if (kitEvent) {
             // Forwarding calls to kits
             [executor executeOnMain: ^{
+                MPEvent *eventToForward = kitEvent;
+                if (!dataPlanFiltered && self.dataPlanFilter != nil) {
+                    eventToForward = [self.dataPlanFilter transformEventForEvent:kitEvent];
+                    if (!eventToForward) {
+                        NSString *message = [NSString stringWithFormat:@"Blocked custom event from kits: %@", kitEvent];
+                        [logger debug:message];
+                        return;
+                    }
+                }
                 [self.kitContainer forwardSDKCall:@selector(logEvent:)
-                                            event:kitEvent
+                                            event:eventToForward
                                        parameters:nil
                                       messageType:MPMessageTypeEvent
                                          userInfo:nil
@@ -1104,12 +1160,26 @@ typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
             : [NSString stringWithFormat:@"Logged screen event: %@", event];
         [logger debug:message];
 
-        MPEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForScreenEvent:event] : event;
+        MPDataPlanFilter *filter = self.dataPlanFilter;
+        BOOL dataPlanFiltered = (filter != nil);
+        MPEvent *kitEvent = dataPlanFiltered ? [filter transformEventForScreenEvent:event] : event;
         if (kitEvent) {
             [executor executeOnMain: ^{
+                MPEvent *eventToForward = kitEvent;
+                if (!dataPlanFiltered && self.dataPlanFilter != nil) {
+                    eventToForward = [self.dataPlanFilter transformEventForScreenEvent:kitEvent];
+                    if (!eventToForward) {
+                        NSString *blockedMessage = isWrapperOrigin
+                            ? [NSString stringWithFormat:@"Blocked wrapper screen event from kits (status: %lu, attrCount: %lu)",
+                               (unsigned long)execStatus, (unsigned long)kitEvent.customAttributes.count]
+                            : [NSString stringWithFormat:@"Blocked screen event from kits: %@", kitEvent];
+                        [logger debug:blockedMessage];
+                        return;
+                    }
+                }
                 // Forwarding calls to kits
                 [self.kitContainer forwardSDKCall:@selector(logScreen:)
-                                            event:kitEvent
+                                            event:eventToForward
                                        parameters:nil
                                       messageType:MPMessageTypeScreenView
                                          userInfo:nil
@@ -1424,12 +1494,23 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
         NSString *message = [NSString stringWithFormat:@"Left breadcrumb: %@", event];
         [logger debug:message];
 
-        MPEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForEvent:event] : event;
+        MPDataPlanFilter *filter = self.dataPlanFilter;
+        BOOL dataPlanFiltered = (filter != nil);
+        MPEvent *kitEvent = dataPlanFiltered ? [filter transformEventForEvent:event] : event;
         if (kitEvent) {
             [executor executeOnMain: ^{
+                MPEvent *eventToForward = kitEvent;
+                if (!dataPlanFiltered && self.dataPlanFilter != nil) {
+                    eventToForward = [self.dataPlanFilter transformEventForEvent:kitEvent];
+                    if (!eventToForward) {
+                        NSString *message = [NSString stringWithFormat:@"Blocked breadcrumb event from kits: %@", kitEvent];
+                        [logger debug:message];
+                        return;
+                    }
+                }
                 // Forwarding calls to kits
                 [self.kitContainer forwardSDKCall:@selector(leaveBreadcrumb:)
-                                            event:kitEvent
+                                            event:eventToForward
                                        parameters:nil
                                       messageType:MPMessageTypeBreadcrumb
                                          userInfo:nil
@@ -1618,14 +1699,25 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
 
 - (void)logLTVIncreaseCallback:(MPEvent *)event increaseAmount:(double)increaseAmount execStatus:(MPExecStatus)execStatus {
     if (execStatus == MPExecStatusSuccess) {
-        MPEvent *kitEvent = self.dataPlanFilter != nil ? [self.dataPlanFilter transformEventForEvent:event] : event;
+        MPDataPlanFilter *filter = self.dataPlanFilter;
+        BOOL dataPlanFiltered = (filter != nil);
+        MPEvent *kitEvent = dataPlanFiltered ? [filter transformEventForEvent:event] : event;
         if (kitEvent) {
             [executor executeOnMain: ^{
+                MPEvent *eventToForward = kitEvent;
+                if (!dataPlanFiltered && self.dataPlanFilter != nil) {
+                    eventToForward = [self.dataPlanFilter transformEventForEvent:kitEvent];
+                    if (!eventToForward) {
+                        NSString *message = [NSString stringWithFormat:@"Blocked LTV increase event from kits: %@", kitEvent];
+                        [logger debug:message];
+                        return;
+                    }
+                }
                 // Forwarding calls to kits
                 MPForwardQueueParameters *parameters = [[MPForwardQueueParameters alloc] init];
                 [parameters addParameter:@(increaseAmount)];
                 [self.kitContainer forwardSDKCall:@selector(logLTVIncrease:event:)
-                                                                     event:kitEvent
+                                                                     event:eventToForward
                                                                 parameters:parameters
                                                                messageType:MPMessageTypeUnknown
                                                                   userInfo:nil

@@ -632,6 +632,71 @@ static atomic_bool gKitsInitializedBlockReturned;
     XCTAssertFalse([kitContainer isDisabledByBracketConfiguration:bracketConfig]);    
 }
 
+- (void)testReplayQueuedItemsAppliesServerDataPlanFilter {
+    id<MPUserDefaultsConnectorProtocol> connector =
+        (id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init];
+    [connector configureDataBlocking:nil];
+    [self addTeardownBlock:^{
+        [connector configureDataBlocking:nil];
+    }];
+
+    kitContainer.kitsInitialized = NO;
+    MPEvent *blockedEvent = [[MPEvent alloc] initWithName:@"Unplanned" type:MPEventTypeOther];
+    MPEvent *allowedEvent = [[MPEvent alloc] initWithName:@"Planned" type:MPEventTypeOther];
+    [kitContainer forwardSDKCall:@selector(logEvent:) event:blockedEvent parameters:nil messageType:MPMessageTypeEvent userInfo:nil];
+    [kitContainer forwardSDKCall:@selector(logEvent:) event:allowedEvent parameters:nil messageType:MPMessageTypeEvent userInfo:nil];
+    XCTAssertEqual(kitContainer.forwardQueue.count, 2);
+
+    NSDictionary *blockSettings = @{
+        @"dtpn": @{
+            @"blok": @{@"ev": @YES},
+            @"vers": @{
+                @"version_document": @{
+                    @"data_points": @[
+                        @{
+                            @"match": @{
+                                @"type": @"custom_event",
+                                @"criteria": @{
+                                    @"custom_event_type": @"other",
+                                    @"event_name": @"Planned"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    };
+    [connector configureDataBlocking:blockSettings];
+
+    id adapter = [kitContainer valueForKey:@"executionAdapter"];
+    id mockAdapter = OCMPartialMock(adapter);
+    NSMutableArray<NSString *> *forwardedNames = [NSMutableArray array];
+    OCMStub([mockAdapter forwardSDKCall:@selector(logEvent:)
+                                  event:OCMOCK_ANY
+                             parameters:OCMOCK_ANY
+                            messageType:MPMessageTypeEvent
+                               userInfo:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained MPEvent *event = nil;
+        [invocation getArgument:&event atIndex:3];
+        if (event.name) {
+            [forwardedNames addObject:event.name];
+        }
+    });
+
+    XCTestExpectation *replayed = [self expectationWithDescription:@"queued items replayed"];
+    kitContainer.kitsInitialized = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [replayed fulfill];
+        });
+    });
+    [self waitForExpectations:@[replayed] timeout:2.0];
+    [mockAdapter stopMocking];
+
+    XCTAssertEqualObjects(forwardedNames, @[@"Planned"]);
+}
+
 - (void)testForwardQueueEcommerce {
     XCTAssertNotNil(kitContainer.forwardQueue, @"Should not have been nil.");
     XCTAssertEqual(kitContainer.forwardQueue.count, 0, @"Should have been equal.");

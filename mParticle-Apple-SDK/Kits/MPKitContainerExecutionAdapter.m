@@ -91,6 +91,7 @@ preparedConfigurations:(NSArray *)preparedConfigurations;
 - (NSDictionary *)launchConfigurationForKitCode:(NSNumber *)kitCode;
 - (void)reconfigureKits;
 - (void)startKitsHeldBackForAnonymousUser;
+- (void)replayQueuedItemsIfNeeded;
 - (id)transformValue:(id)originalValue dataType:(MPDataType)dataType;
 - (MPKitFilter *)filterConsentState:(MPConsentState *)state configuration:(MPKitConfiguration *)configuration;
 @end
@@ -291,6 +292,10 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
     [self.mp_executionAdapter startKitsHeldBackForAnonymousUser];
 }
 
+- (void)replayQueuedItemsIfNeeded {
+    [self.mp_executionAdapter replayQueuedItemsIfNeeded];
+}
+
 @end
 
 @interface MPKitAPI ()
@@ -348,6 +353,8 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     dispatch_semaphore_t forwardCountSemaphore;
     NSInteger unreplayedForwardCount;
     BOOL replayPending;
+    NSHashTable<MPForwardQueueItem *> *unfilteredForwardItems;
+    NSMapTable<MPForwardQueueItem *, MPForwardQueueParameters *> *queuedForwardParameters;
 }
 
 - (nullable NSArray<id<MPExtensionKitProtocol>> *)activeKitsRegistryWhenLocked;
@@ -902,12 +909,45 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     return kitRegister.name;
 }
 
+- (BOOL)shouldQueueForInitialConfig {
+    // Read the in-flight flag before dataPlanFilter so a config completion cannot clear the flag
+    // after we read a nil filter and slip an unfiltered event past replay.
+    BOOL initialConfigInFlight = [MPUserDefaults cached].isInitialConfigRequestInFlight;
+    return initialConfigInFlight
+        && MParticle.sharedInstance.dataPlanFilter == nil
+        && MParticle.sharedInstance.dataPlanOptions == nil;
+}
+
+- (void)replayQueuedItemsIfNeeded {
+    dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
+    BOOL shouldReplay = _kitsInitialized && (replayPending || _forwardQueue.count > 0);
+    dispatch_semaphore_signal(forwardCountSemaphore);
+    if (shouldReplay) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self replayQueuedItems];
+        });
+    }
+}
+
 - (void)replayQueuedItems {
+    if ([self shouldQueueForInitialConfig]) {
+        return;
+    }
     NSArray<MPForwardQueueItem *> *forwardQueueCopy = nil;
+    NSHashTable<MPForwardQueueItem *> *unfilteredCopy = nil;
+    NSMapTable<MPForwardQueueItem *, MPForwardQueueParameters *> *parametersCopy = nil;
     dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
     if (_forwardQueue.count > 0) {
         forwardQueueCopy = [_forwardQueue copy];
         [_forwardQueue removeAllObjects];
+    }
+    if (unfilteredForwardItems.count > 0) {
+        unfilteredCopy = [unfilteredForwardItems copy];
+        [unfilteredForwardItems removeAllObjects];
+    }
+    if (queuedForwardParameters.count > 0) {
+        parametersCopy = [queuedForwardParameters copy];
+        [queuedForwardParameters removeAllObjects];
     }
     replayPending = NO;
     dispatch_semaphore_signal(forwardCountSemaphore);
@@ -922,16 +962,49 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
     for (MPForwardQueueItem *forwardQueueItem in forwardQueueCopy) {
         switch (forwardQueueItem.queueItemType) {
             case MPQueueItemTypeEvent: {
+                BOOL needsFilter = [unfilteredCopy containsObject:forwardQueueItem];
+                MPForwardQueueParameters *parameters = [parametersCopy objectForKey:forwardQueueItem];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [self forwardSDKCall:forwardQueueItem.selector event:forwardQueueItem.event parameters:nil messageType:forwardQueueItem.messageType userInfo:nil];
+                    MPBaseEvent *event = (MPBaseEvent *)forwardQueueItem.event;
+                    MPDataPlanFilter *dataPlanFilter = needsFilter ? MParticle.sharedInstance.dataPlanFilter : nil;
+                    if (dataPlanFilter != nil && event != nil) {
+                        if (forwardQueueItem.messageType == MPMessageTypeScreenView && [event isKindOfClass:[MPEvent class]]) {
+                            event = [dataPlanFilter transformEventForScreenEvent:(MPEvent *)event];
+                        } else if ([event isKindOfClass:[MPEvent class]]) {
+                            event = [dataPlanFilter transformEventForEvent:(MPEvent *)event];
+                        } else {
+                            event = [dataPlanFilter transformEventForBaseEvent:event];
+                        }
+                        if (!event) {
+                            MPILogDebug(@"Blocked replayed event from kits by data plan filter: %@", forwardQueueItem.event);
+                            [self markForwardReplayed];
+                            return;
+                        }
+                    }
+                    [self forwardSDKCall:forwardQueueItem.selector event:event parameters:parameters messageType:forwardQueueItem.messageType userInfo:nil];
                     [self markForwardReplayed];
                 });
                 break;
             }
                 
             case MPQueueItemTypeEcommerce: {
+                BOOL needsFilter = [unfilteredCopy containsObject:forwardQueueItem];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [self forwardCommerceEventCall:forwardQueueItem.commerceEvent];
+                    MPCommerceEvent *commerceEvent = (MPCommerceEvent *)forwardQueueItem.commerceEvent;
+                    if (!commerceEvent) {
+                        [self markForwardReplayed];
+                        return;
+                    }
+                    MPDataPlanFilter *dataPlanFilter = needsFilter ? MParticle.sharedInstance.dataPlanFilter : nil;
+                    if (dataPlanFilter != nil) {
+                        commerceEvent = [dataPlanFilter transformEventForCommerceEvent:commerceEvent];
+                        if (!commerceEvent) {
+                            MPILogDebug(@"Blocked replayed commerce event from kits by data plan filter: %@", forwardQueueItem.commerceEvent);
+                            [self markForwardReplayed];
+                            return;
+                        }
+                    }
+                    [self forwardCommerceEventCall:commerceEvent];
                     [self markForwardReplayed];
                 });
                 break;
@@ -960,8 +1033,14 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
 }
 
 - (BOOL)enqueueForwardItemIfUninitialized:(MPForwardQueueItem *)forwardQueueItem {
+    return [self enqueueForwardItemIfUninitialized:forwardQueueItem parameters:nil];
+}
+
+- (BOOL)enqueueForwardItemIfUninitialized:(MPForwardQueueItem *)forwardQueueItem
+                               parameters:(nullable MPForwardQueueParameters *)parameters {
+    BOOL queueForInitialConfig = [self shouldQueueForInitialConfig];
     dispatch_semaphore_wait(forwardCountSemaphore, DISPATCH_TIME_FOREVER);
-    if (_kitsInitialized && !replayPending) {
+    if (_kitsInitialized && !replayPending && !queueForInitialConfig) {
         dispatch_semaphore_signal(forwardCountSemaphore);
         return NO;
     }
@@ -969,6 +1048,22 @@ static BOOL MPKitIsStarted(id<MPKitProtocol> kit) {
         _forwardQueue = [[NSMutableArray alloc] initWithCapacity:DEFAULT_ALLOCATION_FOR_KITS];
     }
     [_forwardQueue addObject:forwardQueueItem];
+    if (parameters != nil && forwardQueueItem.queueItemType == MPQueueItemTypeEvent) {
+        if (!queuedForwardParameters) {
+            queuedForwardParameters = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality
+                                                            valueOptions:NSPointerFunctionsStrongMemory];
+        }
+        [queuedForwardParameters setObject:parameters forKey:forwardQueueItem];
+    }
+    if (MParticle.sharedInstance.dataPlanFilter == nil) {
+        if (!unfilteredForwardItems) {
+            unfilteredForwardItems = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
+        }
+        [unfilteredForwardItems addObject:forwardQueueItem];
+    }
+    if (_kitsInitialized && queueForInitialConfig) {
+        replayPending = YES;
+    }
     unreplayedForwardCount++;
     dispatch_semaphore_signal(forwardCountSemaphore);
     return YES;
@@ -2165,7 +2260,7 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
 
 #pragma mark Forward methods
 - (void)forwardCommerceEventCall:(MPCommerceEvent *)commerceEvent {
-    if (!self.kitsInitialized) {
+    if (!self.kitsInitialized || [self shouldQueueForInitialConfig]) {
         MPForwardQueueItem *forwardQueueItem = [[MPForwardQueueItem alloc] initWithCommerceEvent:commerceEvent];
         if (!forwardQueueItem) {
             return;
@@ -2250,8 +2345,8 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
 }
 
 - (void)forwardSDKCall:(SEL)selector event:(MPBaseEvent *)event parameters:(MPForwardQueueParameters *)parameters messageType:(MPMessageType)messageType userInfo:(NSDictionary *)userInfo {
-    if (!self.kitsInitialized) {
-        if (messageType == MPMessageTypePushRegistration) {
+    if (!self.kitsInitialized || [self shouldQueueForInitialConfig]) {
+        if (!self.kitsInitialized && messageType == MPMessageTypePushRegistration) {
             return;
         }
         
@@ -2266,7 +2361,7 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
             return;
         }
 
-        if ([self enqueueForwardItemIfUninitialized:forwardQueueItem]) {
+        if ([self enqueueForwardItemIfUninitialized:forwardQueueItem parameters:parameters]) {
             if (event) {
                 MPILogVerbose(@"Kits not initialized - queueing event message: %@", event);
             } else {

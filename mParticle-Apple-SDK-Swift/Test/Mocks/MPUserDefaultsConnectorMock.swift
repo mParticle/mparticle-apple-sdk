@@ -41,7 +41,16 @@ class MPUserDefaultsConnectorMock: MPUserDefaultsConnectorProtocol {
     func configureAliasMaxWindow(_ aliasMaxWindow: NSNumber?) {
     }
 
+    var configureDataBlockingHandler: (([AnyHashable: Any]?) -> Void)?
     func configureDataBlocking(_ blockSettings: [AnyHashable: Any]?) {
+        configureDataBlockingHandler?(blockSettings)
+    }
+
+    var initialConfigRequestDidFinishCalled = false
+    var initialConfigRequestDidFinishHandler: (() -> Void)?
+    func initialConfigRequestDidFinish() {
+        initialConfigRequestDidFinishCalled = true
+        initialConfigRequestDidFinishHandler?()
     }
 
     var userIdValue: NSNumber? = 1

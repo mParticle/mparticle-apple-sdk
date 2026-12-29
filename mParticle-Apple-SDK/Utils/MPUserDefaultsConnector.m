@@ -30,6 +30,7 @@
 @property (nonatomic, strong, nullable) NSString *dataPlanId;
 @property (nonatomic, strong, nullable) NSNumber *dataPlanVersion;
 @property (nonatomic, strong, nullable) NSArray<NSDictionary *> *deferredKitConfiguration_PRIVATE;
+@property (atomic) BOOL startupIdentifyCompleted;
 @property (nonatomic, strong) MParticleWebViewPRIVATE *webView;
 @property (nonatomic, strong) MPPersistenceStorePRIVATE *persistenceStore;
 @property (nonatomic, strong, nonnull) id<MPNotificationControllerProtocol> notificationController;
@@ -40,6 +41,7 @@
 - (MPLog *)getLogger;
 - (void)logKitBatch:(NSString *)batch;
 - (void)initializePersistence;
+- (void)processDeferredKitConfigurationIfNeeded;
 
 @end
 
@@ -690,6 +692,13 @@ preparedConfigurations:(NSArray *)preparedConfigurations {
 
 - (void)setDeferredKitConfiguration:(NSArray<NSDictionary *> *)deferredKitConfiguration {
     MParticle.sharedInstance.deferredKitConfiguration_PRIVATE = deferredKitConfiguration;
+    if (deferredKitConfiguration != nil && MParticle.sharedInstance.startupIdentifyCompleted) {
+        [MParticle.sharedInstance processDeferredKitConfigurationIfNeeded];
+    }
+}
+
+- (void)initialConfigRequestDidFinish {
+    [MParticle.sharedInstance.kitContainer_PRIVATE replayQueuedItemsIfNeeded];
 }
 
 - (void)configureCustomModules:(nullable NSArray<NSDictionary *> *)customModuleSettings {

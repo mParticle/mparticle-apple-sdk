@@ -382,6 +382,41 @@ final class MPNetworkCommunicationTests: XCTestCase {
         }
     }
 
+    private final class BlockingConnector: NSObject, MPConnectorProtocol {
+        let lock = NSLock()
+        let gate = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        var getCount = 0
+        var onStart: (() -> Void)?
+        let response: MPConnectorResponse
+
+        init(response: MPConnectorResponse) {
+            self.response = response
+        }
+
+        func responseFromGetRequest(to _: MPURL) -> MPConnectorResponseProtocol {
+            lock.lock()
+            getCount += 1
+            let callback = onStart
+            lock.unlock()
+            callback?()
+            let waited = gate.wait(timeout: .now() + 5)
+            defer { returned.signal() }
+            guard waited == .success else {
+                let timeout = MPConnectorResponse()
+                timeout.error = NSError(domain: "MPNetworkCommunicationTests", code: -1)
+                return timeout
+            }
+            return response
+        }
+
+        func responseFromPostRequest(
+            to _: MPURL, message _: String?, serializedParams _: Data?, secret _: String?
+        ) -> MPConnectorResponseProtocol {
+            response
+        }
+    }
+
     private func json(_ object: Any) -> Data {
         (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
     }
@@ -488,6 +523,305 @@ final class MPNetworkCommunicationTests: XCTestCase {
         XCTAssertNil(host.defaults.getConfiguration())
         XCTAssertNil(host.defaults[Miscellaneous.kMPHTTPETagHeaderKey])
         XCTAssertNil(host.defaults[Miscellaneous.kMPConfigMaxAgeHeaderKey])
+    }
+
+    func testAConfigRequestRunsOffMessageQueueAndDeduplicatesConcurrentFetches() {
+        let queueKey = DispatchSpecificKey<UInt8>()
+        host.queue.setSpecific(key: queueKey, value: 1)
+        let network = self.network!
+        let messageQueue = host.queue
+
+        let response = MPConnectorResponse()
+        response.httpResponse = HTTPURLResponse(
+            url: URL(string: "https://example.com")!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["ETag": "etag-async", "Cache-Control": "max-age=600"]
+        )
+        response.data = json(["dt": "ac", "id": 99])
+
+        let connector = BlockingConnector(response: response)
+        let started = expectation(description: "config request started")
+        connector.onStart = { started.fulfill() }
+
+        MPNetworkCommunicationPRIVATE.connectorFactory = FakeConnectorFactory(connector)
+        var requestStarted = false
+        defer {
+            connector.gate.signal()
+            if requestStarted {
+                _ = connector.returned.wait(timeout: .now() + 2)
+                let drained = XCTestExpectation(description: "message queue drained")
+                messageQueue.async { drained.fulfill() }
+                _ = XCTWaiter.wait(for: [drained], timeout: 2)
+            }
+            MPNetworkCommunicationPRIVATE.connectorFactory = nil
+        }
+
+        let firstDone = expectation(description: "first config completion")
+        let secondDone = expectation(description: "second config completion")
+        let completionGroup = DispatchGroup()
+        completionGroup.enter()
+        completionGroup.enter()
+        let completionLock = NSLock()
+        var completionsBeforeRelease = 0
+        var results: [Bool] = []
+        var completedOnMessageQueue: [Bool] = []
+
+        messageQueue.async {
+            network.requestConfig(nil) { success in
+                completionLock.lock()
+                completionsBeforeRelease += 1
+                completionLock.unlock()
+                completedOnMessageQueue.append(DispatchQueue.getSpecific(key: queueKey) == 1)
+                results.append(success)
+                completionGroup.leave()
+                firstDone.fulfill()
+            }
+        }
+        wait(for: [started], timeout: 5)
+        requestStarted = true
+
+        let queueUnblocked = expectation(description: "message queue stays unblocked while config is in flight")
+        messageQueue.async {
+            network.requestConfig(nil) { success in
+                completionLock.lock()
+                completionsBeforeRelease += 1
+                completionLock.unlock()
+                completedOnMessageQueue.append(DispatchQueue.getSpecific(key: queueKey) == 1)
+                results.append(success)
+                completionGroup.leave()
+                secondDone.fulfill()
+            }
+            queueUnblocked.fulfill()
+        }
+        wait(for: [queueUnblocked], timeout: 2)
+
+        XCTAssertEqual(completionGroup.wait(timeout: .now() + 0.05), .timedOut)
+        completionLock.lock()
+        let countBeforeRelease = completionsBeforeRelease
+        completionLock.unlock()
+        XCTAssertEqual(countBeforeRelease, 0)
+
+        connector.lock.lock()
+        let getCountBeforeRelease = connector.getCount
+        connector.lock.unlock()
+        XCTAssertEqual(getCountBeforeRelease, 1)
+        XCTAssertNil(host.defaults.getConfiguration())
+        XCTAssertTrue(host.defaults.isInitialConfigRequestInFlight)
+
+        connector.gate.signal()
+        wait(for: [firstDone, secondDone], timeout: 5)
+
+        XCTAssertEqual(results, [true, true])
+        XCTAssertEqual(completedOnMessageQueue, [true, true])
+        XCTAssertFalse(host.defaults.isInitialConfigRequestInFlight)
+        XCTAssertTrue(host.configConnector.initialConfigRequestDidFinishCalled)
+        XCTAssertEqual(host.defaults.getConfiguration()?["id"] as? Int, 99)
+        XCTAssertEqual(host.defaults[Miscellaneous.kMPHTTPETagHeaderKey] as? String, "etag-async")
+    }
+
+    func testResetWhileConfigRequestIsInFlightDropsStaleResponseAndFailsCompletions() {
+        let network = self.network!
+        let messageQueue = host.queue
+
+        let response = MPConnectorResponse()
+        response.httpResponse = HTTPURLResponse(
+            url: URL(string: "https://example.com")!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["ETag": "etag-stale", "Cache-Control": "max-age=600"]
+        )
+        response.data = json(["dt": "ac", "id": 101])
+
+        let connector = BlockingConnector(response: response)
+        let started = expectation(description: "config request started")
+        connector.onStart = { started.fulfill() }
+
+        MPNetworkCommunicationPRIVATE.connectorFactory = FakeConnectorFactory(connector)
+        var requestStarted = false
+        defer {
+            connector.gate.signal()
+            if requestStarted {
+                _ = connector.returned.wait(timeout: .now() + 2)
+                let drained = XCTestExpectation(description: "message queue drained")
+                messageQueue.async { drained.fulfill() }
+                _ = XCTWaiter.wait(for: [drained], timeout: 2)
+            }
+            MPNetworkCommunicationPRIVATE.connectorFactory = nil
+        }
+
+        let done = expectation(description: "stale config request completes false")
+        var result: Bool?
+        messageQueue.async {
+            network.requestConfig(nil) { success in
+                result = success
+                done.fulfill()
+            }
+        }
+        wait(for: [started], timeout: 5)
+        requestStarted = true
+
+        host.defaults.resetDefaults()
+        connector.gate.signal()
+        wait(for: [done], timeout: 5)
+
+        XCTAssertEqual(result, false)
+        XCTAssertFalse(host.defaults.isInitialConfigRequestInFlight)
+        XCTAssertFalse(host.configConnector.initialConfigRequestDidFinishCalled)
+        XCTAssertNil(host.defaults.getConfiguration())
+        XCTAssertNil(host.defaults[Miscellaneous.kMPHTTPETagHeaderKey])
+    }
+
+    func testStaleInitialConfigOnOldInstanceDoesNotClearNewInstanceInFlightFlag() {
+        let sharedDefaults = MPBackendMemoryUserDefaults()
+        let oldHost = MPNetworkFakeHost(defaults: sharedDefaults)
+        oldHost.machine.apiKey = "workspace-old"
+        let oldNetwork = MPNetworkCommunicationPRIVATE(host: oldHost)
+
+        let newHost = MPNetworkFakeHost(defaults: sharedDefaults)
+        newHost.machine.apiKey = "workspace-new"
+        let newNetwork = MPNetworkCommunicationPRIVATE(host: newHost)
+
+        let oldResponse = MPConnectorResponse()
+        oldResponse.httpResponse = HTTPURLResponse(
+            url: URL(string: "https://example.com")!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["ETag": "etag-old", "Cache-Control": "max-age=600"]
+        )
+        oldResponse.data = json(["dt": "ac", "id": 101])
+        let oldConnector = BlockingConnector(response: oldResponse)
+        let oldStarted = expectation(description: "old initial config request started")
+        oldConnector.onStart = { oldStarted.fulfill() }
+
+        let newResponse = MPConnectorResponse()
+        newResponse.httpResponse = HTTPURLResponse(
+            url: URL(string: "https://example.com")!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["ETag": "etag-new", "Cache-Control": "max-age=600"]
+        )
+        newResponse.data = json(["dt": "ac", "id": 202])
+        let newConnector = BlockingConnector(response: newResponse)
+        let newStarted = expectation(description: "new initial config request started")
+        newConnector.onStart = { newStarted.fulfill() }
+
+        var oldQueued = false
+        var newQueued = false
+        defer {
+            oldConnector.gate.signal()
+            newConnector.gate.signal()
+            if oldQueued {
+                _ = oldConnector.returned.wait(timeout: .now() + 2)
+                let oldDrained = XCTestExpectation(description: "old message queue drained")
+                oldHost.queue.async { oldDrained.fulfill() }
+                _ = XCTWaiter.wait(for: [oldDrained], timeout: 2)
+            }
+            if newQueued {
+                _ = newConnector.returned.wait(timeout: .now() + 2)
+                let newDrained = XCTestExpectation(description: "new message queue drained")
+                newHost.queue.async { newDrained.fulfill() }
+                _ = XCTWaiter.wait(for: [newDrained], timeout: 2)
+            }
+            MPNetworkCommunicationPRIVATE.connectorFactory = nil
+        }
+
+        MPNetworkCommunicationPRIVATE.connectorFactory = FakeConnectorFactory(oldConnector)
+        let oldDone = expectation(description: "old stale config request completes false")
+        var oldResult: Bool?
+        oldQueued = true
+        oldHost.queue.async {
+            oldNetwork.requestConfig(nil) { success in
+                oldResult = success
+                oldDone.fulfill()
+            }
+        }
+        guard XCTWaiter.wait(for: [oldStarted], timeout: 5) == .completed else {
+            XCTFail("old initial config request did not start")
+            return
+        }
+
+        sharedDefaults.resetDefaults()
+        MPNetworkCommunicationPRIVATE.connectorFactory = FakeConnectorFactory(newConnector)
+        let newDone = expectation(description: "new initial config request completes true")
+        var newResult: Bool?
+        newQueued = true
+        newHost.queue.async {
+            newNetwork.requestConfig(nil) { success in
+                newResult = success
+                newDone.fulfill()
+            }
+        }
+        guard XCTWaiter.wait(for: [newStarted], timeout: 5) == .completed else {
+            XCTFail("new initial config request did not start")
+            return
+        }
+        XCTAssertTrue(sharedDefaults.isInitialConfigRequestInFlight)
+
+        oldConnector.gate.signal()
+        guard XCTWaiter.wait(for: [oldDone], timeout: 5) == .completed else {
+            XCTFail("old stale config request did not complete")
+            return
+        }
+
+        XCTAssertEqual(oldResult, false)
+        XCTAssertTrue(sharedDefaults.isInitialConfigRequestInFlight)
+        XCTAssertFalse(oldHost.configConnector.initialConfigRequestDidFinishCalled)
+        XCTAssertFalse(newHost.configConnector.initialConfigRequestDidFinishCalled)
+        XCTAssertNil(sharedDefaults.getConfiguration())
+
+        newConnector.gate.signal()
+        guard XCTWaiter.wait(for: [newDone], timeout: 5) == .completed else {
+            XCTFail("new initial config request did not complete")
+            return
+        }
+
+        XCTAssertEqual(newResult, true)
+        XCTAssertFalse(sharedDefaults.isInitialConfigRequestInFlight)
+        XCTAssertTrue(newHost.configConnector.initialConfigRequestDidFinishCalled)
+        XCTAssertEqual(sharedDefaults.getConfiguration()?["id"] as? Int, 202)
+        XCTAssertEqual(sharedDefaults[Miscellaneous.kMPHTTPETagHeaderKey] as? String, "etag-new")
+    }
+
+    func testAFailedAsyncConfigRequestResetsInFlightStateForRetry() {
+        let network = self.network!
+        let messageQueue = host.queue
+        let failConnector = FakeConnector()
+        failConnector.respond(500)
+        MPNetworkCommunicationPRIVATE.connectorFactory = FakeConnectorFactory(failConnector)
+        defer { MPNetworkCommunicationPRIVATE.connectorFactory = nil }
+
+        let firstDone = expectation(description: "first request fails")
+        var firstResult: Bool?
+        messageQueue.async {
+            network.requestConfig(nil) { success in
+                firstResult = success
+                firstDone.fulfill()
+            }
+        }
+        wait(for: [firstDone], timeout: 5)
+        XCTAssertEqual(firstResult, false)
+        XCTAssertNil(host.defaults.getConfiguration())
+
+        let successConnector = FakeConnector()
+        successConnector.respond(
+            200,
+            body: json(["dt": "ac", "id": 100]),
+            headers: ["ETag": "etag-retry", "Cache-Control": "max-age=600"]
+        )
+        MPNetworkCommunicationPRIVATE.connectorFactory = FakeConnectorFactory(successConnector)
+
+        let secondDone = expectation(description: "retry succeeds")
+        var secondResult: Bool?
+        messageQueue.async {
+            network.requestConfig(nil) { success in
+                secondResult = success
+                secondDone.fulfill()
+            }
+        }
+        wait(for: [secondDone], timeout: 5)
+        XCTAssertEqual(secondResult, true)
+        XCTAssertEqual(host.defaults.getConfiguration()?["id"] as? Int, 100)
     }
 
     func testAudienceIDsArePassedOnAndNoneIsNil() {

@@ -274,4 +274,34 @@ class MPResponseConfigTests: XCTestCase {
         XCTAssertEqual(localConnector.enableAutoLogPageViewValues.last, false)
         XCTAssertEqual(localConnector.enableAutoLogPageViewValues.count, 8)
     }
+
+    func testDataBlockingIsAppliedBeforeKitConfiguration() {
+        let localConnector = MPUserDefaultsConnectorMock()
+        let kitsConfigured = expectation(description: "configureKits called")
+        var callOrder: [String] = []
+        localConnector.configureDataBlockingHandler = { _ in
+            callOrder.append("dataBlocking")
+        }
+        localConnector.configureKitsHandler = { _, _ in
+            callOrder.append("configureKits")
+            kitsConfigured.fulfill()
+        }
+
+        let config: [AnyHashable: Any] = [
+            RemoteConfig.kMPRemoteConfigKitsKey: [["id": 42, "as": ["apiKey": "synthetic"]]],
+            RemoteConfig.kMPRemoteConfigDataPlanningResults: [
+                RemoteConfig.kMPRemoteConfigDataPlanning: [
+                    RemoteConfig.kMPRemoteConfigDataPlanningBlock: [
+                        RemoteConfig.kMPRemoteConfigDataPlanningBlockUnplannedEvents: true
+                    ]
+                ]
+            ]
+        ]
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = MPResponseConfig(configuration: config, dataReceivedFromServer: true, connector: localConnector)
+        }
+        wait(for: [kitsConfigured], timeout: 5.0)
+        XCTAssertEqual(callOrder, ["dataBlocking", "configureKits"])
+    }
 }

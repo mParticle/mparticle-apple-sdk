@@ -70,6 +70,34 @@ public final class MPNetworkCommunicationPRIVATE: NSObject, MPBackendUploadNetwo
     private let urlFactory: MPEndpointURLFactory
     private let identifyingLock = NSLock()
     private var identifyingValue = false
+    private final class InFlightConfigRequest {
+        let generation: UInt64
+        let apiKey: String?
+        let userDefaults: MPUserDefaults
+        let isInitialConfig: Bool
+        let initialConfigToken: UInt64
+        var completions: [(Bool) -> Void]
+
+        init(
+            generation: UInt64,
+            apiKey: String?,
+            userDefaults: MPUserDefaults,
+            isInitialConfig: Bool,
+            initialConfigToken: UInt64,
+            completion: @escaping (Bool) -> Void
+        ) {
+            self.generation = generation
+            self.apiKey = apiKey
+            self.userDefaults = userDefaults
+            self.isInitialConfig = isInitialConfig
+            self.initialConfigToken = initialConfigToken
+            completions = [completion]
+        }
+    }
+
+    private let configQueue = DispatchQueue(label: "com.mparticle.configRequestQueue")
+    private let configRequestLock = NSLock()
+    private var inFlightConfigRequest: InFlightConfigRequest?
     private var memoizedConfigURL: MPURL?
     private var memoizedIdentifyURL: MPURL?
     private var memoizedLoginURL: MPURL?
@@ -339,9 +367,12 @@ public final class MPNetworkCommunicationPRIVATE: NSObject, MPBackendUploadNetwo
 
     /// Requests the server configuration unless the cached one is still fresh. A response with an
     /// ETag is applied and cached with its ETag and max-age; one without succeeds unapplied. A 304
-    /// keeps the cached configuration and restarts its max-age. Uses `connector` when given,
-    /// otherwise a new one. Synchronous: `completionHandler` runs on the calling thread before this
-    /// returns.
+    /// keeps the cached configuration and restarts its max-age. When `connector` is nil and the
+    /// cached configuration is expired, the request runs off the calling thread on a dedicated
+    /// serial queue, coalesces concurrent requests, and applies and completes back on
+    /// `host.messageQueue()`. When the cached configuration is still fresh, `completionHandler`
+    /// runs inline on the calling thread. When an explicit `connector` is given (tests), the
+    /// request runs synchronously on the calling thread.
     @objc(requestConfig:withCompletionHandler:)
     public func requestConfig(
         _ connector: (NSObject & MPConnectorProtocol)?,
@@ -353,25 +384,127 @@ public final class MPNetworkCommunicationPRIVATE: NSObject, MPBackendUploadNetwo
             return
         }
 
-        let logger = logger
+        let requestLogger = logger
+        let url = configURL
+        if let connector {
+            let result = fetchConfigResponse(url: url, connector: connector, logger: requestLogger)
+            let success = applyConfigResponse(result, userDefaults: userDefaults, logger: requestLogger)
+            completionHandler(success)
+            return
+        }
+
+        let requestGeneration = userDefaults.configurationGeneration
+        let requestApiKey = host.stateMachine().apiKey
+
+        configRequestLock.lock()
+        if let existing = inFlightConfigRequest,
+           existing.userDefaults === userDefaults,
+           existing.generation == requestGeneration,
+           existing.apiKey == requestApiKey {
+            existing.completions.append(completionHandler)
+            configRequestLock.unlock()
+            return
+        }
+        let isInitialConfig = !userDefaults.hasCachedConfiguration()
+        let initialConfigToken = isInitialConfig ? userDefaults.beginInitialConfigRequest() : 0
+        let request = InFlightConfigRequest(
+            generation: requestGeneration,
+            apiKey: requestApiKey,
+            userDefaults: userDefaults,
+            isInitialConfig: isInitialConfig,
+            initialConfigToken: initialConfigToken,
+            completion: completionHandler
+        )
+        inFlightConfigRequest = request
+        configRequestLock.unlock()
+
+        let resolvedConnector = makeConnector()
+        configQueue.async {
+            let isStale: () -> Bool = {
+                request.userDefaults.configurationGeneration != request.generation
+                    || self.host.stateMachine().apiKey != request.apiKey
+            }
+            guard !isStale() else {
+                self.host.messageQueue().async {
+                    self.finishInFlightConfigRequest(
+                        request,
+                        success: false,
+                        notifyInitialConfigFinished: false
+                    )
+                }
+                return
+            }
+            guard request.userDefaults.isConfigurationExpired() else {
+                self.host.messageQueue().async {
+                    guard !isStale() else {
+                        self.finishInFlightConfigRequest(
+                            request,
+                            success: false,
+                            notifyInitialConfigFinished: false
+                        )
+                        return
+                    }
+                    self.finishInFlightConfigRequest(
+                        request,
+                        success: true,
+                        notifyInitialConfigFinished: true
+                    )
+                }
+                return
+            }
+            let result = self.fetchConfigResponse(url: url, connector: resolvedConnector, logger: requestLogger)
+            self.host.messageQueue().async {
+                guard !isStale() else {
+                    self.finishInFlightConfigRequest(
+                        request,
+                        success: false,
+                        notifyInitialConfigFinished: false
+                    )
+                    return
+                }
+                let success = self.applyConfigResponse(result, userDefaults: request.userDefaults, logger: requestLogger)
+                self.finishInFlightConfigRequest(
+                    request,
+                    success: success,
+                    notifyInitialConfigFinished: true
+                )
+            }
+        }
+    }
+
+    private func fetchConfigResponse(
+        url: MPURL?,
+        connector: MPConnectorProtocol,
+        logger: MPLog
+    ) -> (response: MPConnectorResponseProtocol?, elapsedMs: Double) {
         logger.verbose("Starting config request")
         let start = Date().timeIntervalSince1970
+        let response: MPConnectorResponseProtocol?
+        if let url {
+            let taskId = beginSafeBackgroundTask(expirationHandler: nil)
+            response = connector.responseFromGetRequest(to: url)
+            endSafeBackgroundTask(taskId)
+        } else {
+            response = nil
+        }
+        let elapsedMs = (Date().timeIntervalSince1970 - start) * 1000.0
+        return (response, elapsedMs)
+    }
 
-        let taskId = beginSafeBackgroundTask(expirationHandler: nil)
-        let connector: MPConnectorProtocol = connector ?? makeConnector()
-        let response = configURL.map { connector.responseFromGetRequest(to: $0) }
-        let data = response?.data
-        let httpResponse = response?.httpResponse
+    private func applyConfigResponse(
+        _ result: (response: MPConnectorResponseProtocol?, elapsedMs: Double),
+        userDefaults: MPUserDefaults,
+        logger: MPLog
+    ) -> Bool {
+        let data = result.response?.data
+        let httpResponse = result.response?.httpResponse
 
         let ageString = httpResponse?.value(forHTTPHeaderField: Constant.ageHeader)
         let currentAge = (ageString as NSString?)?.doubleValue ?? 0
         let maxAge = maxAge(forCache: httpResponse?.value(forHTTPHeaderField: Constant.cacheControlHeader))
 
-        endSafeBackgroundTask(taskId)
-
         var responseCode = httpResponse?.statusCode ?? 0
-        let elapsed = (Date().timeIntervalSince1970 - start) * 1000.0
-        logger.verbose(String(format: "Config Response Code: %ld, Execution Time: %.2fms", responseCode, elapsed))
+        logger.verbose(String(format: "Config Response Code: %ld, Execution Time: %.2fms", responseCode, result.elapsedMs))
 
         if responseCode == HTTPStatusCode.notModified.rawValue {
             logger.debug("Config response 304 Not Modified - using cached config")
@@ -384,19 +517,17 @@ public final class MPNetworkCommunicationPRIVATE: NSObject, MPBackendUploadNetwo
                     maxAge: maxAge
                 )
             }
-            completionHandler(true)
-            return
+            return true
         }
 
         var success = responseCode == HTTPStatusCode.success.rawValue || responseCode == HTTPStatusCode.accepted.rawValue
 
         if data == nil, success {
-            completionHandler(false)
             logger.error(String(
                 format: "Config request failed - no data received (responseCode: %ld). Kits may not initialize.",
                 responseCode
             ))
-            return
+            return false
         }
 
         var configuration: [AnyHashable: Any]?
@@ -419,8 +550,7 @@ public final class MPNetworkCommunicationPRIVATE: NSObject, MPBackendUploadNetwo
                     + "Kits may not initialize.",
                 responseCode
             ))
-            completionHandler(false)
-            return
+            return false
         }
 
         if let eTag = httpResponse?.value(forHTTPHeaderField: Miscellaneous.kMPHTTPETagHeaderKey) {
@@ -443,7 +573,32 @@ public final class MPNetworkCommunicationPRIVATE: NSObject, MPBackendUploadNetwo
             )
         }
 
-        completionHandler(true)
+        return true
+    }
+
+    private func finishInFlightConfigRequest(
+        _ request: InFlightConfigRequest,
+        success: Bool,
+        notifyInitialConfigFinished: Bool
+    ) {
+        configRequestLock.lock()
+        let completions = request.completions
+        request.completions.removeAll()
+        let isCurrent = inFlightConfigRequest === request
+        if isCurrent {
+            inFlightConfigRequest = nil
+        }
+        let clearedInitialFlag = request.isInitialConfig
+            && request.userDefaults.endInitialConfigRequest(token: request.initialConfigToken)
+        configRequestLock.unlock()
+
+        if clearedInitialFlag, notifyInitialConfigFinished {
+            host.userDefaultsConnector().initialConfigRequestDidFinish?()
+        }
+
+        for completion in completions {
+            completion(success)
+        }
     }
 
     /// Requests the current user's audience memberships. Hands `completionHandler` the audience

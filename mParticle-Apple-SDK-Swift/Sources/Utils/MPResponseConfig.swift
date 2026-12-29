@@ -27,6 +27,7 @@ public protocol MPUserDefaultsConnectorProtocol {
     func configureTriggers(_ triggerDictionary: [AnyHashable: Any]?)
     func configureAliasMaxWindow(_ aliasMaxWindow: NSNumber?)
     func configureDataBlocking(_ blockSettings: [AnyHashable: Any]?)
+    @objc optional func initialConfigRequestDidFinish()
     func userId() -> NSNumber?
     func setAllowASR(_ allowASR: Bool)
     func setEnableAudienceAPI(_ enableAudienceAPI: Bool)
@@ -181,6 +182,9 @@ public class RemoteConfig: NSObject {
 
     @objc private func setUp(dataReceivedFromServer: Bool) {
         if let config = configuration {
+            // Apply data-plan blocking before dispatching kit configuration so any queued events
+            // replayed when kits finish initializing already see the server's data plan filter.
+            connector.configureDataBlocking(config[RemoteConfig.kMPRemoteConfigDataPlanningResults] as? [AnyHashable: Any])
             if dataReceivedFromServer {
                 var hasConsentFilters = false
 
@@ -252,7 +256,6 @@ public class RemoteConfig: NSObject {
             connector.configureRampPercentage(config[RemoteConfig.kMPRemoteConfigRampKey] as? NSNumber)
             connector.configureTriggers(config[RemoteConfig.kMPRemoteConfigTriggerKey] as? [AnyHashable: Any])
             connector.configureAliasMaxWindow(config[RemoteConfig.kMPRemoteConfigAliasMaxWindow] as? NSNumber)
-            connector.configureDataBlocking(config[RemoteConfig.kMPRemoteConfigDataPlanningResults] as? [AnyHashable: Any])
 
             connector.setAllowASR(config[RemoteConfig.kMPRemoteConfigAllowASR] as? Bool ?? false)
             let remoteConfigFlags = config[RemoteConfig.kMPRemoteConfigFlagsKey] as? [AnyHashable: Any]

@@ -100,6 +100,67 @@
 
 @end
 
+@interface MPBlockingConfigConnector : NSObject <MPConnectorProtocol>
+
+@property (nonatomic, strong) dispatch_semaphore_t gate;
+@property (nonatomic, strong) dispatch_semaphore_t returned;
+@property (nonatomic, copy, nullable) void (^onStarted)(void);
+@property (nonatomic, assign) NSInteger getRequestCount;
+
+@end
+
+@implementation MPBlockingConfigConnector
+
+- (id<MPConnectorResponseProtocol>)responseFromGetRequestToURL:(MPURL *)url {
+    void (^callback)(void) = nil;
+    @synchronized (self) {
+        self.getRequestCount += 1;
+        callback = self.onStarted;
+    }
+    if (callback) {
+        callback();
+    }
+    long waited = dispatch_semaphore_wait(self.gate, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+    dispatch_semaphore_signal(self.returned);
+    if (waited != 0) {
+        MPConnectorResponse *timeout = [[MPConnectorResponse alloc] init];
+        timeout.error = [NSError errorWithDomain:@"MPBackendControllerTests" code:-1 userInfo:nil];
+        return timeout;
+    }
+
+    MPConnectorResponse *response = [[MPConnectorResponse alloc] init];
+    response.httpResponse = [[NSHTTPURLResponse alloc] initWithURL:url.url
+                                                        statusCode:HTTPStatusCodeSuccess
+                                                       HTTPVersion:@"HTTP/1.1"
+                                                      headerFields:@{@"ETag": @"etag-s8",
+                                                                     @"Cache-Control": @"max-age=600"}];
+    response.data = [NSJSONSerialization dataWithJSONObject:@{@"dt": @"ac"} options:0 error:nil];
+    return response;
+}
+
+- (id<MPConnectorResponseProtocol>)responseFromPostRequestToURL:(MPURL *)url
+                                                        message:(nullable NSString *)message
+                                               serializedParams:(nullable NSData *)serializedParams
+                                                         secret:(nullable NSString *)secret {
+    return [[MPConnectorResponse alloc] init];
+}
+
+@end
+
+@interface MPBlockingConfigConnectorFactory : NSObject <MPConnectorFactoryProtocol>
+
+@property (nonatomic, strong) NSObject<MPConnectorProtocol> *connector;
+
+@end
+
+@implementation MPBlockingConfigConnectorFactory
+
+- (NSObject<MPConnectorProtocol> *)createConnector {
+    return self.connector;
+}
+
+@end
+
 #pragma mark - MPBackendControllerTests unit test class
 @interface MPBackendControllerTests : MPBaseTestCase <MPBackendControllerDelegate> {
     dispatch_queue_t messageQueue;
@@ -3511,6 +3572,127 @@
         sessionAfter = self.backendController.session;
     });
     XCTAssertNil(sessionAfter, @"Session should be nil after concurrent endSessionIfTimedOut calls");
+}
+
+- (void)testLogScreenAndLogEventPersistWhileConfigRequestIsBlocked {
+    [MPUserDefaultsConnector.userDefaults deleteConfiguration];
+    MPBlockingConfigConnector *connector = [[MPBlockingConfigConnector alloc] init];
+    connector.gate = dispatch_semaphore_create(0);
+    connector.returned = dispatch_semaphore_create(0);
+    MPBlockingConfigConnectorFactory *factory = [[MPBlockingConfigConnectorFactory alloc] init];
+    factory.connector = connector;
+    MPNetworkCommunication_PRIVATE.connectorFactory = factory;
+
+    __block BOOL requestStarted = NO;
+    dispatch_queue_t teardownQueue = messageQueue;
+    [self addTeardownBlock:^{
+        dispatch_semaphore_signal(connector.gate);
+        if (requestStarted) {
+            dispatch_semaphore_wait(connector.returned, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            XCTestExpectation *drained = [[XCTestExpectation alloc] initWithDescription:@"message queue drained"];
+            dispatch_async(teardownQueue, ^{
+                [drained fulfill];
+            });
+            [XCTWaiter waitForExpectations:@[drained] timeout:2.0];
+        }
+        MPNetworkCommunication_PRIVATE.connectorFactory = nil;
+        [MPUserDefaultsConnector.userDefaults deleteConfiguration];
+    }];
+
+    XCTestExpectation *configStarted = [self expectationWithDescription:@"config request started"];
+    connector.onStarted = ^{
+        [configStarted fulfill];
+    };
+
+    XCTestExpectation *configFinished = [self expectationWithDescription:@"config request finished"];
+    __block BOOL configCompleted = NO;
+    dispatch_async(messageQueue, ^{
+        [self.backendController beginSession];
+        self.session = self.backendController.session;
+        [self.backendController.uploadCoordinator requestConfig:^(BOOL success) {
+            configCompleted = YES;
+            XCTAssertTrue(success);
+            [configFinished fulfill];
+        }];
+    });
+    [self waitForExpectations:@[configStarted] timeout:5.0];
+    requestStarted = YES;
+
+    // Queue a second config fetch while the first is blocked; it must coalesce rather than block.
+    dispatch_async(messageQueue, ^{
+        [self.backendController.uploadCoordinator requestConfig:nil];
+    });
+
+    [[MParticle sharedInstance] logScreen:@"Home" eventInfo:nil];
+    MPEvent *event = [[MPEvent alloc] initWithName:@"Tap" type:MPEventTypeOther];
+    [[MParticle sharedInstance] logEvent:event];
+
+    __block NSArray<NSString *> *savedTypes = nil;
+    __block BOOL completedWhileBlocked = NO;
+    XCTestExpectation *queueProbed = [[XCTestExpectation alloc] initWithDescription:@"message queue remained responsive"];
+    dispatch_async(messageQueue, ^{
+        savedTypes = [self messageTypesSavedInSession:self.session];
+        completedWhileBlocked = configCompleted;
+        [queueProbed fulfill];
+    });
+    XCTWaiterResult probeResult = [XCTWaiter waitForExpectations:@[queueProbed] timeout:2.0];
+    XCTAssertEqual(probeResult, XCTWaiterResultCompleted);
+
+    XCTAssertFalse(completedWhileBlocked);
+    XCTAssertTrue([savedTypes containsObject:kMPMessageTypeStringScreenView]);
+    XCTAssertTrue([savedTypes containsObject:kMPMessageTypeStringEvent]);
+    @synchronized (connector) {
+        XCTAssertEqual(connector.getRequestCount, 1);
+    }
+
+    dispatch_semaphore_signal(connector.gate);
+    [self waitForExpectations:@[configFinished] timeout:5.0];
+    XCTAssertNotNil([MPUserDefaultsConnector.userDefaults getConfiguration]);
+}
+
+- (void)testDeferredKitConfigurationSetAfterStartupIdentifyFailureStillConfiguresKits {
+    MParticle *instance = [MParticle sharedInstance];
+    id<MPUserDefaultsConnectorProtocol> connector =
+        (id<MPUserDefaultsConnectorProtocol>)[[MPUserDefaultsConnector alloc] init];
+    MPKitContainer_PRIVATE *kitContainer = instance.kitContainer_PRIVATE;
+    id previousKitContainer = [instance valueForKey:@"kitContainer"];
+    [instance setValue:kitContainer forKey:@"kitContainer"];
+    id mockKitContainer = OCMPartialMock(kitContainer);
+    XCTestExpectation *configured = [self expectationWithDescription:@"deferred kits configured"];
+    __block NSArray<NSDictionary *> *receivedConfigs = nil;
+    OCMStub([mockKitContainer configureKits:OCMOCK_ANY preparedConfigurations:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained NSArray<NSDictionary *> *configs = nil;
+        [invocation getArgument:&configs atIndex:2];
+        receivedConfigs = [configs copy];
+        [configured fulfill];
+    });
+    [self addTeardownBlock:^{
+        [mockKitContainer stopMocking];
+        [instance setValue:previousKitContainer forKey:@"kitContainer"];
+        [instance setValue:nil forKey:@"deferredKitConfiguration_PRIVATE"];
+        [instance setValue:@NO forKey:@"startupIdentifyCompleted"];
+    }];
+
+    [instance setValue:nil forKey:@"deferredKitConfiguration_PRIVATE"];
+    MParticleOptions *options = [MParticleOptions optionsWithKey:@"k" secret:@"s"];
+    NSError *identifyError = [NSError errorWithDomain:@"MPBackendControllerTests" code:-1009 userInfo:nil];
+    SEL callbackSelector = NSSelectorFromString(@"identifyNoDispatchCallback:error:options:");
+    NSMethodSignature *signature = [instance methodSignatureForSelector:callbackSelector];
+    NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+    invocation.target = instance;
+    invocation.selector = callbackSelector;
+    id nilResult = nil;
+    [invocation setArgument:&nilResult atIndex:2];
+    [invocation setArgument:&identifyError atIndex:3];
+    [invocation setArgument:&options atIndex:4];
+    [invocation invoke];
+
+    NSArray<NSDictionary *> *deferredKits = @[@{@"id": @42, @"as": @{}}];
+    [connector setDeferredKitConfiguration:deferredKits];
+
+    [self waitForExpectations:@[configured] timeout:5.0];
+    XCTAssertEqualObjects(receivedConfigs, deferredKits);
+    XCTAssertNil([instance valueForKey:@"deferredKitConfiguration_PRIVATE"]);
 }
 
 @end
