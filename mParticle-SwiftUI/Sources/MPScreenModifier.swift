@@ -48,6 +48,7 @@ internal enum MPSwiftUIClaimBridge {
     internal static let releaseClaimKey = "__mp_swiftui_release_claim"
     internal static let claimNameKey = "__mp_swiftui_claim_name"
     internal static let claimIdKey = "__mp_swiftui_claim_id"
+    internal static let openingKey = "__mp_swiftui_opening"
 
     private typealias ClaimIMP = @convention(c) (AnyObject, Selector, NSString, NSDictionary?) -> Void
 
@@ -81,6 +82,15 @@ internal enum MPSwiftUIClaimBridge {
             payload[claimIdKey] = claimId
         }
         invoke(screenName: name, payload: payload.isEmpty ? nil : payload)
+    }
+
+    internal enum Opening: Int {
+        case stopped, built, appeared
+    }
+
+    /// Tells core how far a screen is that will be claimed under `claimId` as soon as SwiftUI attaches its view.
+    internal static func reportOpening(_ opening: Opening, claimId: String) {
+        invoke(screenName: "", payload: [openingKey: NSNumber(value: opening.rawValue), claimIdKey: claimId])
     }
 
     internal static func setNoTrack(_ disabled: Bool, controller: UIViewController?) {
@@ -150,9 +160,28 @@ internal final class MPHostContextBox {
     weak var noTrackController: UIViewController?
     var isAppeared = false
     var activeClaimId: String?
-    var pendingAppearClaim = false
+    /// Claim ID of a named visit that SwiftUI has built and that is not claimed yet.
+    private(set) var pendingClaimId: String?
     var lastClaimedKey: MPScreenClaimKey?
     var appliedNoTrack = false
+
+    func announcePendingClaim(_ opening: MPSwiftUIClaimBridge.Opening) {
+        let claimId = pendingClaimId ?? UUID().uuidString
+        pendingClaimId = claimId
+        MPSwiftUIClaimBridge.reportOpening(opening, claimId: claimId)
+    }
+
+    func withdrawPendingClaim() {
+        guard let claimId = pendingClaimId else { return }
+        pendingClaimId = nil
+        MPSwiftUIClaimBridge.reportOpening(.stopped, claimId: claimId)
+    }
+
+    func takeClaimId() -> String {
+        let claimId = pendingClaimId ?? UUID().uuidString
+        pendingClaimId = nil
+        return claimId
+    }
 
     deinit {
         if appliedNoTrack, let target = noTrackController {
@@ -181,22 +210,33 @@ internal struct MPScreenModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background(
-                MPHostAnchorRepresentable { controller, scene in
-                    if let controller {
-                        hostBox.controller = controller
+                MPHostAnchorRepresentable(
+                    onMake: {
+                        // Runs before any `onAppear` on the page, so an offer from there already finds this visit.
+                        if !hostBox.isAppeared && !name.isEmpty {
+                            hostBox.announcePendingClaim(.built)
+                        }
+                    },
+                    onResolve: { controller, scene in
+                        if let controller {
+                            hostBox.controller = controller
+                        }
+                        if let scene {
+                            hostBox.scene = scene
+                        }
+                        flushPendingClaimIfNeeded()
+                    },
+                    onDismantle: {
+                        hostBox.withdrawPendingClaim()
                     }
-                    if let scene {
-                        hostBox.scene = scene
-                    }
-                    flushPendingClaimIfNeeded()
-                }
+                )
                 .allowsHitTesting(false)
             )
             .onAppear {
                 handleAppear()
             }
             .onDisappear {
-                hostBox.pendingAppearClaim = false
+                hostBox.withdrawPendingClaim()
                 if let claimId = hostBox.activeClaimId {
                     MPSwiftUIClaimBridge.releaseClaim(
                         name: hostBox.lastClaimedKey?.name,
@@ -222,15 +262,14 @@ internal struct MPScreenModifier: ViewModifier {
         hostBox.isAppeared = true
         hostBox.lastClaimedKey = key
         guard !key.name.isEmpty else {
-            hostBox.pendingAppearClaim = false
+            hostBox.withdrawPendingClaim()
             return
         }
         if hostBox.controller == nil {
-            hostBox.pendingAppearClaim = true
+            hostBox.announcePendingClaim(.appeared)
             return
         }
-        hostBox.pendingAppearClaim = false
-        let claimId = UUID().uuidString
+        let claimId = hostBox.takeClaimId()
         hostBox.activeClaimId = claimId
         MPSwiftUIClaimBridge.claimScreen(
             name: key.name,
@@ -242,15 +281,14 @@ internal struct MPScreenModifier: ViewModifier {
     }
 
     private func flushPendingClaimIfNeeded() {
-        guard hostBox.pendingAppearClaim,
+        guard hostBox.pendingClaimId != nil,
               hostBox.isAppeared,
               hostBox.controller != nil,
               let key = hostBox.lastClaimedKey,
               !key.name.isEmpty else {
             return
         }
-        hostBox.pendingAppearClaim = false
-        let claimId = UUID().uuidString
+        let claimId = hostBox.takeClaimId()
         hostBox.activeClaimId = claimId
         MPSwiftUIClaimBridge.claimScreen(
             name: key.name,
@@ -265,9 +303,10 @@ internal struct MPScreenModifier: ViewModifier {
         guard hostBox.isAppeared, hostBox.lastClaimedKey != newKey else {
             return
         }
-        hostBox.pendingAppearClaim = false
         let previousName = hostBox.lastClaimedKey?.name
         hostBox.lastClaimedKey = newKey
+        // An offer that waits for the previous visit must not get the ID of this one.
+        hostBox.withdrawPendingClaim()
         guard !newKey.name.isEmpty else {
             if let claimId = hostBox.activeClaimId {
                 MPSwiftUIClaimBridge.releaseClaim(
@@ -281,10 +320,10 @@ internal struct MPScreenModifier: ViewModifier {
             return
         }
         if hostBox.controller == nil {
-            hostBox.pendingAppearClaim = true
+            hostBox.announcePendingClaim(.appeared)
             return
         }
-        let claimId = UUID().uuidString
+        let claimId = hostBox.takeClaimId()
         hostBox.activeClaimId = claimId
         MPSwiftUIClaimBridge.claimScreen(
             name: newKey.name,
@@ -388,13 +427,16 @@ internal final class MPHostAnchorView: UIView {
 }
 
 internal struct MPHostAnchorRepresentable: UIViewRepresentable {
+    let onMake: (() -> Void)?
     let onResolve: (UIViewController?, UIWindowScene?) -> Void
     let onDismantle: (() -> Void)?
 
     init(
+        onMake: (() -> Void)? = nil,
         onResolve: @escaping (UIViewController?, UIWindowScene?) -> Void,
         onDismantle: (() -> Void)? = nil
     ) {
+        self.onMake = onMake
         self.onResolve = onResolve
         self.onDismantle = onDismantle
     }
@@ -405,6 +447,7 @@ internal struct MPHostAnchorRepresentable: UIViewRepresentable {
         view.backgroundColor = .clear
         view.onResolve = onResolve
         view.onDismantle = onDismantle
+        onMake?()
         return view
     }
 

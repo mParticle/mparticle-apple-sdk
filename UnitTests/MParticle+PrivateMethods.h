@@ -27,11 +27,11 @@
                    controller:(nullable UIViewController *)controller
                         scene:(nullable UIWindowScene *)scene
                    completion:(nullable void (^)(BOOL))completion;
-- (void)mp_logSwiftUIClaimScreen:(NSString *)screenName
-                      attributes:(nullable NSDictionary<NSString *, id> *)attributes
-                      controller:(nullable UIViewController *)controller
-                           scene:(nullable UIWindowScene *)scene
-                      completion:(nullable void (^)(BOOL))completion;
+- (nullable NSString *)mp_logSwiftUIClaimScreen:(NSString *)screenName
+                                     attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                                     controller:(nullable UIViewController *)controller
+                                          scene:(nullable UIWindowScene *)scene
+                                     completion:(nullable void (^)(BOOL))completion;
 - (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
                                 attributes:(nullable NSDictionary<NSString *, id> *)attributes
                                 controller:(nullable UIViewController *)controller

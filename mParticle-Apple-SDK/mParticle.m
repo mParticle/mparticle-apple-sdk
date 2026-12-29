@@ -1236,25 +1236,25 @@ typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
                  completion:completion];
 }
 
-- (void)mp_logSwiftUIClaimScreen:(NSString *)screenName
-                      attributes:(nullable NSDictionary<NSString *, id> *)attributes
-                      controller:(nullable UIViewController *)controller
-                           scene:(nullable UIWindowScene *)scene
-                      completion:(nullable void (^)(BOOL))completion {
+- (nullable NSString *)mp_logSwiftUIClaimScreen:(NSString *)screenName
+                                     attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                                     controller:(nullable UIViewController *)controller
+                                          scene:(nullable UIWindowScene *)scene
+                                     completion:(nullable void (^)(BOOL))completion {
     if (screenName.length == 0) {
         if (completion) {
             completion(NO);
         }
-        return;
+        return nil;
     }
     MPEvent *event = [[MPEvent alloc] initWithName:screenName type:MPEventTypeNavigation];
     event.customAttributes = attributes.count > 0 ? [attributes copy] : nil;
     event.shouldUploadEvent = YES;
-    [self mp_logScreenEvent:event
-                     origin:MPScreenLoggingOriginSwiftUIClaim
-                 controller:controller
-                      scene:scene
-                 completion:completion];
+    return [self mp_logScreenEvent:event
+                            origin:MPScreenLoggingOriginSwiftUIClaim
+                        controller:controller
+                             scene:scene
+                        completion:completion];
 }
 
 - (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
@@ -1336,6 +1336,16 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
     UIWindowScene *scene = MPSwiftUIAttr(attributes, kKeys[1], [UIWindowScene class]);
     NSString *claimId = MPSwiftUIAttr(attributes, kKeys[5], [NSString class]);
     if (screenName.length == 0) {
+        NSNumber *opening = MPSwiftUIAttr(attributes, @"__mp_swiftui_opening", [NSNumber class]);
+        if (opening != nil) {
+            // 0: stopped opening, 1: built, 2: appeared.
+            if (opening.integerValue > 0 && claimId != nil) {
+                [MPAutoScreenTracker swiftUIScreenIsOpening:claimId appeared:opening.integerValue > 1];
+            } else {
+                [MPAutoScreenTracker swiftUIScreenStoppedOpening:claimId];
+            }
+            return;
+        }
         NSNumber *noTrack = MPSwiftUIAttr(attributes, kKeys[2], [NSNumber class]);
         if (noTrack != nil) {
             if (controller != nil) {
@@ -1354,6 +1364,7 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
         return;
     }
     if (self.stateMachine.optOut) {
+        [MPAutoScreenTracker swiftUIScreenStoppedOpening:claimId];
         return;
     }
     NSDictionary<NSString *, id> *cleanAttributes = nil;
@@ -1369,17 +1380,18 @@ static id MPSwiftUIAttr(NSDictionary *attrs, NSString *key, Class cls) {
                                                                         attributes:cleanAttributes
                                                                         controller:controller
                                                                              scene:scene];
-    [self mp_logSwiftUIClaimScreen:screenName
-                        attributes:cleanAttributes
-                        controller:controller
-                             scene:scene
-                        completion:^(BOOL succeeded) {
+    NSString *screenViewId = [self mp_logSwiftUIClaimScreen:screenName
+                                                 attributes:cleanAttributes
+                                                 controller:controller
+                                                      scene:scene
+                                                 completion:^(BOOL succeeded) {
         if (succeeded) {
             [[MPAutoScreenTracker shared] commitSwiftUIScreenClaimWithToken:claimToken controller:nil scene:nil];
         } else {
             [[MPAutoScreenTracker shared] rollbackSwiftUIScreenClaimWithToken:claimToken controller:nil scene:nil];
         }
     }];
+    [MPAutoScreenTracker swiftUIScreenWasClaimed:claimId controller:controller screenViewId:screenViewId];
 }
 
 - (nullable NSString *)mp_logScreenEvent:(MPEvent *)event

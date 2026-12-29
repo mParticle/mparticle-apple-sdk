@@ -101,6 +101,31 @@ private struct MPIdChangeTestView: View {
     }
 }
 
+private struct MPTestOpeningRecord: Equatable {
+    let opening: MPSwiftUIClaimBridge.Opening
+    let claimId: String?
+}
+
+private struct MPLateNameTestView: View {
+    @State private var name = ""
+
+    var body: some View {
+        Text("Late name")
+            .mpScreen(name)
+            .onAppear { name = "LateName" }
+    }
+}
+
+private struct MPEarlyIdChangeTestView: View {
+    @State private var itemId = "item-1"
+
+    var body: some View {
+        Text("Item \(itemId)")
+            .mpScreen("Product", id: itemId, attributes: ["item": itemId])
+            .onAppear { itemId = "item-2" }
+    }
+}
+
 private struct MPStateRouteTestView: View {
     @ObservedObject var model: MPScreenTestModel
 
@@ -329,6 +354,8 @@ private struct MPNoTrackHostView: View {
 
 final class MPScreenModifierTests: XCTestCase {
     private var recordedClaims: [MPTestClaimRecord] = []
+    private var claimCountsAtOpening: [Int] = []
+    private var openings: [MPTestOpeningRecord] = []
     private var activeWindows: [UIWindow] = []
     private var previousOptOut = false
     private var previousBackendController: Any?
@@ -339,6 +366,8 @@ final class MPScreenModifierTests: XCTestCase {
     override func setUp() {
         super.setUp()
         recordedClaims = []
+        claimCountsAtOpening = []
+        openings = []
         activeWindows = []
         let shared = MParticle.sharedInstance()
         previousOptOut = shared.optOut
@@ -350,7 +379,17 @@ final class MPScreenModifierTests: XCTestCase {
         previousManualLatchValues = snapshotManualScreenLatch()
         clearManualScreenLatch()
         MPSwiftUIClaimBridge.claimHandler = { [weak self] name, payload in
-            self?.recordedClaims.append(MPTestClaimRecord(name: name, payload: payload))
+            guard let self else { return }
+            if let value = payload?[MPSwiftUIClaimBridge.openingKey] as? Int,
+               let opening = MPSwiftUIClaimBridge.Opening(rawValue: value) {
+                claimCountsAtOpening.append(recordedClaims.count)
+                openings.append(MPTestOpeningRecord(
+                    opening: opening,
+                    claimId: payload?[MPSwiftUIClaimBridge.claimIdKey] as? String
+                ))
+                return
+            }
+            recordedClaims.append(MPTestClaimRecord(name: name, payload: payload))
         }
     }
 
@@ -545,6 +584,71 @@ final class MPScreenModifierTests: XCTestCase {
         XCTAssertEqual(screenClaims.first?.name, "HomeScreen")
         XCTAssertEqual(screenClaims.first?.payload?["tier"] as? String, "gold")
         XCTAssertTrue(screenClaims.first?.controller === controller)
+        // Core hears that the screen is opening before the claim, which waits for SwiftUI to attach the view.
+        XCTAssertEqual(claimCountsAtOpening, [0, 0])
+        let claimId = screenClaims.first?.payload?[MPSwiftUIClaimBridge.claimIdKey] as? String
+        XCTAssertNotNil(claimId)
+        XCTAssertEqual(openings, [
+            MPTestOpeningRecord(opening: .built, claimId: claimId),
+            MPTestOpeningRecord(opening: .appeared, claimId: claimId)
+        ])
+    }
+
+    func testScreenIsAnnouncedBeforeTheAppsOwnOnAppear() {
+        // SwiftUI calls this `onAppear` before the one of `.mpScreen`, and an app can ask for an offer in it.
+        var openingsInAppOnAppear: [MPTestOpeningRecord] = []
+        _ = host(
+            Text("Offer page")
+                .onAppear { openingsInAppOnAppear = self.openings }
+                .mpScreen("OfferPage")
+        )
+        XCTAssertEqual(openingsInAppOnAppear.map(\.opening), [.built])
+        let screenClaims = recordedClaims.filter { !$0.name.isEmpty }
+        XCTAssertEqual(screenClaims.count, 1)
+        XCTAssertEqual(
+            openingsInAppOnAppear.first?.claimId,
+            screenClaims.first?.payload?[MPSwiftUIClaimBridge.claimIdKey] as? String
+        )
+    }
+
+    func testIdThatChangesBeforeTheViewIsAttachedWithdrawsTheFirstVisit() {
+        _ = host(MPEarlyIdChangeTestView())
+        let screenClaims = recordedClaims.filter { !$0.name.isEmpty }
+        XCTAssertEqual(screenClaims.map { $0.payload?["item"] as? String }, ["item-2"])
+        XCTAssertEqual(openings.map(\.opening), [.built, .appeared, .stopped, .appeared])
+        XCTAssertEqual(Set(openings.prefix(3).map(\.claimId)).count, 1)
+        XCTAssertNotEqual(openings.first?.claimId, openings.last?.claimId)
+        XCTAssertEqual(
+            openings.last?.claimId,
+            screenClaims.first?.payload?[MPSwiftUIClaimBridge.claimIdKey] as? String
+        )
+    }
+
+    func testPendingClaimIsAnnouncedAndWithdrawnOnceWithOneClaimId() {
+        let box = MPHostContextBox()
+        box.withdrawPendingClaim()
+        XCTAssertTrue(openings.isEmpty)
+
+        box.announcePendingClaim(.built)
+        box.announcePendingClaim(.appeared)
+        let claimId = box.pendingClaimId
+        XCTAssertNotNil(claimId)
+        box.withdrawPendingClaim()
+        box.withdrawPendingClaim()
+        XCTAssertNil(box.pendingClaimId)
+        XCTAssertEqual(openings, [
+            MPTestOpeningRecord(opening: .built, claimId: claimId),
+            MPTestOpeningRecord(opening: .appeared, claimId: claimId),
+            MPTestOpeningRecord(opening: .stopped, claimId: claimId)
+        ])
+    }
+
+    func testNameThatArrivesBeforeTheViewIsAttachedAnnouncesItsClaim() {
+        _ = host(MPLateNameTestView())
+        let screenClaims = recordedClaims.filter { !$0.name.isEmpty }
+        XCTAssertEqual(screenClaims.map(\.name), ["LateName"])
+        let claimId = screenClaims.first?.payload?[MPSwiftUIClaimBridge.claimIdKey] as? String
+        XCTAssertEqual(openings, [MPTestOpeningRecord(opening: .appeared, claimId: claimId)])
     }
 
     func testMpScreenIgnoresEmptyName() {

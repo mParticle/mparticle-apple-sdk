@@ -157,6 +157,14 @@ typedef NS_ENUM(NSInteger, MPWrapperRouteScreenViewIdStatus) {
 + (BOOL)isControllerSkippedForScreenId:(UIViewController *)viewController;
 
 + (void)installAppearanceHooksIfNeeded;
+/// Marks that SwiftUI has built a `.mpScreen` page (`appeared` is `NO`) or that the page has appeared. Main thread only.
++ (void)swiftUIScreenIsOpening:(NSString *)claimId appeared:(BOOL)appeared;
+/// Gives a claimed page's ID to the early lookups that wait for it. Main thread only.
++ (void)swiftUIScreenWasClaimed:(nullable NSString *)claimId
+                     controller:(nullable UIViewController *)controller
+                   screenViewId:(nullable NSString *)screenViewId;
+/// Ends the wait for a page that will not be claimed. Main thread only.
++ (void)swiftUIScreenStoppedOpening:(nullable NSString *)claimId;
 + (void)seedAlreadyVisibleControllers;
 + (BOOL)hasViewControllerAppeared:(UIViewController *)viewController;
 + (void)waitForViewDidAppear:(UIViewController *)viewController

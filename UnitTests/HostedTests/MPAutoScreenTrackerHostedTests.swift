@@ -2184,6 +2184,247 @@ final class MPAutoScreenTrackerHostedTests: XCTestCase {
         ])
     }
 
+    /// Runs early lookups against a real window and plays the calls of `.mpScreen` pages.
+    private final class EarlyPlacementProbe {
+        let idManager = MPScreenViewIdManager(
+            autoTrackingEnabled: true,
+            snapshotProvider: {
+                MPScreenViewIdManager.resolveVisibleScreenSnapshot(autoTrackingEnabled: true)
+            }
+        )
+        lazy var stateMachine = EarlyPlacementTestStateMachine(idManager: idManager, autoTrackingEnabled: true)
+
+        func lookUp(_ done: @escaping (String?) -> Void) {
+            MPAutoScreenTracker.resolveEarlyPlacementScreenViewId(
+                withStateMachine: stateMachine,
+                capturedGeneration: stateMachine.screenViewIdGeneration(),
+                completion: done
+            )
+        }
+
+        /// Logs the page view of a SwiftUI page and returns its ID.
+        func claim(_ claimId: String, controller: UIViewController) -> String? {
+            let token = MPAutoScreenTracker.shared.claimSwiftUIScreenRaw(
+                name: claimId,
+                claimId: claimId,
+                attributes: nil,
+                controller: controller,
+                scene: nil
+            )
+            let screenViewId = idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+            MPAutoScreenTracker.shared.rollbackSwiftUIScreenClaim(token: token, controller: controller, scene: nil)
+            MPAutoScreenTracker.swiftUIScreenWasClaimed(claimId, controller: controller, screenViewId: screenViewId)
+            return screenViewId
+        }
+    }
+
+    func testEarlyPlacementWaitsOnlyWhileSwiftUIScreenIsOpening() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+
+        let probe = EarlyPlacementProbe()
+        let previousId = probe.idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+        XCTAssertNotNil(previousId)
+        var results: [String?] = []
+
+        // 1. No page is opening: the current ID is used without a wait.
+        probe.lookUp { results.append($0) }
+        drainMainQueue(description: "lookup without an opening page")
+        XCTAssertEqual(results, [previousId])
+
+        // 2. A page that is claimed ends the wait on the next main-queue turn, with its own ID.
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("pushed", appeared: true)
+        probe.lookUp { results.append($0) }
+        waitForLifecyclePass(0.05)
+        XCTAssertTrue(results.isEmpty)
+        let pushedId = probe.claim("pushed", controller: home)
+        XCTAssertNotNil(pushedId)
+        XCTAssertNotEqual(pushedId, previousId)
+        XCTAssertTrue(results.isEmpty)
+        drainMainQueue(description: "lookup after the claim")
+        XCTAssertEqual(results, [pushedId])
+
+        // 3. A page that disappears before its claim ends the wait on the next main-queue turn. It has no ID.
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("withdrawn", appeared: true)
+        probe.lookUp { results.append($0) }
+        drainMainQueue(description: "lookup waits for a page that disappears")
+        XCTAssertTrue(results.isEmpty)
+        MPAutoScreenTracker.swiftUIScreenStoppedOpening("withdrawn")
+        drainMainQueue(description: "lookup after the page disappeared")
+        XCTAssertEqual(results, [nil])
+
+        // 4. A page that is never claimed ends the wait by itself.
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("never claimed", appeared: true)
+        let neverClaimed = expectation(description: "wait ends by itself")
+        probe.lookUp {
+            results.append($0)
+            neverClaimed.fulfill()
+        }
+        drainMainQueue(description: "lookup waits for a page that is never claimed")
+        XCTAssertTrue(results.isEmpty)
+        wait(for: [neverClaimed], timeout: 1.0)
+        XCTAssertEqual(results, [nil])
+
+        // 5. Opt-out during the wait returns no ID.
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("opt-out", appeared: true)
+        probe.lookUp { results.append($0) }
+        drainMainQueue(description: "lookup waits before the opt-out")
+        XCTAssertTrue(results.isEmpty)
+        probe.stateMachine.optOut = true
+        MPAutoScreenTracker.swiftUIScreenStoppedOpening("opt-out")
+        drainMainQueue(description: "lookup after the opt-out")
+        XCTAssertEqual(results, [nil])
+
+        // 6. A generation change during the wait returns no ID, also when the page is claimed.
+        probe.stateMachine.optOut = false
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("cleared", appeared: true)
+        probe.lookUp { results.append($0) }
+        drainMainQueue(description: "lookup waits before the generation change")
+        XCTAssertTrue(results.isEmpty)
+        probe.idManager.clear()
+        _ = probe.claim("cleared", controller: home)
+        drainMainQueue(description: "lookup after the generation change")
+        XCTAssertEqual(results, [nil])
+    }
+
+    func testEarlyPlacementUsesTheIdOfItsOwnSwiftUIScreen() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+        let probe = EarlyPlacementProbe()
+        XCTAssertNotNil(probe.idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false))
+        var results: [String?] = []
+
+        // An offer can run before the `onAppear` of `.mpScreen` on the same page. The page is already built then.
+        MPAutoScreenTracker.swiftUIScreenIsOpening("own", appeared: false)
+        probe.lookUp { results.append($0) }
+        MPAutoScreenTracker.swiftUIScreenIsOpening("own", appeared: true)
+        drainMainQueue(description: "lookup waits for its page")
+        XCTAssertTrue(results.isEmpty)
+
+        // Another page is claimed first: the lookup keeps its own page.
+        let otherId = probe.claim("other", controller: home)
+        drainMainQueue(description: "other page is claimed")
+        XCTAssertTrue(results.isEmpty)
+        let ownId = probe.claim("own", controller: home)
+        drainMainQueue(description: "own page is claimed")
+        XCTAssertNotNil(ownId)
+        XCTAssertNotEqual(ownId, otherId)
+        XCTAssertEqual(results, [ownId])
+
+        // The page is visible when it asks. A page that opens before the queued lookup runs does not count.
+        results = []
+        probe.lookUp { results.append($0) }
+        MPAutoScreenTracker.swiftUIScreenIsOpening("next", appeared: true)
+        drainMainQueue(description: "lookup of the visible page")
+        XCTAssertEqual(results, [ownId])
+        _ = probe.claim("next", controller: home)
+
+        // SwiftUI built a page that it does not show: the visible page keeps its ID, without a wait.
+        let visibleId = probe.claim("visible", controller: home)
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("not shown", appeared: false)
+        probe.lookUp { results.append($0) }
+        drainMainQueue(description: "lookup next to a page that is not shown")
+        XCTAssertEqual(results, [visibleId])
+        MPAutoScreenTracker.swiftUIScreenStoppedOpening("not shown")
+
+        // The claim logs a page view without an ID: no ID, not the ID of the page below.
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("overlay", appeared: true)
+        probe.lookUp { results.append($0) }
+        MPAutoScreenTracker.swiftUIScreenWasClaimed("overlay", controller: home, screenViewId: nil)
+        drainMainQueue(description: "overlay is claimed")
+        XCTAssertEqual(results, [nil])
+    }
+
+    func testEarlyPlacementReturnsNoIdWhenItsSwiftUIScreenIsUnknownOrGone() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        let home = RealWindowHomeViewController()
+        let window = makeTestWindow(rootViewController: home)
+        defer { teardownWindow(window) }
+        home.viewDidAppear(false)
+        let probe = EarlyPlacementProbe()
+        XCTAssertNotNil(probe.idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false))
+        var results: [String?] = []
+
+        // Two pages are opening when the offer is requested: it can belong to either of them.
+        MPAutoScreenTracker.swiftUIScreenIsOpening("first", appeared: true)
+        MPAutoScreenTracker.swiftUIScreenIsOpening("second", appeared: true)
+        probe.lookUp { results.append($0) }
+        _ = probe.claim("second", controller: home)
+        _ = probe.claim("first", controller: home)
+        drainMainQueue(description: "two pages are opening")
+        XCTAssertEqual(results, [nil])
+
+        // Another page is logged before the queued lookup runs, then the page of the offer disappears.
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("gone", appeared: true)
+        probe.lookUp { results.append($0) }
+        _ = probe.claim("replacement", controller: home)
+        drainMainQueue(description: "lookup waits for the page that disappears")
+        XCTAssertTrue(results.isEmpty)
+        MPAutoScreenTracker.swiftUIScreenStoppedOpening("gone")
+        drainMainQueue(description: "page disappeared after another page was logged")
+        XCTAssertEqual(results, [nil])
+
+        // A manual screen is logged on the same controller during the wait, then the page disappears.
+        results = []
+        MPAutoScreenTracker.swiftUIScreenIsOpening("gone again", appeared: true)
+        probe.lookUp { results.append($0) }
+        drainMainQueue(description: "lookup waits before the manual screen")
+        XCTAssertNotNil(probe.idManager.mintOrAdoptScreenViewId(callerId: "manual", optOut: false))
+        MPAutoScreenTracker.swiftUIScreenStoppedOpening("gone again")
+        drainMainQueue(description: "page disappeared after a manual screen")
+        XCTAssertEqual(results, [nil])
+    }
+
+    func testEarlyPlacementWaitsForSwiftUIScreenThatOpensBeforeItsControllerAppears() {
+        MPAutoScreenTracker.installAppearanceHooksIfNeeded()
+        // The page that opens during the wait is on the controller of the offer, or on another one.
+        for isOwnPage in [true, false] {
+            let root = RealWindowHomeViewController()
+            let nav = RealWindowNavController(rootViewController: root)
+            let window = makeTestWindow(rootViewController: nav)
+            defer { teardownWindow(window) }
+            root.viewDidAppear(false)
+            let probe = EarlyPlacementProbe()
+            XCTAssertNotNil(probe.idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false))
+
+            let pushed = RealWindowSheetViewController()
+            pushed.loadViewIfNeeded()
+            pushed.viewDidDisappear(false)
+            nav.pushViewController(pushed, animated: false)
+            window.layoutIfNeeded()
+
+            var results: [String?] = []
+            probe.lookUp { results.append($0) }
+            drainMainQueue(description: "lookup waits for viewDidAppear")
+            XCTAssertTrue(results.isEmpty)
+            let controllerId = probe.idManager.mintOrAdoptScreenViewId(callerId: nil, optOut: false)
+            XCTAssertNotNil(controllerId)
+            MPAutoScreenTracker.swiftUIScreenIsOpening("late", appeared: true)
+            pushed.viewDidAppear(false)
+            drainMainQueue(description: "lookup waits for the claim")
+            XCTAssertTrue(results.isEmpty)
+            let claimedId = probe.claim("late", controller: isOwnPage ? pushed : UIViewController())
+            drainMainQueue(description: "page is claimed")
+            XCTAssertNotNil(claimedId)
+            XCTAssertNotEqual(claimedId, controllerId)
+            XCTAssertEqual(results, [isOwnPage ? claimedId : controllerId])
+        }
+    }
+
     func testEarlyPlacementViewDidLoadOnModalWaitsForAppearAndNeverUsesPreviousPageId() {
         MPAutoScreenTracker.installAppearanceHooksIfNeeded()
         let previousTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride

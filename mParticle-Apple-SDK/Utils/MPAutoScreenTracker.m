@@ -15,11 +15,11 @@ NS_ASSUME_NONNULL_BEGIN
                    controller:(nullable UIViewController *)controller
                         scene:(nullable UIWindowScene *)scene
                    completion:(nullable void (^)(BOOL))completion;
-- (void)mp_logSwiftUIClaimScreen:(NSString *)screenName
-                      attributes:(nullable NSDictionary<NSString *, id> *)attributes
-                      controller:(nullable UIViewController *)controller
-                           scene:(nullable UIWindowScene *)scene
-                      completion:(nullable void (^)(BOOL))completion;
+- (nullable NSString *)mp_logSwiftUIClaimScreen:(NSString *)screenName
+                                     attributes:(nullable NSDictionary<NSString *, id> *)attributes
+                                     controller:(nullable UIViewController *)controller
+                                          scene:(nullable UIWindowScene *)scene
+                                     completion:(nullable void (^)(BOOL))completion;
 - (nullable NSString *)mp_logWrapperScreen:(NSString *)screenName
                                 attributes:(nullable NSDictionary<NSString *, id> *)attributes
                                 controller:(nullable UIViewController *)controller
@@ -80,6 +80,76 @@ static NSMapTable<UIViewController *, NSMutableArray *> *sViewDidAppearWaiters =
 @end
 
 static const NSTimeInterval kMPWrapperMissingRouteWarningDelay = 5.0;
+// Longest time an early lookup waits for the page view of a SwiftUI screen.
+static const NSTimeInterval kMPSwiftUIScreenOpeningTimeout = 0.5;
+
+/// A SwiftUI `.mpScreen` page, from the moment SwiftUI builds it until it is claimed or gone. Main thread only.
+@interface MPSwiftUIOpening : NSObject
+@property (nonatomic, copy) NSString *claimId;
+/// SwiftUI can build a page without showing it. Only a page that appeared can own an offer.
+@property (nonatomic, assign) BOOL appeared;
+@property (nonatomic, assign) BOOL claimed;
+@property (nonatomic, copy, nullable) NSString *screenViewId;
+@property (nonatomic, weak, nullable) UIViewController *controller;
+@property (nonatomic, strong, nullable) NSMutableArray<dispatch_block_t> *waiters;
+@end
+
+@implementation MPSwiftUIOpening
+@end
+
+static NSArray<MPSwiftUIOpening *> *sSwiftUIOpenings;
+
+static NSArray<MPSwiftUIOpening *> *MPCurrentSwiftUIOpenings(void) {
+    return sSwiftUIOpenings ?: @[];
+}
+
+static MPSwiftUIOpening * _Nullable MPFindSwiftUIOpening(NSString * _Nullable claimId) {
+    for (MPSwiftUIOpening *opening in sSwiftUIOpenings) {
+        if ([opening.claimId isEqualToString:claimId]) return opening;
+    }
+    return nil;
+}
+
+static NSArray<MPSwiftUIOpening *> *MPAppearedOpenings(NSArray<MPSwiftUIOpening *> *openings) {
+    return [openings filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"appeared == YES"]];
+}
+
+/// Ends the wait of one page. Its lookups continue on the next main-queue turn, outside SwiftUI's view update.
+static void MPFinishSwiftUIOpening(MPSwiftUIOpening * _Nullable opening) {
+    if (!opening) return;
+    sSwiftUIOpenings = [sSwiftUIOpenings filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF != %@", opening]];
+    for (dispatch_block_t waiter in opening.waiters) {
+        dispatch_async(dispatch_get_main_queue(), waiter);
+    }
+    opening.waiters = nil;
+}
+
+/// Calls `done` once, when the page is claimed, disappears or times out, or at `deadline`.
+static void MPWaitForSwiftUIOpening(MPSwiftUIOpening *opening, CFTimeInterval deadline, dispatch_block_t done) {
+    NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+    if (opening.waiters == nil || remaining <= 0.0) {
+        done();
+        return;
+    }
+    __block dispatch_block_t pending = [done copy];
+    dispatch_block_t finish = ^{
+        dispatch_block_t block = pending;
+        pending = nil;
+        if (block) block();
+    };
+    [opening.waiters addObject:finish];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), dispatch_get_main_queue(), finish);
+}
+
+static UIViewController * _Nullable MPEarlyPlacementTopController(id stateMachine, BOOL * _Nullable isAmbiguous, BOOL * _Nullable isOverlay) {
+    if (![stateMachine respondsToSelector:@selector(mp_topVisibleControllerForEarlyPlacement:isOverlay:)]) return nil;
+    return [(MPStateMachine_PRIVATE *)stateMachine mp_topVisibleControllerForEarlyPlacement:isAmbiguous isOverlay:isOverlay];
+}
+
+static BOOL MPIsEarlyPlacementCurrent(id<MPStateMachineProtocol> _Nullable stateMachine, uint64_t capturedGeneration) {
+    return stateMachine != nil && !stateMachine.optOut && [stateMachine screenViewIdGeneration] == capturedGeneration;
+}
+
 static NSString *const kMPWrapperMissingRouteWarning =
     @"Automatic screen tracking is enabled on a wrapper host, but no wrapper route has been reported. "
     @"Attach your wrapper SDK's navigation tracking helper (or report routes via mp_reportWrapperRoute) so screen views are logged.";
@@ -3293,6 +3363,35 @@ static void MPInstallHooksOnce(void) {
     });
 }
 
++ (void)swiftUIScreenIsOpening:(NSString *)claimId appeared:(BOOL)appeared {
+    MPSwiftUIOpening *opening = MPFindSwiftUIOpening(claimId);
+    if (!opening) {
+        opening = [[MPSwiftUIOpening alloc] init];
+        opening.claimId = claimId;
+        opening.waiters = [[NSMutableArray alloc] init];
+        sSwiftUIOpenings = [MPCurrentSwiftUIOpenings() arrayByAddingObject:opening];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kMPSwiftUIScreenOpeningTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MPFinishSwiftUIOpening(MPFindSwiftUIOpening(claimId));
+        });
+    }
+    opening.appeared = opening.appeared || appeared;
+}
+
++ (void)swiftUIScreenWasClaimed:(nullable NSString *)claimId
+                     controller:(nullable UIViewController *)controller
+                   screenViewId:(nullable NSString *)screenViewId {
+    MPSwiftUIOpening *opening = MPFindSwiftUIOpening(claimId);
+    opening.appeared = YES;
+    opening.claimed = YES;
+    opening.controller = controller;
+    opening.screenViewId = screenViewId;
+    MPFinishSwiftUIOpening(opening);
+}
+
++ (void)swiftUIScreenStoppedOpening:(nullable NSString *)claimId {
+    MPFinishSwiftUIOpening(MPFindSwiftUIOpening(claimId));
+}
+
 + (void)resolveEarlyPlacementScreenViewIdWithStateMachine:(id)stateMachine
                                        capturedGeneration:(uint64_t)capturedGeneration
                                                completion:(void (^)(NSString * _Nullable screenViewId))completion {
@@ -3311,9 +3410,26 @@ static void MPInstallHooksOnce(void) {
                                                completion:(void (^)(NSString * _Nullable screenViewId))completion {
     if (!completion) return;
     id<MPStateMachineProtocol> sm = stateMachine;
+    // SwiftUI builds a page before it runs any `onAppear` on it, so the page of this offer is in the list already.
+    NSArray<MPSwiftUIOpening *> *requestOpenings = [NSThread isMainThread] ? MPCurrentSwiftUIOpenings() : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!sm || sm.optOut || [sm screenViewIdGeneration] != capturedGeneration) {
+        if (!MPIsEarlyPlacementCurrent(sm, capturedGeneration)) {
             completion(nil);
+            return;
+        }
+        NSArray<MPSwiftUIOpening *> *openings = MPAppearedOpenings(requestOpenings ?: MPCurrentSwiftUIOpenings());
+        if (openings.count > 1) {
+            // Two pages are opening: the offer can belong to either of them.
+            completion(nil);
+            return;
+        }
+        MPSwiftUIOpening *opening = openings.firstObject;
+        if (opening) {
+            MPWaitForSwiftUIOpening(opening, deadline, ^{
+                BOOL isAmbiguous = NO;
+                MPEarlyPlacementTopController(sm, &isAmbiguous, NULL);
+                completion(!isAmbiguous && MPIsEarlyPlacementCurrent(sm, capturedGeneration) ? opening.screenViewId : nil);
+            });
             return;
         }
         if (![(id)sm respondsToSelector:@selector(mp_topVisibleControllerForEarlyPlacement:isOverlay:)]) {
@@ -3322,7 +3438,7 @@ static void MPInstallHooksOnce(void) {
         }
         BOOL isAmbiguous = NO;
         BOOL isOverlay = NO;
-        UIViewController *topVC = [(MPStateMachine_PRIVATE *)sm mp_topVisibleControllerForEarlyPlacement:&isAmbiguous isOverlay:&isOverlay];
+        UIViewController *topVC = MPEarlyPlacementTopController(sm, &isAmbiguous, &isOverlay);
         if (isAmbiguous || topVC == nil) {
             completion(nil);
             return;
@@ -3341,14 +3457,12 @@ static void MPInstallHooksOnce(void) {
         __weak UIViewController *weakTop = topVC;
         [self waitForViewDidAppear:topVC timeout:remaining completion:^(BOOL appeared) {
             void (^finish)(void) = ^{
-                if (!sm ||
-                    sm.optOut ||
-                    [sm screenViewIdGeneration] != capturedGeneration) {
+                if (!MPIsEarlyPlacementCurrent(sm, capturedGeneration)) {
                     completion(nil);
                     return;
                 }
                 BOOL nowAmbiguous = NO;
-                UIViewController *nowTop = [(MPStateMachine_PRIVATE *)sm mp_topVisibleControllerForEarlyPlacement:&nowAmbiguous isOverlay:nil];
+                UIViewController *nowTop = MPEarlyPlacementTopController(sm, &nowAmbiguous, NULL);
                 UIViewController *expectedTop = weakTop;
                 if (nowAmbiguous || nowTop == nil || expectedTop == nil || nowTop != expectedTop) {
                     completion(nil);
@@ -3359,7 +3473,29 @@ static void MPInstallHooksOnce(void) {
                     completion(nil);
                     return;
                 }
-                completion([sm resolvePlacementScreenViewIdWithCallerId:nil]);
+                NSString *screenViewId = [sm resolvePlacementScreenViewIdWithCallerId:nil];
+                NSArray<MPSwiftUIOpening *> *lateOpenings = MPAppearedOpenings(MPCurrentSwiftUIOpenings());
+                if (lateOpenings.count == 0) {
+                    completion(screenViewId);
+                    return;
+                }
+                if (lateOpenings.count > 1) {
+                    completion(nil);
+                    return;
+                }
+                // The SwiftUI content of this controller can still wait for its claim. A page on another controller does not count.
+                MPSwiftUIOpening *late = lateOpenings.firstObject;
+                MPWaitForSwiftUIOpening(late, deadline, ^{
+                    if (!late.claimed || !MPIsEarlyPlacementCurrent(sm, capturedGeneration)) {
+                        completion(nil);
+                        return;
+                    }
+                    UIViewController *top = weakTop;
+                    UIViewController *claimed = late.controller;
+                    BOOL isOwnPage = top != nil && claimed != nil &&
+                        (MPIsSameOrParentDescendant(claimed, top) || MPIsSameOrParentDescendant(top, claimed));
+                    completion(isOwnPage ? late.screenViewId : screenViewId);
+                });
             };
             if ([NSThread isMainThread]) {
                 finish();

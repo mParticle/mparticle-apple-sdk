@@ -227,7 +227,7 @@ final class MParticleScreenEventTests: MParticleTestBase {
         state.optOut = false
         let controller = UIViewController()
 
-        mparticle.mp_logSwiftUIClaimScreen(
+        _ = mparticle.mp_logSwiftUIClaimScreen(
             "Product",
             attributes: ["sku": "sku-42"],
             controller: controller,
