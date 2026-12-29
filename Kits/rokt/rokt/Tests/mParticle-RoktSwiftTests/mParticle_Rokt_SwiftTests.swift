@@ -511,19 +511,22 @@ private final class LayoutProfileUser: FilteredMParticleUser {
     var stored: [String: Any]
     var userConsentState: MPConsentState?
     var deviceConsentState: MPConsentState?
+    private let storedUserID: NSNumber
 
     init(
         stored: [String: Any],
         userConsentState: MPConsentState? = nil,
-        deviceConsentState: MPConsentState? = nil
+        deviceConsentState: MPConsentState? = nil,
+        userID: NSNumber = 123
     ) {
         self.stored = stored
         self.userConsentState = userConsentState
         self.deviceConsentState = deviceConsentState
+        self.storedUserID = userID
         super.init()
     }
 
-    override var userId: NSNumber { 123 }
+    override var userId: NSNumber { storedUserID }
     override var userIdentities: [NSNumber: String] {
         [NSNumber(value: MPIdentity.email.rawValue): "ada@example.com"]
     }
@@ -533,22 +536,26 @@ private final class LayoutProfileUser: FilteredMParticleUser {
 
 private final class LayoutProfileKitAPI: MPKitAPI {
     let user: LayoutProfileUser
+    private let currentUserProvider: (() -> LayoutProfileUser)?
     var removedKeys: [String] = []
 
-    init(user: LayoutProfileUser) {
+    init(user: LayoutProfileUser, currentUserProvider: (() -> LayoutProfileUser)? = nil) {
         self.user = user
+        self.currentUserProvider = currentUserProvider
         super.init()
     }
 
-    override func getCurrentUser(withKit kit: any MPKitProtocol) -> FilteredMParticleUser { user }
+    override func getCurrentUser(withKit kit: any MPKitProtocol) -> FilteredMParticleUser {
+        currentUserProvider?() ?? user
+    }
 
     override func setUserAttribute(_ key: String, value: Any, for filteredUser: FilteredMParticleUser) {
-        user.stored[key] = value
+        (filteredUser as? LayoutProfileUser ?? user).stored[key] = value
     }
 
     override func removeUserAttribute(_ key: String, for filteredUser: FilteredMParticleUser) {
         removedKeys.append(key)
-        user.stored.removeValue(forKey: key)
+        (filteredUser as? LayoutProfileUser ?? user).stored.removeValue(forKey: key)
     }
 }
 
@@ -716,6 +723,639 @@ struct mParticle_Rokt_SwiftTests {
             #expect(resolvedByBridge["screen_view_id"] == "layout-resolved-sv-1")
             #expect(user.stored["screen_view_id"] == nil)
         }
+        withExtendedLifetime(owner) {}
+    }
+
+    private static func withEarlyPlacementDeferralBridge<T>(
+        shouldDefer: Bool,
+        resolve: @escaping (
+            String?,
+            @escaping (MPRoktKitImplementation.EarlyPlacementScreenViewIdResult) -> Void
+        ) -> Void,
+        body: () throws -> T
+    ) rethrows -> T {
+        let originalShouldDefer = MPRoktKitImplementation.shouldDeferEarlyPlacementBridge
+        let originalResolve = MPRoktKitImplementation.resolveEarlyPlacementScreenViewIdBridge
+        MPRoktKitImplementation.shouldDeferEarlyPlacementBridge = { _ in shouldDefer }
+        MPRoktKitImplementation.resolveEarlyPlacementScreenViewIdBridge = resolve
+        defer {
+            MPRoktKitImplementation.shouldDeferEarlyPlacementBridge = originalShouldDefer
+            MPRoktKitImplementation.resolveEarlyPlacementScreenViewIdBridge = originalResolve
+        }
+        return try body()
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func layoutWaitPreservesOfferAndPageIdAcrossUserChangeAndDropsOnWorkspaceOrOptOut() throws {
+        let anon = LayoutIdentityUser(userID: 123, email: nil)
+        let userA = LayoutIdentityUser(userID: 101, email: "old@example.invalid")
+        let userB = LayoutIdentityUser(userID: 202, email: "new@example.invalid")
+        let sameUser = LayoutIdentityUser(userID: 456, email: "ada@example.com")
+        let identity = LayoutIdentityClient(currentUser: userA)
+        let profileUser = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: profileUser)
+        let owner = MPKitRokt()
+        let implementation = MPRoktKitImplementation(
+            roktClient: LayoutRoktClient(),
+            identityClient: identity
+        )
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        let wasOptOut = MParticle.sharedInstance().optOut
+        defer {
+            MParticle.sharedInstance().optOut = wasOptOut
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+        MParticle.sharedInstance().optOut = false
+        implementation.filterUserAttributes = { attributes, user in
+            user.userAttributes.merging(attributes) { _, call in call }
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        typealias EarlyCompletion = (MPRoktKitImplementation.EarlyPlacementScreenViewIdResult) -> Void
+        var capturedCompletions: [EarlyCompletion] = []
+
+        try Self.withEarlyPlacementDeferralBridge(
+            shouldDefer: true,
+            resolve: { _, completion in
+                capturedCompletions.append(completion)
+            },
+            body: {
+                let layout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "deferred_layout",
+                    attributes: ["confirmationref": "ORDER-20"]
+                )
+                _ = layout
+                let preparer = try #require(capturedPreparer)
+
+                // 1. Workspace change during the wait completes with nil.
+                var workspaceChangeResult: [String: String]? = ["sentinel": "1"]
+                var workspaceChangeCompleted = false
+                preparer { result in
+                    workspaceChangeResult = result
+                    workspaceChangeCompleted = true
+                }
+                try #require(capturedCompletions.count == 1)
+                _ = implementation.clearSession()
+                capturedCompletions[0](.resolved("layout-stale-sv-1"))
+                #expect(workspaceChangeCompleted)
+                #expect(workspaceChangeResult == nil)
+
+                // 2. Opt-out during the wait completes with nil.
+                var optOutResult: [String: String]? = ["sentinel": "1"]
+                var optOutCompleted = false
+                let optOutLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "deferred_optout_layout",
+                    attributes: ["confirmationref": "ORDER-20B"]
+                )
+                _ = optOutLayout
+                let optOutPreparer = try #require(capturedPreparer)
+                optOutPreparer { result in
+                    optOutResult = result
+                    optOutCompleted = true
+                }
+                try #require(capturedCompletions.count == 2)
+                MParticle.sharedInstance().optOut = true
+                capturedCompletions[1](.resolved("layout-optout-sv-2"))
+                #expect(optOutCompleted)
+                #expect(optOutResult == nil)
+
+                // 3. Opt-out and back in before callback discards the preparation when core cancels.
+                MParticle.sharedInstance().optOut = false
+                var optOutBounceResult: [String: String]? = ["sentinel": "1"]
+                var optOutBounceCompleted = false
+                let optOutBounceLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "deferred_optout_bounce_layout",
+                    attributes: ["confirmationref": "ORDER-20C"]
+                )
+                _ = optOutBounceLayout
+                let optOutBouncePreparer = try #require(capturedPreparer)
+                optOutBouncePreparer { result in
+                    optOutBounceResult = result
+                    optOutBounceCompleted = true
+                }
+                try #require(capturedCompletions.count == 3)
+                MParticle.sharedInstance().optOut = true
+                MParticle.sharedInstance().optOut = false
+                capturedCompletions[2](.cancelled)
+                #expect(optOutBounceCompleted)
+                #expect(optOutBounceResult == nil)
+
+                // 4. Switching between two known accounts during the wait completes with nil.
+                let switchLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "deferred_account_switch_layout",
+                    attributes: ["confirmationref": "ORDER-20D"]
+                )
+                _ = switchLayout
+                let switchPreparer = try #require(capturedPreparer)
+                var switchResults: [[String: String]?] = []
+                switchPreparer { switchResults.append($0) }
+                try #require(capturedCompletions.count == 4)
+                identity.currentUser = userB
+                capturedCompletions[3](.resolved("layout-deferred-sv-3"))
+                try #require(switchResults.count == 1)
+                #expect(switchResults[0] == nil)
+
+                // 5. Anonymous sign-in during the wait prepares again for the signed-in user
+                // while reusing the original page ID without starting another lookup.
+                identity.currentUser = anon
+                let anonSignInLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "deferred_anon_signin_layout",
+                    attributes: ["confirmationref": "ORDER-20E"]
+                )
+                _ = anonSignInLayout
+                let anonSignInPreparer = try #require(capturedPreparer)
+                var anonSignInResults: [[String: String]?] = []
+                anonSignInPreparer { anonSignInResults.append($0) }
+                try #require(capturedCompletions.count == 5)
+                identity.currentUser = userB
+                capturedCompletions[4](.resolved("layout-deferred-sv-4"))
+                #expect(capturedCompletions.count == 5)
+                #expect(anonSignInResults.count == 1)
+                #expect(anonSignInResults.first??["screen_view_id"] == "layout-deferred-sv-4")
+                #expect(profileUser.stored["screen_view_id"] == nil)
+
+                // 6. Same-person identify during the wait prepares again and keeps the offer
+                // and original page ID without starting another lookup.
+                identity.currentUser = anon
+                let samePersonLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "deferred_same_person_layout",
+                    attributes: ["email": "ada@example.com", "confirmationref": "ORDER-20F"]
+                )
+                _ = samePersonLayout
+                let samePersonPreparer = try #require(capturedPreparer)
+                var samePersonResults: [[String: String]?] = []
+                samePersonPreparer { samePersonResults.append($0) }
+                try #require(capturedCompletions.count == 6)
+                identity.currentUser = sameUser
+                capturedCompletions[5](.resolved("layout-deferred-sv-5"))
+                #expect(capturedCompletions.count == 6)
+                #expect(samePersonResults.count == 1)
+                #expect(samePersonResults.first??["screen_view_id"] == "layout-deferred-sv-5")
+                #expect(profileUser.stored["screen_view_id"] == nil)
+
+                // 7. A layout without attributes has no owner, so any user change prepares again
+                // with the new user's profile and reuses the original page ID without another lookup.
+                let anonProfileUser = LayoutProfileUser(
+                    stored: ["firstname": "AnonFirst", "anon_only": "yes"],
+                    userID: 123
+                )
+                let userBProfileUser = LayoutProfileUser(
+                    stored: ["firstname": "NewFirst"],
+                    userID: 202
+                )
+                let emptyKitAPI = LayoutProfileKitAPI(user: anonProfileUser) {
+                    identity.currentUser === userB ? userBProfileUser : anonProfileUser
+                }
+                implementation.setContext(owner: owner, kitAPI: emptyKitAPI)
+                defer {
+                    implementation.setContext(owner: owner, kitAPI: kitAPI)
+                    withExtendedLifetime(emptyKitAPI) {}
+                }
+                identity.currentUser = anon
+                let emptyLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "deferred_empty_attributes_layout",
+                    attributes: [:]
+                )
+                _ = emptyLayout
+                let emptyPreparer = try #require(capturedPreparer)
+                var emptyResults: [[String: String]?] = []
+                emptyPreparer { emptyResults.append($0) }
+                try #require(capturedCompletions.count == 7)
+                identity.currentUser = userB
+                capturedCompletions[6](.resolved("layout-deferred-sv-6"))
+                #expect(capturedCompletions.count == 7)
+                #expect(emptyResults.count == 1)
+                #expect(emptyResults.first??["screen_view_id"] == "layout-deferred-sv-6")
+                #expect(emptyResults.first??["firstname"] == "NewFirst")
+                #expect(emptyResults.first??["anon_only"] == nil)
+                #expect(anonProfileUser.stored["screen_view_id"] == nil)
+                #expect(userBProfileUser.stored["screen_view_id"] == nil)
+            }
+        )
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func layoutWaitRetriesWhenConsentOrProfilePrivacyChangesDuringWait() throws {
+        let user = LayoutProfileUser(
+            stored: ["firstname": "Ada"],
+            userConsentState: makeGDPRConsentState(["targeted_advertising": true])
+        )
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let owner = MPKitRokt()
+        let implementation = MPRoktKitImplementation(
+            roktClient: LayoutRoktClient(),
+            identityClient: LayoutIdentityClient()
+        )
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: [
+            "accountId": "test_account_id",
+            "consentMappingSDK": "[{\"map\":\"targeted_advertising\",\"value\":\"noTargeting\"}]"
+        ])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        let wasOptOut = MParticle.sharedInstance().optOut
+        defer {
+            MParticle.sharedInstance().optOut = wasOptOut
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+        MParticle.sharedInstance().optOut = false
+        implementation.filterUserAttributes = { attributes, filteredUser in
+            filteredUser.userAttributes.merging(attributes) { _, call in call }
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        typealias EarlyCompletion = (MPRoktKitImplementation.EarlyPlacementScreenViewIdResult) -> Void
+        var capturedCompletions: [EarlyCompletion] = []
+
+        try Self.withEarlyPlacementDeferralBridge(
+            shouldDefer: true,
+            resolve: { _, completion in
+                capturedCompletions.append(completion)
+            },
+            body: {
+                // 1. Denying a mapped targeting purpose while pending retries with noTargeting=true
+                // and keeps the original page ID without starting another lookup.
+                let consentLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "consent_change_layout",
+                    attributes: ["confirmationref": "ORDER-24A"]
+                )
+                _ = consentLayout
+                let consentPreparer = try #require(capturedPreparer)
+                var consentResults: [[String: String]?] = []
+                consentPreparer { consentResults.append($0) }
+                try #require(capturedCompletions.count == 1)
+                user.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+                capturedCompletions[0](.resolved("layout-consent-sv-1"))
+                #expect(capturedCompletions.count == 1)
+                #expect(consentResults.count == 1)
+                #expect(consentResults.first??["noTargeting"] == "true")
+                #expect(consentResults.first??["screen_view_id"] == "layout-consent-sv-1")
+
+                // 2. Profile privacy change while pending retries with noFunctional=true
+                // without starting another lookup.
+                let profileLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "profile_privacy_change_layout",
+                    attributes: ["confirmationref": "ORDER-24B"]
+                )
+                _ = profileLayout
+                let profilePreparer = try #require(capturedPreparer)
+                var profileResults: [[String: String]?] = []
+                profilePreparer { profileResults.append($0) }
+                try #require(capturedCompletions.count == 2)
+                user.stored["noFunctional"] = "true"
+                capturedCompletions[1](.resolved("layout-profile-sv-1"))
+                #expect(capturedCompletions.count == 2)
+                #expect(profileResults.count == 1)
+                #expect(profileResults.first??["noFunctional"] == "true")
+                #expect(profileResults.first??["screen_view_id"] == "layout-profile-sv-1")
+
+                // 3. Removing an ordinary profile field while pending retries so the removed value
+                // is absent from the delivered offer.
+                user.stored = ["firstname": "Ada"]
+                let removedFieldLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "profile_removed_field_layout",
+                    attributes: ["confirmationref": "ORDER-24C"]
+                )
+                _ = removedFieldLayout
+                let removedFieldPreparer = try #require(capturedPreparer)
+                var removedFieldResults: [[String: String]?] = []
+                removedFieldPreparer { removedFieldResults.append($0) }
+                try #require(capturedCompletions.count == 3)
+                user.stored.removeValue(forKey: "firstname")
+                capturedCompletions[2](.resolved("layout-profile-removed-sv-1"))
+                #expect(capturedCompletions.count == 3)
+                #expect(removedFieldResults.count == 1)
+                #expect(removedFieldResults.first??["firstname"] == nil)
+                #expect(removedFieldResults.first??["screen_view_id"] == "layout-profile-removed-sv-1")
+
+                // 4. Consent change when the first lookup times out with nil retries immediately
+                // without starting a second wait or reading a later visible controller.
+                user.stored = ["firstname": "Ada"]
+                user.userConsentState = makeGDPRConsentState(["targeted_advertising": true])
+                let timeoutConsentLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "consent_timeout_layout",
+                    attributes: ["confirmationref": "ORDER-24D"]
+                )
+                _ = timeoutConsentLayout
+                let timeoutConsentPreparer = try #require(capturedPreparer)
+                var timeoutConsentResults: [[String: String]?] = []
+                timeoutConsentPreparer { timeoutConsentResults.append($0) }
+                try #require(capturedCompletions.count == 4)
+                user.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+                capturedCompletions[3](.resolved(nil))
+                #expect(capturedCompletions.count == 4)
+                #expect(timeoutConsentResults.count == 1)
+                #expect(timeoutConsentResults.first??["noTargeting"] == "true")
+                #expect(timeoutConsentResults.first??["screen_view_id"] == nil)
+
+                // 5. Rebuilding after a consent change reapplies connection filters to the bound
+                // page ID without starting another lookup.
+                user.stored = ["firstname": "Ada"]
+                user.userConsentState = makeGDPRConsentState(["targeted_advertising": true])
+                let filteredRetryLayout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "consent_filtered_retry_layout",
+                    attributes: ["confirmationref": "ORDER-24E"]
+                )
+                _ = filteredRetryLayout
+                let filteredRetryPreparer = try #require(capturedPreparer)
+                var filteredRetryResults: [[String: String]?] = []
+                filteredRetryPreparer { filteredRetryResults.append($0) }
+                try #require(capturedCompletions.count == 5)
+                user.userConsentState = makeGDPRConsentState(["targeted_advertising": false])
+                implementation.filterUserAttributes = { attributes, filteredUser in
+                    filteredUser.userAttributes
+                        .merging(attributes) { _, call in call }
+                        .filter { $0.key != "screen_view_id" }
+                }
+                capturedCompletions[4](.resolved("layout-consent-filtered-sv-1"))
+                #expect(capturedCompletions.count == 5)
+                #expect(filteredRetryResults.count == 1)
+                #expect(filteredRetryResults.first??["noTargeting"] == "true")
+                #expect(filteredRetryResults.first??["screen_view_id"] == nil)
+            }
+        )
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func layoutRetryForTheSameUserRepeatsNoWritesOrIdentifyAndKeepsTheBoundPageId() throws {
+        let user = LayoutProfileUser(stored: ["plan": "old"])
+        let identity = LayoutIdentityClient(currentUser: LayoutIdentityUser(email: "old@example.invalid"))
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let owner = MPKitRokt()
+        let implementation = MPRoktKitImplementation(roktClient: LayoutRoktClient(), identityClient: identity)
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        let wasOptOut = MParticle.sharedInstance().optOut
+        defer {
+            MParticle.sharedInstance().optOut = wasOptOut
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+        MParticle.sharedInstance().optOut = false
+        implementation.filterUserAttributes = { attributes, filteredUser in
+            filteredUser.userAttributes.merging(attributes) { _, call in call }
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        typealias EarlyCompletion = (MPRoktKitImplementation.EarlyPlacementScreenViewIdResult) -> Void
+        var capturedCompletions: [EarlyCompletion] = []
+
+        try Self.withEarlyPlacementDeferralBridge(
+            shouldDefer: true,
+            resolve: { _, completion in
+                capturedCompletions.append(completion)
+            },
+            body: {
+                // 1. The app removes a value that the layout passed and changes another field while
+                // the email identify is pending: the offer is built again, but nothing is saved again
+                // and the identify is not repeated.
+                let layout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "same_user_retry_layout",
+                    attributes: ["email": "ada@example.com", "firstname": "Ada"]
+                )
+                _ = layout
+                let preparer = try #require(capturedPreparer)
+                var results: [[String: String]?] = []
+                preparer { results.append($0) }
+                try #require(capturedCompletions.count == 1)
+                #expect(identity.identifyCount == 1)
+                #expect(user.stored["firstname"] as? String == "Ada")
+                user.stored = ["plan": "new"]
+                capturedCompletions[0](.resolved("layout-same-user-sv-1"))
+                #expect(capturedCompletions.count == 1)
+                #expect(results.count == 1)
+                #expect(results.first??["plan"] == "new")
+                #expect(results.first??["firstname"] == "Ada")
+                #expect(results.first??["email"] == "ada@example.com")
+                #expect(results.first??["screen_view_id"] == "layout-same-user-sv-1")
+                #expect(user.stored["firstname"] == nil)
+                #expect(identity.identifyCount == 1)
+
+                // 2. A mapping that arrives during the wait cannot replace the result of the lookup.
+                for boundId in ["layout-same-user-sv-2", nil] {
+                    implementation.configuration = ["accountId": "test_account_id"]
+                    results = []
+                    capturedCompletions = []
+                    let mappedLayout = MPRoktLayout(
+                        sdkTriggered: .constant(true),
+                        identifier: "mapping_change_layout",
+                        attributes: ["page": "caller-page-1"]
+                    )
+                    _ = mappedLayout
+                    let mappedPreparer = try #require(capturedPreparer)
+                    mappedPreparer { results.append($0) }
+                    try #require(capturedCompletions.count == 1)
+                    implementation.configuration = [
+                        "accountId": "test_account_id",
+                        "placementAttributesMapping": "[{\"map\":\"page\",\"value\":\"screen_view_id\"}]"
+                    ]
+                    user.stored["plan"] = "changed \(boundId ?? "timeout")"
+                    capturedCompletions[0](.resolved(boundId))
+                    #expect(capturedCompletions.count == 1)
+                    #expect(results.count == 1)
+                    #expect(results.first != nil)
+                    #expect(results.first??["plan"] == "changed \(boundId ?? "timeout")")
+                    #expect(results.first??["screen_view_id"] == boundId)
+                }
+            }
+        )
+    }
+
+    @MainActor @available(iOS 15, *)
+    @Test func layoutWaitOmitsScreenViewIdWhenBlockedByConnectionFilter() throws {
+        let user = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let owner = MPKitRokt()
+        let implementation = MPRoktKitImplementation(
+            roktClient: LayoutRoktClient(),
+            identityClient: LayoutIdentityClient()
+        )
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        let originalMakeRoktLayout = MPRoktLayout.makeRoktLayout
+        let wasOptOut = MParticle.sharedInstance().optOut
+        defer {
+            MParticle.sharedInstance().optOut = wasOptOut
+            MPRoktLayout.makeRoktLayout = originalMakeRoktLayout
+            implementation.stop()
+            withExtendedLifetime((owner, kitAPI)) {}
+        }
+        MParticle.sharedInstance().optOut = false
+        implementation.filterUserAttributes = { attributes, filteredUser in
+            filteredUser.userAttributes
+                .merging(attributes) { _, call in call }
+                .filter { $0.key != "screen_view_id" }
+        }
+
+        var capturedPreparer: ((@escaping ([String: String]?) -> Void) -> Void)?
+        MPRoktLayout.makeRoktLayout = { sdkTriggered, identifier, location, token, prepare, config, options, onEvent in
+            capturedPreparer = prepare
+            return originalMakeRoktLayout(
+                sdkTriggered, identifier, location, token, prepare, config, options, onEvent
+            )
+        }
+
+        var earlyWaitCount = 0
+        try Self.withEarlyPlacementDeferralBridge(
+            shouldDefer: true,
+            resolve: { _, completion in
+                earlyWaitCount += 1
+                completion(.resolved("should-not-wait"))
+            },
+            body: {
+                let layout = MPRoktLayout(
+                    sdkTriggered: .constant(true),
+                    identifier: "filtered_layout",
+                    attributes: ["confirmationref": "ORDER-21"]
+                )
+                _ = layout
+                let preparer = try #require(capturedPreparer)
+
+                var result: [String: String]?
+                preparer { result = $0 }
+                #expect(earlyWaitCount == 0)
+                #expect(result != nil)
+                #expect(result?["confirmationref"] == "ORDER-21")
+                #expect(result?["screen_view_id"] == nil)
+                #expect(user.stored["screen_view_id"] == nil)
+            }
+        )
+    }
+
+    @Test func layoutPreparationReplacesPendingIdWhenResolvedNilAndKeepsExplicitId() throws {
+        let user = LayoutProfileUser(stored: ["firstname": "Ada"])
+        let kitAPI = LayoutProfileKitAPI(user: user)
+        let owner = MPKitRokt()
+        let implementation = MPRoktKitImplementation(
+            roktClient: LayoutRoktClient(),
+            identityClient: LayoutIdentityClient()
+        )
+        implementation.setContext(owner: owner, kitAPI: kitAPI)
+        let status = implementation.didFinishLaunching(configuration: ["accountId": "test_account_id"])
+        #expect(status.returnCode == .success)
+        defer { implementation.stop() }
+        implementation.filterUserAttributes = { attributes, filteredUser in
+            filteredUser.userAttributes.merging(attributes) { _, call in call }
+        }
+
+        var earlyCallCount = 0
+        var nextResult: MPRoktKitImplementation.EarlyPlacementScreenViewIdResult = .resolved(nil)
+        try Self.withEarlyPlacementDeferralBridge(
+            shouldDefer: true,
+            resolve: { callerId, completion in
+                earlyCallCount += 1
+                #expect(callerId == nil)
+                completion(nextResult)
+            },
+            body: {
+                var prepared: [String: String] = [:]
+                MPRoktKitImplementation.prepareAttributesForLayout(["confirmationref": "ORDER-22"]) { attributes, _ in
+                    prepared = attributes
+                }
+                #expect(MPRoktKitImplementation.needsLayoutScreenViewIdWait(prepared))
+                var finished: [String: String]?
+                MPRoktKitImplementation.finishLayoutScreenViewId(prepared) { finished = $0 }
+                #expect(earlyCallCount == 1)
+                #expect(finished != nil)
+                #expect(finished?["screen_view_id"] == nil)
+
+                nextResult = .cancelled
+                var cancelledFinished: [String: String]? = ["sentinel": "1"]
+                MPRoktKitImplementation.finishLayoutScreenViewId(prepared) { cancelledFinished = $0 }
+                #expect(earlyCallCount == 2)
+                #expect(cancelledFinished == nil)
+
+                var explicitPrepared: [String: String] = [:]
+                MPRoktKitImplementation.prepareAttributesForLayout(
+                    ["confirmationref": "ORDER-23"],
+                    screenViewId: "layout-explicit-sv-1"
+                ) { attributes, _ in
+                    explicitPrepared = attributes
+                }
+                #expect(!MPRoktKitImplementation.needsLayoutScreenViewIdWait(explicitPrepared))
+                var explicitFinished: [String: String]?
+                MPRoktKitImplementation.finishLayoutScreenViewId(explicitPrepared) { explicitFinished = $0 }
+                #expect(earlyCallCount == 2)
+                #expect(explicitFinished?["screen_view_id"] == "layout-explicit-sv-1")
+            }
+        )
+
+        // Older core fallback: absent selectors do not defer and strip the placeholder without cancelling.
+        let olderCore = NSObject()
+        #expect(!MPRoktKitImplementation.defaultShouldDeferEarlyPlacement(on: olderCore, callerId: nil))
+        var fallbackResult: MPRoktKitImplementation.EarlyPlacementScreenViewIdResult?
+        MPRoktKitImplementation.defaultResolveEarlyPlacementScreenViewId(on: olderCore, callerId: nil) { result in
+            fallbackResult = result
+        }
+        if case let .resolved(id) = fallbackResult {
+            #expect(id == nil)
+        } else {
+            Issue.record("Expected ordinary missing ID fallback on older core without selectors")
+        }
+
+        try Self.withEarlyPlacementDeferralBridge(
+            shouldDefer: false,
+            resolve: { _, completion in
+                Issue.record("Did not expect async early placement wait when deferral is off")
+                completion(.cancelled)
+            },
+            body: {
+                var syncPrepared: [String: String] = [:]
+                var syncCompleted = false
+                MPRoktKitImplementation.prepareAttributesForLayout(["confirmationref": "ORDER-24"]) { attributes, _ in
+                    syncCompleted = true
+                    syncPrepared = attributes
+                }
+                #expect(syncCompleted)
+                #expect(syncPrepared["confirmationref"] == "ORDER-24")
+                #expect(!MPRoktKitImplementation.needsLayoutScreenViewIdWait(syncPrepared))
+            }
+        )
         withExtendedLifetime(owner) {}
     }
 

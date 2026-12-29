@@ -37,6 +37,8 @@
                                 controller:(nullable UIViewController *)controller
                                      scene:(nullable UIWindowScene *)scene
                                 completion:(nullable void (^)(BOOL))completion;
+- (void)mp_resolveEarlyPlacementScreenViewIdWithCallerId:(nullable NSString *)callerId
+                                              completion:(void (^)(NSString * _Nullable screenViewId, BOOL cancelled))completion;
 @end
 
 @interface MPRoktModalHostViewController : UIViewController
@@ -3391,6 +3393,223 @@ static const NSTimeInterval kMPRoktRejectionWindow = 1.0;
             dispatch_semaphore_signal(release);
         }
         [MPRokt setColdStartTimeoutOverride:previousOverride];
+    }
+}
+
+- (void)testResolveEarlyPlacementScreenViewIdFlagOffResolvesSynchronouslyWithoutInstallingHooks {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    id trackerClassMock = OCMClassMock([MPAutoScreenTracker class]);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+    [[[stateMachineMock stub] andReturn:@"sync-layout-id"] resolvePlacementScreenViewIdWithCallerId:nil];
+    OCMReject(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded]));
+
+    __block BOOL completed = NO;
+    __block NSString *resolvedId = nil;
+    __block BOOL cancelled = YES;
+    @try {
+        [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:nil
+                                                                          completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+            completed = YES;
+            resolvedId = screenViewId;
+            cancelled = didCancel;
+        }];
+        XCTAssertTrue(completed);
+        XCTAssertFalse(cancelled);
+        XCTAssertEqualObjects(resolvedId, @"sync-layout-id");
+        OCMVerifyAll(trackerClassMock);
+    } @finally {
+        [trackerClassMock stopMocking];
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testResolveEarlyPlacementScreenViewIdValidCallerAndOffMainBypassDeferral {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    id trackerClassMock = OCMClassMock([MPAutoScreenTracker class]);
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(NO)] optOut];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+    [[[stateMachineMock stub] andReturn:@"caller-sv-1"] resolvePlacementScreenViewIdWithCallerId:@"caller-sv-1"];
+    [[[stateMachineMock stub] andReturn:@"bg-sv-1"] resolvePlacementScreenViewIdWithCallerId:nil];
+    OCMReject(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded]));
+
+    @try {
+        __block BOOL callerCompleted = NO;
+        __block NSString *callerResolved = nil;
+        __block BOOL callerCancelled = YES;
+        [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:@"caller-sv-1"
+                                                                          completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+            callerCompleted = YES;
+            callerResolved = screenViewId;
+            callerCancelled = didCancel;
+        }];
+        XCTAssertTrue(callerCompleted);
+        XCTAssertFalse(callerCancelled);
+        XCTAssertEqualObjects(callerResolved, @"caller-sv-1");
+
+        XCTestExpectation *bgExp = [self expectationWithDescription:@"off-main early placement lookup resolves synchronously"];
+        __block BOOL bgCompletedBeforeReturn = NO;
+        __block NSString *bgResolved = nil;
+        __block BOOL bgCancelled = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            __block BOOL completedInline = NO;
+            [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:nil
+                                                                              completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+                completedInline = YES;
+                bgResolved = screenViewId;
+                bgCancelled = didCancel;
+            }];
+            bgCompletedBeforeReturn = completedInline;
+            [bgExp fulfill];
+        });
+        [self waitForExpectations:@[bgExp] timeout:kMPRoktAsyncTimeout];
+        XCTAssertTrue(bgCompletedBeforeReturn);
+        XCTAssertFalse(bgCancelled);
+        XCTAssertEqualObjects(bgResolved, @"bg-sv-1");
+        OCMVerifyAll(trackerClassMock);
+    } @finally {
+        [trackerClassMock stopMocking];
+        [stateMachineMock stopMocking];
+    }
+}
+
+- (void)testResolveEarlyPlacementScreenViewIdFlagOnDefersAndValidatesState {
+    [self mp_stubRunningKitContainerWithLockFree:YES];
+    MPStateMachine_PRIVATE *stateMachine = [MParticle sharedInstance].stateMachine;
+    id stateMachineMock = OCMPartialMock(stateMachine);
+    id trackerClassMock = OCMClassMock([MPAutoScreenTracker class]);
+    MPIdentityApi *identity = [MParticle sharedInstance].identity;
+    MParticleUser *originalUser = identity.currentUser;
+    MParticleUser * (^makeUser)(NSNumber *) = ^MParticleUser *(NSNumber *userId) {
+        MParticleUser *user = [[MParticleUser alloc] init];
+        [user setUserId:userId];
+        return user;
+    };
+
+    __block BOOL liveOptOut = NO;
+    __block uint64_t liveGeneration = 7;
+    __block NSMutableArray<void (^)(NSString * _Nullable)> *capturedCompletions = [NSMutableArray array];
+
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] enableAutoLogPageView];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_shouldDeferEarlyPlacements];
+    [[[stateMachineMock stub] andReturnValue:OCMOCK_VALUE(YES)] mp_hasActivePlacementWindow];
+    [[[stateMachineMock stub] andDo:^(NSInvocation *invocation) {
+        [invocation setReturnValue:&liveOptOut];
+    }] optOut];
+    [[[stateMachineMock stub] andDo:^(NSInvocation *invocation) {
+        [invocation setReturnValue:&liveGeneration];
+    }] screenViewIdGeneration];
+
+    OCMStub(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded]));
+    OCMStub(ClassMethod([trackerClassMock resolveEarlyPlacementScreenViewIdWithStateMachine:[OCMArg any]
+                                                                         capturedGeneration:0
+                                                                                   deadline:0
+                                                                                 completion:[OCMArg isNotNil]])).ignoringNonObjectArgs().andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained void (^captured)(NSString * _Nullable) = nil;
+        [invocation getArgument:&captured atIndex:5];
+        if (captured) {
+            [capturedCompletions addObject:[captured copy]];
+        }
+    });
+
+    @try {
+        identity.currentUser = makeUser(@0);
+        __block BOOL didComplete = NO;
+        __block NSString *resolved = nil;
+        __block BOOL cancelled = YES;
+        [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:nil
+                                                                          completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+            didComplete = YES;
+            resolved = screenViewId;
+            cancelled = didCancel;
+        }];
+        XCTAssertFalse(didComplete);
+        XCTAssertEqual(capturedCompletions.count, 1u);
+        if (capturedCompletions.count == 1u) {
+            // User 0 -> first real user preserves the deferred screen_view_id.
+            identity.currentUser = makeUser(@101);
+            capturedCompletions[0](@"deferred-layout-id");
+            XCTAssertTrue(didComplete);
+            XCTAssertFalse(cancelled);
+            XCTAssertEqualObjects(resolved, @"deferred-layout-id");
+        }
+
+        // Known user switch preserves the page ID at core; the kit enforces ownership at handoff.
+        resolved = @"sentinel";
+        cancelled = YES;
+        [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:nil
+                                                                          completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+            resolved = screenViewId;
+            cancelled = didCancel;
+        }];
+        XCTAssertEqual(capturedCompletions.count, 2u);
+        if (capturedCompletions.count == 2u) {
+            identity.currentUser = makeUser(@202);
+            capturedCompletions[1](@"deferred-layout-id");
+            XCTAssertFalse(cancelled);
+            XCTAssertEqualObjects(resolved, @"deferred-layout-id");
+        }
+
+        // Ordinary missing ID is reported as not cancelled.
+        resolved = @"sentinel";
+        cancelled = YES;
+        [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:nil
+                                                                          completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+            resolved = screenViewId;
+            cancelled = didCancel;
+        }];
+        XCTAssertEqual(capturedCompletions.count, 3u);
+        if (capturedCompletions.count == 3u) {
+            capturedCompletions[2](nil);
+            XCTAssertFalse(cancelled);
+            XCTAssertNil(resolved);
+        }
+
+        // Generation change (for example opt-out and back in) reports cancellation.
+        resolved = @"sentinel";
+        cancelled = NO;
+        [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:nil
+                                                                          completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+            resolved = screenViewId;
+            cancelled = didCancel;
+        }];
+        XCTAssertEqual(capturedCompletions.count, 4u);
+        if (capturedCompletions.count == 4u) {
+            liveGeneration = 8;
+            capturedCompletions[3](@"deferred-layout-id");
+            XCTAssertTrue(cancelled);
+            XCTAssertNil(resolved);
+        }
+
+        // Opt-out during the wait reports cancellation.
+        resolved = @"sentinel";
+        cancelled = NO;
+        [[MParticle sharedInstance] mp_resolveEarlyPlacementScreenViewIdWithCallerId:nil
+                                                                          completion:^(NSString * _Nullable screenViewId, BOOL didCancel) {
+            resolved = screenViewId;
+            cancelled = didCancel;
+        }];
+        XCTAssertEqual(capturedCompletions.count, 5u);
+        if (capturedCompletions.count == 5u) {
+            liveOptOut = YES;
+            capturedCompletions[4](@"deferred-layout-id");
+            XCTAssertTrue(cancelled);
+            XCTAssertNil(resolved);
+        }
+
+        OCMVerify(ClassMethod([trackerClassMock installAppearanceHooksIfNeeded]));
+    } @finally {
+        identity.currentUser = originalUser;
+        [trackerClassMock stopMocking];
+        [stateMachineMock stopMocking];
     }
 }
 

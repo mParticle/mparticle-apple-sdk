@@ -50,6 +50,11 @@ private struct ActiveDeferredPreparation {
     let completionBox: DeferredCompletionBox
 }
 
+private enum ResolvedLayoutScreenViewId {
+    case unresolved
+    case resolved(String?, preparedFor: Int64?)
+}
+
 /// Tracks which user a retained layout's caller attributes belong to.
 ///
 /// With no user at init (for example before the kit is active), the first accepted preparation binds
@@ -260,6 +265,7 @@ public class MPRoktLayout {
         locationName: String,
         sdkTriggered: Binding<Bool>,
         capturedUser: LayoutUserOwnership?,
+        resolvedScreenViewId: ResolvedLayoutScreenViewId = .unresolved,
         remainingRetries: Int,
         attempt: PlacementAttempt,
         completionBox: DeferredCompletionBox
@@ -276,7 +282,7 @@ public class MPRoktLayout {
             )
         )
 
-        MPRoktKitImplementation.prepareAttributesForLayout(attributes) { preparedAttributes, _ in
+        let onPrepared: ([String: String], Bool) -> Void = { preparedAttributes, _ in
             let finishOnMain = {
                 guard removeActivePreparation(id: preparationID) != nil else {
                     completionBox.complete(nil)
@@ -301,6 +307,7 @@ public class MPRoktLayout {
                         locationName: locationName,
                         sdkTriggered: sdkTriggered,
                         capturedUser: capturedUser,
+                        resolvedScreenViewId: resolvedScreenViewId,
                         remainingRetries: remainingRetries - 1,
                         attempt: attempt,
                         completionBox: completionBox
@@ -308,24 +315,92 @@ public class MPRoktLayout {
                     return
                 }
 
-                attempt.recordPreparedAttributes(preparedAttributes)
+                let deliverAttributes: ([String: String]) -> Void = { finalAttributes in
+                    attempt.recordPreparedAttributes(finalAttributes)
 
-                MPRoktLayout
-                    .mpLog(
-                        "Initializing RoktLayout with arguments " +
-                            "sdkTriggered:\(sdkTriggered.wrappedValue), " +
-                            "viewName: \(identifier), " +
-                            "locationName:\(locationName), " +
-                            "attributes:\(preparedAttributes)"
-                    )
+                    MPRoktLayout
+                        .mpLog(
+                            "Initializing RoktLayout with arguments " +
+                                "sdkTriggered:\(sdkTriggered.wrappedValue), " +
+                                "viewName: \(identifier), " +
+                                "locationName:\(locationName), " +
+                                "attributes:\(finalAttributes)"
+                        )
 
-                completionBox.complete(preparedAttributes)
+                    completionBox.complete(finalAttributes)
+                }
+
+                guard MPRoktKitImplementation.needsLayoutScreenViewIdWait(preparedAttributes) else {
+                    deliverAttributes(preparedAttributes)
+                    return
+                }
+
+                var completedSynchronously = true
+                MPRoktKitImplementation.finishLayoutScreenViewId(preparedAttributes) { finishedAttributes in
+                    let syncCompletion = Thread.isMainThread ? completedSynchronously : false
+                    let finishDelivery = {
+                        guard let finishedAttributes else {
+                            completionBox.complete(nil)
+                            return
+                        }
+                        let deliveryState = syncCompletion
+                            ? completionState
+                            : MPRoktKitImplementation.activeLayoutState()
+                        guard deliveryState.workspaceEpoch == initialState.workspaceEpoch,
+                              sdkTriggered.wrappedValue else {
+                            completionBox.complete(nil)
+                            return
+                        }
+                        // The user, consent, profile or attributes changed during the wait.
+                        // Preparing again applies ownership rules and connection filters while
+                        // keeping the original page lookup result so a retry never waits again or
+                        // picks up another page.
+                        if !deliveryState.matchesInFlightEpoch(initialState)
+                            || deliveryState.filteredProfileAttributes != completionState.filteredProfileAttributes {
+                            guard remainingRetries > 0 else {
+                                completionBox.complete(nil)
+                                return
+                            }
+                            let resolvedId = finishedAttributes["screen_view_id"]
+                            Self.prepareDeferredAttributes(
+                                attributes,
+                                identifier: identifier,
+                                locationName: locationName,
+                                sdkTriggered: sdkTriggered,
+                                capturedUser: capturedUser,
+                                resolvedScreenViewId: .resolved(resolvedId, preparedFor: initialState.userID),
+                                remainingRetries: remainingRetries - 1,
+                                attempt: attempt,
+                                completionBox: completionBox
+                            )
+                            return
+                        }
+                        deliverAttributes(finishedAttributes)
+                    }
+                    if Thread.isMainThread {
+                        finishDelivery()
+                    } else {
+                        DispatchQueue.main.async(execute: finishDelivery)
+                    }
+                }
+                completedSynchronously = false
             }
             if Thread.isMainThread {
                 finishOnMain()
             } else {
                 DispatchQueue.main.async(execute: finishOnMain)
             }
+        }
+        switch resolvedScreenViewId {
+        case .unresolved:
+            MPRoktKitImplementation.prepareAttributesForLayout(attributes, completion: onPrepared)
+        case let .resolved(boundScreenViewId, preparedUserID):
+            MPRoktKitImplementation.prepareAttributesForLayout(
+                attributes,
+                resolvedScreenViewId: boundScreenViewId,
+                isSameUser: preparedUserID == initialState.userID,
+                completion: onPrepared
+            )
         }
     }
 

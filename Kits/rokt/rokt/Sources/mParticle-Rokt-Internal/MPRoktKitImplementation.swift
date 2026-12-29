@@ -791,21 +791,150 @@ public final class MPRoktKitImplementation: NSObject {
         screenViewId: String? = nil,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
+        prepareAttributesForLayout(
+            attributes,
+            screenViewId: screenViewId,
+            retry: nil,
+            completion: completion
+        )
+    }
+
+    /// Rebuilds layout attributes using a screen view ID already resolved for the original page,
+    /// reapplying connection filters without starting another lookup or reading the live screen.
+    /// For the user of the previous preparation, nothing is saved or identified again.
+    public static func prepareAttributesForLayout(
+        _ attributes: [String: String],
+        resolvedScreenViewId: String?,
+        isSameUser: Bool,
+        completion: @escaping ([String: String], Bool) -> Void
+    ) {
+        prepareAttributesForLayout(
+            attributes,
+            screenViewId: resolvedScreenViewId,
+            retry: isSameUser ? .sameUser : .otherUser,
+            completion: completion
+        )
+    }
+
+    /// A layout preparation that runs again after the wait for the page ID.
+    private enum LayoutRetry {
+        case sameUser
+        case otherUser
+    }
+
+    private static func prepareAttributesForLayout(
+        _ attributes: [String: String],
+        screenViewId: String?,
+        retry: LayoutRetry?,
+        completion: @escaping ([String: String], Bool) -> Void
+    ) {
         guard let instance = currentActiveInstance(),
               let filteredUser = instance.currentFilteredUser(fallback: nil) else {
             completion(confirmingSandbox(attributes), false)
             return
         }
-        let resolvedScreenViewId = screenViewId ?? resolveLayoutScreenViewId(
-            callerId: attributes[Constants.screenViewId]
-        )
+        let resolved: String?
+        if let screenViewId {
+            resolved = screenViewId
+        } else if retry == nil {
+            let callerId = attributes[Constants.screenViewId]
+            resolved = shouldDeferEarlyPlacementBridge(callerId)
+                ? pendingScreenViewId
+                : resolveLayoutScreenViewId(callerId: callerId)
+        } else {
+            resolved = nil
+        }
         instance.prepareAttributes(
             attributes,
             filteredUser: filteredUser,
-            screenViewId: resolvedScreenViewId,
+            screenViewId: resolved,
             absorbLayoutIdentify: true,
+            layoutRetry: retry,
             completion: completion
         )
+    }
+
+    enum EarlyPlacementScreenViewIdResult {
+        case resolved(String?)
+        case cancelled
+    }
+
+    /// Stands in for the page ID while the page is still opening, so connection filters decide on the key as usual.
+    private static let pendingScreenViewId = "pending-\(UUID().uuidString)"
+
+    static var shouldDeferEarlyPlacementBridge: (String?) -> Bool = { callerId in
+        defaultShouldDeferEarlyPlacement(on: MParticle.sharedInstance(), callerId: callerId)
+    }
+
+    static var resolveEarlyPlacementScreenViewIdBridge: (
+        String?,
+        @escaping (EarlyPlacementScreenViewIdResult) -> Void
+    ) -> Void = { callerId, completion in
+        defaultResolveEarlyPlacementScreenViewId(
+            on: MParticle.sharedInstance(),
+            callerId: callerId,
+            completion: completion
+        )
+    }
+
+    public static func needsLayoutScreenViewIdWait(_ prepared: [String: String]) -> Bool {
+        prepared[Constants.screenViewId] == pendingScreenViewId
+    }
+
+    /// Waits for the page ID of attributes prepared while the page was still opening. Completes
+    /// with `nil` on cancellation and otherwise replaces or removes the pending placeholder.
+    public static func finishLayoutScreenViewId(
+        _ prepared: [String: String],
+        completion: @escaping ([String: String]?) -> Void
+    ) {
+        guard needsLayoutScreenViewIdWait(prepared) else {
+            completion(prepared)
+            return
+        }
+        resolveEarlyPlacementScreenViewIdBridge(nil) { result in
+            switch result {
+            case .cancelled:
+                completion(nil)
+            case let .resolved(resolvedId):
+                var finished = prepared
+                finished[Constants.screenViewId] = resolvedId
+                completion(finished)
+            }
+        }
+    }
+
+    static func defaultShouldDeferEarlyPlacement(on instance: NSObject, callerId: String?) -> Bool {
+        let selector = NSSelectorFromString("mp_shouldDeferEarlyPlacementWithCallerId:")
+        guard instance.responds(to: selector),
+              let implementation = instance.method(for: selector) else {
+            return false
+        }
+        typealias ShouldDeferIMP = @convention(c) (AnyObject, Selector, NSString?) -> ObjCBool
+        let invoke = unsafeBitCast(implementation, to: ShouldDeferIMP.self)
+        return invoke(instance, selector, callerId as NSString?).boolValue
+    }
+
+    static func defaultResolveEarlyPlacementScreenViewId(
+        on core: NSObject,
+        callerId: String?,
+        completion: @escaping (EarlyPlacementScreenViewIdResult) -> Void
+    ) {
+        let selector = NSSelectorFromString("mp_resolveEarlyPlacementScreenViewIdWithCallerId:completion:")
+        guard core.responds(to: selector),
+              let implementation = core.method(for: selector) else {
+            completion(.resolved(nil))
+            return
+        }
+        typealias ResolveCompletion = @convention(block) (NSString?, ObjCBool) -> Void
+        typealias ResolveIMP = @convention(c) (AnyObject, Selector, NSString?, ResolveCompletion) -> Void
+        let block: ResolveCompletion = { resolvedId, cancelled in
+            if cancelled.boolValue {
+                completion(.cancelled)
+            } else {
+                completion(.resolved(resolvedId as String?))
+            }
+        }
+        unsafeBitCast(implementation, to: ResolveIMP.self)(core, selector, callerId as NSString?, block)
     }
 
     private static func resolveLayoutScreenViewId(callerId: String?) -> String? {
@@ -838,6 +967,26 @@ public final class MPRoktKitImplementation: NSObject {
         allowEmptyOverrides: Bool = false,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
+        prepareAttributes(
+            attributes,
+            filteredUser: filteredUser,
+            screenViewId: screenViewId,
+            absorbLayoutIdentify: absorbLayoutIdentify,
+            allowEmptyOverrides: allowEmptyOverrides,
+            layoutRetry: nil,
+            completion: completion
+        )
+    }
+
+    private func prepareAttributes(
+        _ attributes: [String: String],
+        filteredUser: FilteredMParticleUser,
+        screenViewId: String?,
+        absorbLayoutIdentify: Bool,
+        allowEmptyOverrides: Bool = false,
+        layoutRetry: LayoutRetry?,
+        completion: @escaping ([String: String], Bool) -> Void
+    ) {
         enqueuePreparation { [weak self] generation in
             guard let self else { return }
             self.performAttributePreparation(
@@ -845,7 +994,8 @@ public final class MPRoktKitImplementation: NSObject {
                 filteredUser: filteredUser,
                 screenViewId: screenViewId,
                 absorbLayoutIdentify: absorbLayoutIdentify,
-                allowEmptyOverrides: allowEmptyOverrides
+                allowEmptyOverrides: allowEmptyOverrides,
+                layoutRetry: layoutRetry
             ) { prepared, identified in
                 self.completePreparation(generation: generation) {
                     completion(prepared, identified)
@@ -862,6 +1012,7 @@ public final class MPRoktKitImplementation: NSObject {
         screenViewId: String?,
         absorbLayoutIdentify: Bool,
         allowEmptyOverrides: Bool,
+        layoutRetry: LayoutRetry?,
         completion: @escaping ([String: String], Bool) -> Void
     ) {
         // Never map screen_view_id onto another profile attribute; handle exact key separately.
@@ -876,10 +1027,12 @@ public final class MPRoktKitImplementation: NSObject {
         )
         // Capture request-scoped screen_view_id once before async identify or filter work.
         // Match only the exact key so ordinary attributes with similar names are unaffected.
-        let requestScreenViewId =
-            Self.validatedScreenViewId(attributes[Constants.screenViewId]) ??
-            Self.validatedScreenViewId(mapped[Constants.screenViewId]) ??
-            Self.validatedScreenViewId(screenViewId)
+        // A retry keeps the result of the page lookup, also when the lookup found no ID.
+        let callerScreenViewId = layoutRetry == nil
+            ? Self.validatedScreenViewId(attributes[Constants.screenViewId]) ??
+                Self.validatedScreenViewId(mapped[Constants.screenViewId])
+            : nil
+        let requestScreenViewId = callerScreenViewId ?? Self.validatedScreenViewId(screenViewId)
         let callerPrivacyAttributes = Self.extractedPrivacyAttributes(mapped)
         let preparationSequence = self.nextPreparationSequence()
         // Every sync writes `$NoTargeting`, set or removed, so a call claims noTargeting for each user it
@@ -941,8 +1094,10 @@ public final class MPRoktKitImplementation: NSObject {
         }
         let willIdentify: () -> Void = { [weak self] in self?.recordIdentifyFired(preparationSequence) }
 
+        // The first preparation already saved these attributes and identified this user.
+        let isSameUserRetry = layoutRetry == .sameUser
         confirmUser(
-            attributes: attributes,
+            attributes: isSameUserRetry ? [:] : attributes,
             user: identityClient.currentUser,
             absorbLayoutIdentify: absorbLayoutIdentify,
             onIdentifyCompleted: onIdentifyCompleted,
@@ -985,7 +1140,7 @@ public final class MPRoktKitImplementation: NSObject {
             var matchesStoredCasing = false
 
             let persist: ([String: String]) -> Void = { attributes in
-                guard let kitAPI = self.kitAPI, let currentFilteredUser else { return }
+                guard !isSameUserRetry, let kitAPI = self.kitAPI, let currentFilteredUser else { return }
                 for (key, value) in attributes {
                     kitAPI.setUserAttribute(key, value: value, for: currentFilteredUser)
                 }
@@ -1151,11 +1306,12 @@ public final class MPRoktKitImplementation: NSObject {
                     }
                 )
                 let pending = self.attributesByMergingPendingWrites(
-                    persistableMapped,
+                    isSameUserRetry ? [:] : persistableMapped,
                     clearedPrivacyKeys: optOutCallerKeys,
                     userID: currentFilteredUser.userId
                 )
                 let toFilter = pending.attributes
+                    .merging(persistableMapped) { _, caller in caller }
                     .merging(emptyCallerMapped) { _, empty in empty }
                     .merging(perCallMapped) { _, perCall in perCall }
                 if let filteredProfile = filterUserAttributes(toFilter, currentFilteredUser) {

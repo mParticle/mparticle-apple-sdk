@@ -16,12 +16,17 @@ For each release, **Core** (main SDK) changes are listed first, followed by **Ki
 
 - Defer early Rokt offers (`selectPlacements` and `selectShoppableAds`) and install appearance hooks only when `AutoLogPageView` is enabled, or on startup when no cached configuration is available yet
 - Early placement screen ID lookups wait for the page view of a SwiftUI `.mpScreen` page that has appeared but is not logged yet, so a page pushed after a tab switch does not get the previous page's ID
+- Defer SwiftUI `MPRoktLayout` main-thread early screen ID lookups (capped at 2.0 s) when `AutoLogPageView` is enabled, or on startup when no cached configuration is available yet
 
 ### Kits
 
 #### Rokt
 
 ##### Added
+
+##### Fixed
+
+- Wait for the core early screen ID lookup in `MPRoktLayout` attribute preparation when `AutoLogPageView` is enabled, keeping synchronous resolution when disabled or on older cores
 
 ## [9.11.0] - 2026-12-23
 

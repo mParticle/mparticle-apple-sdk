@@ -40,6 +40,28 @@ static NSString *const kMPStateKey = @"state";
 - (BOOL)kitsInitialized;
 @end
 
+@interface MPStateMachine_PRIVATE (MPEarlyPlacementBridge)
+- (BOOL)mp_hasActivePlacementWindow;
+- (BOOL)mp_shouldDeferEarlyPlacements;
+@end
+
+static BOOL MPBridgeHasValidCallerScreenViewId(NSString * _Nullable callerScreenViewId) {
+    if (callerScreenViewId == nil || callerScreenViewId.length > 4096) {
+        return NO;
+    }
+    return [callerScreenViewId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+}
+
+static BOOL MPBridgeShouldDeferForAutoLogPageView(id<MPStateMachineProtocol> stateMachine) {
+    if (stateMachine == nil) {
+        return NO;
+    }
+    if ([(id)stateMachine respondsToSelector:@selector(mp_shouldDeferEarlyPlacements)]) {
+        return [(MPStateMachine_PRIVATE *)stateMachine mp_shouldDeferEarlyPlacements];
+    }
+    return stateMachine.enableAutoLogPageView;
+}
+
 @interface MPForwardRecord ()
 @property (nonatomic, strong, readonly) MPForwardRecordPRIVATE *implementation;
 @end
@@ -1201,6 +1223,51 @@ typedef NS_ENUM(NSInteger, MPScreenLoggingOrigin) {
 
 - (nullable NSString *)mp_resolvePlacementScreenViewIdWithCallerId:(nullable NSString *)callerId {
     return [self.stateMachine resolvePlacementScreenViewIdWithCallerId:callerId];
+}
+
+- (BOOL)mp_shouldDeferEarlyPlacementWithCallerId:(nullable NSString *)callerId {
+    id<MPStateMachineProtocol> stateMachine = self.stateMachine;
+    return (!MPBridgeHasValidCallerScreenViewId(callerId) &&
+            stateMachine != nil &&
+            MPBridgeShouldDeferForAutoLogPageView(stateMachine) &&
+            !stateMachine.optOut &&
+            [NSThread isMainThread] &&
+            ![MPStateMachine_PRIVATE isAppExtension] &&
+            [(id)stateMachine respondsToSelector:@selector(mp_hasActivePlacementWindow)] &&
+            [(MPStateMachine_PRIVATE *)stateMachine mp_hasActivePlacementWindow]);
+}
+
+- (void)mp_resolveEarlyPlacementScreenViewIdWithCallerId:(nullable NSString *)callerId
+                                              completion:(void (^)(NSString * _Nullable screenViewId, BOOL cancelled))completion {
+    if (!completion) {
+        return;
+    }
+    id<MPStateMachineProtocol> stateMachine = self.stateMachine;
+    if (![self mp_shouldDeferEarlyPlacementWithCallerId:callerId]) {
+        completion([self mp_resolvePlacementScreenViewIdWithCallerId:callerId], NO);
+        return;
+    }
+
+    uint64_t capturedGeneration = [stateMachine screenViewIdGeneration];
+
+    [MPAutoScreenTracker installAppearanceHooksIfNeeded];
+
+    NSTimeInterval overrideTimeout = MPAutoScreenTracker.earlyPlacementAppearTimeoutOverride;
+    NSTimeInterval timeout = overrideTimeout >= 0.0 ? overrideTimeout : kMPEarlyPlacementAppearTimeout;
+    CFTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeout;
+    __weak MParticle *weakSelf = self;
+
+    [MPAutoScreenTracker resolveEarlyPlacementScreenViewIdWithStateMachine:stateMachine
+                                                        capturedGeneration:capturedGeneration
+                                                                  deadline:deadline
+                                                                completion:^(NSString * _Nullable resolvedId) {
+        MParticle *strongSelf = weakSelf;
+        id<MPStateMachineProtocol> liveStateMachine = strongSelf.stateMachine;
+        BOOL valid = (liveStateMachine == stateMachine &&
+                      [liveStateMachine screenViewIdGeneration] == capturedGeneration &&
+                      !liveStateMachine.optOut);
+        completion(valid ? resolvedId : nil, !valid);
+    }];
 }
 
 - (void)logScreenEvent:(MPEvent *)event {
