@@ -110,6 +110,7 @@ public final class MPBackendStartupCoordinator: NSObject {
             host.storeUploadSettings(apiKey: apiKey, secret: secret, networkOptions: networkOptions)
             host.restoreCachedConfiguration()
 
+            stateMachine.ensureLaunchBookkeepingRecorded()
             if shouldBeginSession {
                 sessions.beginSession(isManual: !host.automaticSessionTracking(), date: date)
             }
@@ -118,7 +119,7 @@ public final class MPBackendStartupCoordinator: NSObject {
                 messageType: MPMessageTypeSwift.firstRun.rawValue, session: state.session,
                 messageInfo: nil, context: dependencies.makeMessageContext()
             )
-            sessions.processOpenSessions(endingCurrent: false) {}
+            sessions.processOpenSessions(endingCurrent: false, triggersUpload: false, completionHandler: nil)
             lifecycle.beginUploadTimer()
 
             if firstRun {
@@ -175,7 +176,7 @@ public final class MPBackendStartupCoordinator: NSObject {
         messageInfo[MessageKeys.kMPAppStateTransitionType] = "app_init"
 
         let host = self.host
-        host.messageQueue().async { [self] in
+        host.executeOnMessage { [self] in
             if isInstallOrUpgrade, host.automaticSessionTracking() {
                 sessions.beginSession()
             }

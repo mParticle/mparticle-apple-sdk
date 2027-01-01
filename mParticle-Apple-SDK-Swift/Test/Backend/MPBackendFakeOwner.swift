@@ -12,6 +12,7 @@ final class MPBackendFakeOwner: NSObject, MPBackendAssemblyOwner {
     private(set) var preparedUploadSettings: [NSObject?] = []
     private(set) var savedMessages: [(message: MPMessagePRIVATE, updateSession: Bool)] = []
     var onSave: ((MPMessagePRIVATE) -> Void)?
+    var onUpload: (() -> Void)?
     private(set) var calls: [String] = []
 
     init(host: MPBackendHost) {
@@ -33,6 +34,7 @@ final class MPBackendFakeOwner: NSObject, MPBackendAssemblyOwner {
 
     func upload(completionHandler: (() -> Void)?) {
         calls.append("upload")
+        onUpload?()
         completionHandler?()
     }
 

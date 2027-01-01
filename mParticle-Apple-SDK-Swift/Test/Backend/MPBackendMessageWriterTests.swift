@@ -121,6 +121,19 @@ final class MPBackendMessageWriterTests: MPBackendWorkflowTestCase {
         }
     }
 
+    func testConfirmEndSessionWithoutUploadDoesNotEnqueueTriggerUpload() {
+        onMessageQueue {
+            let fixture = MPBackendSessionFixture()
+            let ending = MPSessionPRIVATE(startTime: 10, userId: 2, uuid: "ending")
+            ending.endTime = 30
+            fixture.machine.triggerMessageTypes = ["se"]
+            fixture.writer.confirmEndSessionMessage(ending, triggersUpload: false)
+            XCTAssertEqual(fixture.persistence.calls, ["fetchEnd", "message"])
+            XCTAssertEqual(fixture.uploads, 0)
+            XCTAssertTrue(fixture.enqueued.isEmpty)
+        }
+    }
+
     func testEventTriggerQueuesUploadOnlyAfterSessionUpdate() {
         onMessageQueue {
             let fixture = MPBackendSessionFixture()

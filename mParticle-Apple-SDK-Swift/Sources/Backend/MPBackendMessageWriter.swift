@@ -14,6 +14,10 @@ public final class MPBackendMessageWriter: NSObject {
 
     @objc(saveMessage:updateSession:)
     public func saveMessage(_ message: MPMessagePRIVATE?, updateSession: Bool) {
+        saveMessage(message, updateSession: updateSession, triggersUpload: true)
+    }
+
+    func saveMessage(_ message: MPMessagePRIVATE?, updateSession: Bool, triggersUpload: Bool) {
         let timestamp = message?.timestamp ?? 0
         let lastEventTimestamp = timestamp != 0 ? timestamp : dependencies.now()
         if dependencies.runningInBackground() {
@@ -40,6 +44,7 @@ public final class MPBackendMessageWriter: NSObject {
             }
         }
 
+        guard triggersUpload else { return }
         let stateMachine = dependencies.stateMachine()
         let hasher = MPIHasher(logger: dependencies.logger() ?? MPLog(logLevel: .none))
         if MPBackendMessageInfo.shouldUploadMessage(
@@ -55,6 +60,10 @@ public final class MPBackendMessageWriter: NSObject {
 
     @objc(confirmEndSessionMessage:)
     public func confirmEndSessionMessage(_ session: MPSessionPRIVATE?) {
+        confirmEndSessionMessage(session, triggersUpload: true)
+    }
+
+    func confirmEndSessionMessage(_ session: MPSessionPRIVATE?, triggersUpload: Bool) {
         guard let session else { return }
         let persistence = dependencies.persistence()
         guard persistence?.objectiveCFetchSessionEndMessage(in: session) == nil else { return }
@@ -71,7 +80,7 @@ public final class MPBackendMessageWriter: NSObject {
             messageInfo: info, context: dependencies.makeMessageContext()
         )
         builder?.updateTimestamp(session.endTime)
-        saveMessage(builder?.build(), updateSession: false)
+        saveMessage(builder?.build(), updateSession: false, triggersUpload: triggersUpload)
         dependencies.logger()?.verbose("Session Ended: \(session.uuid)")
     }
 }

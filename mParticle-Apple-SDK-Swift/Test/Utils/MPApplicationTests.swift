@@ -3,11 +3,15 @@ import XCTest
 
 private class MockAppUserDefaults: NSObject, MPApplicationMPUserDefaultsProtocol {
     var store: [String: Any] = [:]
+    var writtenKeys: [String] = []
     var sideloadedCount: UInt = 0
 
     subscript(key: String) -> Any? {
         get { store[key] }
-        set { store[key] = newValue }
+        set {
+            writtenKeys.append(key)
+            store[key] = newValue
+        }
     }
 
     func removeMPObject(forKey key: String) { store.removeValue(forKey: key) }
@@ -81,6 +85,25 @@ final class MPApplicationTests: XCTestCase {
         MPApplication_PRIVATE.updateLaunchCountsAndDates(userDefaults: ud)
         XCTAssertEqual((ud[MPApplicationKeys.kMPAppLaunchCountKey] as? NSNumber)?.intValue, 2)
         XCTAssertEqual((ud[MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey] as? NSNumber)?.intValue, 2)
+    }
+
+    func testUpdateLaunchCountsPreservesWriteOrderUnderLock() {
+        let ud = MockAppUserDefaults()
+        MPApplication_PRIVATE.updateLaunchCountsAndDates(userDefaults: ud)
+        XCTAssertEqual(ud.writtenKeys, [
+            MPApplicationKeys.kMPAppLaunchCountKey,
+            MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey,
+            MPApplicationKeys.kMPAppUpgradeDateKey
+        ])
+
+        ud[MPApplicationKeys.kMPAppStoredVersionKey] = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+        ud[MPApplicationKeys.kMPAppStoredBuildKey] = Bundle.main.infoDictionary?["CFBundleVersion"]
+        ud.writtenKeys.removeAll()
+        MPApplication_PRIVATE.updateLaunchCountsAndDates(userDefaults: ud)
+        XCTAssertEqual(ud.writtenKeys, [
+            MPApplicationKeys.kMPAppLaunchCountKey,
+            MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey
+        ])
     }
 
     func testMarkInitialLaunchTimeSetsOnceThenPreserves() {

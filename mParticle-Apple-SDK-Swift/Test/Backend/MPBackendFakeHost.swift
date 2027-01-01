@@ -19,6 +19,7 @@ class MPBackendFakeHost: NSObject, MPBackendHost {
     var currentUserId: NSNumber = 1
     var tracksSessionsAutomatically = true
     var queue = DispatchQueue(label: "com.mparticle.tests.fake-host")
+    private let queueKey = DispatchSpecificKey<Void>()
     var maxAge: NSNumber?
     var isOptedOut = false
     var crashReportLimit: NSNumber?
@@ -53,6 +54,7 @@ class MPBackendFakeHost: NSObject, MPBackendHost {
 
     private(set) var sessionStartBackends: [AnyObject?] = []
     private(set) var applicationInfoMachines: [MPStateMachinePRIVATE] = []
+    var onApplicationInfo: (() -> Void)?
 
     /// `defaults` replaces the simulator's real user defaults, for a test that must not share them.
     init(defaults: MPUserDefaults? = nil) {
@@ -64,6 +66,7 @@ class MPBackendFakeHost: NSObject, MPBackendHost {
             sdkVersion: "0.0.0", deploymentTarget: 0, buildSDK: 0
         )
         super.init()
+        queue.setSpecific(key: queueKey, value: ())
     }
 
     deinit { defaults.resetDefaults() }
@@ -102,6 +105,7 @@ class MPBackendFakeHost: NSObject, MPBackendHost {
     func applicationInfo(stateMachine: MPStateMachinePRIVATE) -> NSDictionary {
         record("applicationInfo")
         applicationInfoMachines.append(stateMachine)
+        onApplicationInfo?()
         return applicationInfoValue
     }
 
@@ -156,6 +160,10 @@ class MPBackendFakeHost: NSObject, MPBackendHost {
     }
 
     func executeOnMessage(_ block: @escaping () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            block()
+            return
+        }
         queue.async(execute: block)
     }
 

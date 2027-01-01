@@ -180,6 +180,10 @@ public final class MPBackendSessionCoordinator: NSObject {
 
     @objc(processOpenSessionsEndingCurrent:completionHandler:)
     public func processOpenSessions(endingCurrent: Bool, completionHandler: (() -> Void)?) {
+        processOpenSessions(endingCurrent: endingCurrent, triggersUpload: true, completionHandler: completionHandler)
+    }
+
+    func processOpenSessions(endingCurrent: Bool, triggersUpload: Bool, completionHandler: (() -> Void)?) {
         let persistence = dependencies.persistence()
         var sessions = (persistence?.objectiveCFetchSessions() as? [Any] ?? []).compactMap { $0 as? MPSessionPRIVATE }
         if endingCurrent {
@@ -192,16 +196,27 @@ public final class MPBackendSessionCoordinator: NSObject {
             sessions.removeAll { $0.isEqual(current) }
         }
         sessions.forEach(lifecycle.broadcastEnd)
-        uploadOpenSessions(sessions, completionHandler: completionHandler)
+        if triggersUpload {
+            uploadOpenSessions(sessions, completionHandler: completionHandler)
+        } else {
+            confirmOpenSessionEnds(sessions, triggersUpload: false)
+            if let completionHandler { lifecycle.executeOnMessage(completionHandler) }
+        }
     }
 
     @objc(uploadOpenSessions:completionHandler:)
     public func uploadOpenSessions(_ sessions: [MPSessionPRIVATE]?, completionHandler: (() -> Void)?) {
         let complete = { [lifecycle] in lifecycle.executeOnMessage { completionHandler?() } }
         guard let sessions, !sessions.isEmpty else { complete(); return }
-        for original in sessions {
-            if let ending = original.copy() as? MPSessionPRIVATE { writer.confirmEndSessionMessage(ending) }
-        }
+        confirmOpenSessionEnds(sessions, triggersUpload: true)
         dependencies.upload(complete)
+    }
+
+    private func confirmOpenSessionEnds(_ sessions: [MPSessionPRIVATE], triggersUpload: Bool) {
+        for original in sessions {
+            if let ending = original.copy() as? MPSessionPRIVATE {
+                writer.confirmEndSessionMessage(ending, triggersUpload: triggersUpload)
+            }
+        }
     }
 }

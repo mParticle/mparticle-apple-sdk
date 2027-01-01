@@ -230,4 +230,222 @@ final class MPBackendStartupCoordinatorTests: XCTestCase {
         XCTAssertEqual(host.machine.launchInfo?.url, url)
         XCTAssertNil(startup.didFinishLaunchingNotification)
     }
+
+    func testStartSavesLaunchMessageBeforeInitiatingUpload() {
+        var savedAtUpload: [String]?
+        owner.onUpload = { [weak self] in
+            savedAtUpload = self?.savedTypes()
+        }
+
+        start(firstRun: true)
+
+        XCTAssertEqual(owner.calls.filter { $0 == "upload" }.count, 1)
+        XCTAssertTrue(savedAtUpload?.contains("ast") == true)
+    }
+
+    func testStartEndsPreviousOpenSessionWithoutUploadingBeforeLaunchSave() {
+        let last = NSObject()
+        host.lastUploadSettingsValue = last
+        host.uploadSettingsApiKeys[ObjectIdentifier(last)] = "key"
+        let previous = MPSessionPRIVATE(startTime: 10, userId: 1, uuid: "previous")
+        previous.sessionId = 7
+        persistence.sessions = [previous]
+        var savedAtUpload: [String]?
+        var endedSessionIdsAtUpload: [NSNumber]?
+        owner.onUpload = { [weak self] in
+            savedAtUpload = self?.savedTypes()
+            endedSessionIdsAtUpload = self?.persistence.savedMessages
+                .filter { $0.messageType == "se" }
+                .compactMap(\.sessionId)
+        }
+
+        start(firstRun: true)
+
+        XCTAssertEqual(persistence.deletedAllSessionsCount, 0)
+        XCTAssertEqual(owner.calls.filter { $0 == "upload" }.count, 1)
+        XCTAssertEqual(savedAtUpload, ["ss", "se", "fr", "ast"])
+        XCTAssertEqual(endedSessionIdsAtUpload, [NSNumber(value: 7)])
+
+        let mainDrained = expectation(description: "main queue session-end broadcast drained")
+        DispatchQueue.main.async { mainDrained.fulfill() }
+        wait(for: [mainDrained], timeout: 2)
+        XCTAssertEqual(owner.delegate.calls.filter { $0 == "sessionDidEnd" }.count, 1)
+    }
+
+    func testStartEndsPreviousOpenSessionBeforeInstallSessionBegins() {
+        let last = NSObject()
+        host.lastUploadSettingsValue = last
+        host.uploadSettingsApiKeys[ObjectIdentifier(last)] = "key"
+        host.beginsSessions = false
+        let previous = MPSessionPRIVATE(startTime: 10, userId: 1, uuid: "previous")
+        previous.sessionId = 7
+        persistence.sessions = [previous]
+        var savedAtUpload: [String]?
+        var endedSessionIdsAtUpload: [NSNumber]?
+        owner.onUpload = { [weak self] in
+            savedAtUpload = self?.savedTypes()
+            endedSessionIdsAtUpload = self?.persistence.savedMessages
+                .filter { $0.messageType == "se" }
+                .compactMap(\.sessionId)
+        }
+
+        startup.start(
+            apiKey: "key", secret: "secret", networkOptions: nil, firstRun: true,
+            installationType: .knownInstall, startKitsAsync: false, completionHandler: {}
+        )
+        drainMessageQueue()
+
+        XCTAssertEqual(persistence.deletedAllSessionsCount, 0)
+        XCTAssertEqual(owner.calls.filter { $0 == "upload" }.count, 1)
+        XCTAssertEqual(savedAtUpload, ["se", "fr", "ss", "ast"])
+        XCTAssertEqual(endedSessionIdsAtUpload, [NSNumber(value: 7)])
+        XCTAssertEqual(state.session?.sessionId, 42)
+
+        let mainDrained = expectation(description: "main queue session-end broadcast drained")
+        DispatchQueue.main.async { mainDrained.fulfill() }
+        wait(for: [mainDrained], timeout: 2)
+        XCTAssertEqual(owner.delegate.calls.filter { $0 == "sessionDidEnd" }.count, 1)
+    }
+
+    func testStartRecordsLaunchBookkeepingBeforeBeginningSession() {
+        let defaults = host.defaults
+        var initialLaunchTimeAtStart: Any?
+        var launchCountAtStart: Int?
+        var launchCountSinceUpgradeAtStart: Int?
+        var upgradeDateAtStart: Any?
+        host.onApplicationInfo = {
+            initialLaunchTimeAtStart = defaults[MPApplicationKeys.kMPAppInitialLaunchTimeKey]
+            launchCountAtStart = (defaults[MPApplicationKeys.kMPAppLaunchCountKey] as? NSNumber)?.intValue
+            launchCountSinceUpgradeAtStart = (
+                defaults[MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey] as? NSNumber
+            )?.intValue
+            upgradeDateAtStart = defaults[MPApplicationKeys.kMPAppUpgradeDateKey]
+        }
+        start()
+
+        XCTAssertNotNil(initialLaunchTimeAtStart)
+        XCTAssertEqual(launchCountAtStart, 1)
+        XCTAssertEqual(launchCountSinceUpgradeAtStart, 1)
+        XCTAssertNotNil(upgradeDateAtStart)
+
+        let mainDrained = expectation(description: "main queue launch block drained")
+        DispatchQueue.main.async { mainDrained.fulfill() }
+        wait(for: [mainDrained], timeout: 2)
+
+        XCTAssertEqual((defaults[MPApplicationKeys.kMPAppLaunchCountKey] as? NSNumber)?.intValue, 1)
+        XCTAssertEqual((defaults[MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey] as? NSNumber)?.intValue, 1)
+    }
+
+    func testStartRecoveryWithSessionEndTriggerWaitsForAttributionBeforeUploading() {
+        let last = NSObject()
+        host.lastUploadSettingsValue = last
+        host.uploadSettingsApiKeys[ObjectIdentifier(last)] = "key"
+        host.machine.triggerMessageTypes = ["se"]
+        host.collectsSearchAdsAttribution = true
+        host.attributionTokenValue = "token"
+        startup.attributionTimeout = 60
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HeldAttributionURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        owner.attributionSession = session
+        defer {
+            HeldAttributionURLProtocol.finishAll()
+            HeldAttributionURLProtocol.reset()
+            session.invalidateAndCancel()
+        }
+
+        let previous = MPSessionPRIVATE(startTime: 10, userId: 1, uuid: "previous")
+        previous.sessionId = 7
+        persistence.sessions = [previous]
+
+        let attributionStarted = expectation(description: "attribution request held open")
+        HeldAttributionURLProtocol.reset()
+        HeldAttributionURLProtocol.setOnStart { attributionStarted.fulfill() }
+
+        let uploaded = expectation(description: "upload called after attribution")
+        uploaded.assertForOverFulfill = false
+        var savedAtUpload: [String]?
+        var endedSessionIdsAtUpload: [NSNumber]?
+        owner.onUpload = { [weak self] in
+            savedAtUpload = self?.savedTypes()
+            endedSessionIdsAtUpload = self?.persistence.savedMessages
+                .filter { $0.messageType == "se" }
+                .compactMap(\.sessionId)
+            uploaded.fulfill()
+        }
+
+        start(firstRun: true)
+        wait(for: [attributionStarted], timeout: 5)
+        drainMessageQueue()
+
+        XCTAssertEqual(persistence.deletedAllSessionsCount, 0)
+        XCTAssertEqual(owner.calls.filter { $0 == "upload" }.count, 0)
+        XCTAssertEqual(savedTypes(), ["ss", "se", "fr"])
+
+        HeldAttributionURLProtocol.finishAll()
+        wait(for: [uploaded], timeout: 5)
+        drainMessageQueue()
+
+        XCTAssertEqual(owner.calls.filter { $0 == "upload" }.count, 1)
+        XCTAssertEqual(savedAtUpload, ["ss", "se", "fr", "ast"])
+        XCTAssertEqual(endedSessionIdsAtUpload, [NSNumber(value: 7)])
+        let storedAttribution = host.machine.searchAdsInfo["Version4.0"] as? [String: Any]
+        XCTAssertEqual(storedAttribution?["iad-attribution"] as? Bool, true)
+    }
+}
+
+/// Holds Search Ads attribution requests open until the test releases them.
+private final class HeldAttributionURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var onStart: (() -> Void)?
+    private static var pending: [HeldAttributionURLProtocol] = []
+
+    static func reset() {
+        lock.lock()
+        onStart = nil
+        pending.removeAll()
+        lock.unlock()
+    }
+
+    static func setOnStart(_ handler: @escaping () -> Void) {
+        lock.lock()
+        onStart = handler
+        lock.unlock()
+    }
+
+    static func finishAll() {
+        lock.lock()
+        let active = pending
+        pending.removeAll()
+        lock.unlock()
+
+        for proto in active {
+            let url = proto.request.url ?? URL(fileURLWithPath: "/")
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+            if let response {
+                proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+            }
+            proto.client?.urlProtocol(proto, didLoad: Data(#"{"attribution":true}"#.utf8))
+            proto.client?.urlProtocolDidFinishLoading(proto)
+        }
+    }
+
+    override static func canInit(with _: URLRequest) -> Bool { true }
+    override static func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.pending.append(self)
+        let handler = Self.onStart
+        Self.onStart = nil
+        Self.lock.unlock()
+        handler?()
+    }
+
+    override func stopLoading() {
+        Self.lock.lock()
+        Self.pending.removeAll { $0 === self }
+        Self.lock.unlock()
+    }
 }

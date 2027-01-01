@@ -582,6 +582,46 @@ final class MPStateMachineTests: XCTestCase {
         )
         XCTAssertFalse(cachedEmptyState.mp_shouldDeferEarlyPlacements())
     }
+
+    func testEnsureLaunchBookkeepingRecordedRunsOnceAcrossCallers() {
+        let isolatedDefaults = MPBackendMemoryUserDefaults()
+        let isolatedState = MPStateMachinePRIVATE(
+            userDefaults: isolatedDefaults,
+            connector: connector,
+            messageQueue: .main,
+            sdkVersion: "0.0.0",
+            deploymentTarget: 0,
+            buildSDK: 0
+        )
+
+        let group = DispatchGroup()
+        let gate = DispatchSemaphore(value: 0)
+        for _ in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                gate.wait()
+                isolatedState.ensureLaunchBookkeepingRecorded()
+                XCTAssertNotNil(isolatedDefaults[MPApplicationKeys.kMPAppInitialLaunchTimeKey])
+                XCTAssertEqual((isolatedDefaults[MPApplicationKeys.kMPAppLaunchCountKey] as? NSNumber)?.intValue, 1)
+                XCTAssertEqual(
+                    (isolatedDefaults[MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey] as? NSNumber)?.intValue, 1
+                )
+                XCTAssertNotNil(isolatedDefaults[MPApplicationKeys.kMPAppUpgradeDateKey])
+                group.leave()
+            }
+        }
+        for _ in 0..<8 { gate.signal() }
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+
+        let mainDrained = expectation(description: "main queue startup block drained")
+        DispatchQueue.main.async { mainDrained.fulfill() }
+        wait(for: [mainDrained], timeout: 2)
+
+        XCTAssertNotNil(isolatedDefaults[MPApplicationKeys.kMPAppInitialLaunchTimeKey])
+        XCTAssertEqual((isolatedDefaults[MPApplicationKeys.kMPAppLaunchCountKey] as? NSNumber)?.intValue, 1)
+        XCTAssertEqual((isolatedDefaults[MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey] as? NSNumber)?.intValue, 1)
+        XCTAssertNotNil(isolatedDefaults[MPApplicationKeys.kMPAppUpgradeDateKey])
+    }
 }
 
 private enum Didomi {

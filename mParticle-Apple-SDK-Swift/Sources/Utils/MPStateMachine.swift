@@ -70,6 +70,8 @@ public final class MPStateMachinePRIVATE: NSObject,
     private let autoLogPageViewConfigLock = NSLock()
     private var appliedAutoLogPageView: Bool?
     private var cachedPersistedAutoLogPageView: Bool?
+    private let launchBookkeepingLock = NSLock()
+    private var launchBookkeepingRecorded = false
 
     private let userDefaults: MPUserDefaults
     private let connector: MPUserDefaultsConnectorProtocol
@@ -199,9 +201,20 @@ public final class MPStateMachinePRIVATE: NSObject,
                                name: UIApplication.willTerminateNotification,
                                object: nil)
 
-            MPApplication_PRIVATE.markInitialLaunchTime(userDefaults: userDefaults)
-            MPApplication_PRIVATE.updateLaunchCountsAndDates(userDefaults: userDefaults)
+            ensureLaunchBookkeepingRecorded()
         }
+    }
+
+    /// Records initial launch time and launch counts once so backend start can run it before the
+    /// first session snapshots application info, without double-counting when the main-queue
+    /// startup block runs.
+    func ensureLaunchBookkeepingRecorded() {
+        launchBookkeepingLock.lock()
+        defer { launchBookkeepingLock.unlock() }
+        guard !launchBookkeepingRecorded else { return }
+        launchBookkeepingRecorded = true
+        MPApplication_PRIVATE.markInitialLaunchTime(userDefaults: userDefaults)
+        MPApplication_PRIVATE.updateLaunchCountsAndDates(userDefaults: userDefaults)
     }
 
     // MARK: - Notification handlers

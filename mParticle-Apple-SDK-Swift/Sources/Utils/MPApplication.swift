@@ -52,6 +52,7 @@ import UIKit
     // import the ObjC module (same pattern as MPDevice's `Device` enum).
     private static let firstSeenInstallationKey = "fi"
     private static let searchAdsAttributionKey = "asaa"
+    private static let launchBookkeepingLock = NSLock()
 
     private let stateMachine: MPApplicationStateMachineProtocol
     private var userDefaults: MPApplicationMPUserDefaultsProtocol
@@ -151,6 +152,8 @@ import UIKit
     // MARK: - UserDefaults-backed accessors
 
     @objc public var initialLaunchTime: NSNumber {
+        Self.launchBookkeepingLock.lock()
+        defer { Self.launchBookkeepingLock.unlock() }
         if let cachedInitialLaunchTime { return cachedInitialLaunchTime }
         if let stored = userDefaults[MPApplicationKeys.kMPAppInitialLaunchTimeKey] as? NSNumber {
             cachedInitialLaunchTime = stored
@@ -226,6 +229,8 @@ import UIKit
     // MARK: - Launch bookkeeping (class methods, userDefaults injected by caller)
 
     @objc public static func markInitialLaunchTime(userDefaults: MPApplicationMPUserDefaultsProtocol) {
+        launchBookkeepingLock.lock()
+        defer { launchBookkeepingLock.unlock() }
         if userDefaults[MPApplicationKeys.kMPAppInitialLaunchTimeKey] == nil {
             userDefaults[MPApplicationKeys.kMPAppInitialLaunchTimeKey] = currentEpochMilliseconds()
             DispatchQueue.main.async { userDefaults.synchronize() }
@@ -241,6 +246,8 @@ import UIKit
     @objc public static func updateLaunchCountsAndDates(userDefaults: MPApplicationMPUserDefaultsProtocol) {
         let provider = MPApplicationInfoProvider()
 
+        launchBookkeepingLock.lock()
+        defer { launchBookkeepingLock.unlock() }
         let launchCount = (userDefaults[MPApplicationKeys.kMPAppLaunchCountKey] as? NSNumber)?.intValue ?? 0
         userDefaults[MPApplicationKeys.kMPAppLaunchCountKey] = NSNumber(value: launchCount + 1)
 
@@ -339,10 +346,16 @@ import UIKit
         if let buildUUID { applicationInfo[MPApplicationKeys.kMPAppBuildUUIDKey] = buildUUID }
         applicationInfo[MPApplicationKeys.kMPAppArchitectureKey] = architecture
         if let name { applicationInfo[MPApplicationKeys.kMPApplicationNameKey] = name }
-        if let upgradeDate { applicationInfo[MPApplicationKeys.kMPAppUpgradeDateKey] = upgradeDate }
-        if let launchCount { applicationInfo[MPApplicationKeys.kMPAppLaunchCountKey] = launchCount }
-        if let launchCountSinceUpgrade {
-            applicationInfo[MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey] = launchCountSinceUpgrade }
+        Self.launchBookkeepingLock.lock()
+        let currentUpgradeDate = upgradeDate
+        let currentLaunchCount = launchCount
+        let currentLaunchCountSinceUpgrade = launchCountSinceUpgrade
+        Self.launchBookkeepingLock.unlock()
+        if let currentUpgradeDate { applicationInfo[MPApplicationKeys.kMPAppUpgradeDateKey] = currentUpgradeDate }
+        if let currentLaunchCount { applicationInfo[MPApplicationKeys.kMPAppLaunchCountKey] = currentLaunchCount }
+        if let currentLaunchCountSinceUpgrade {
+            applicationInfo[MPApplicationKeys.kMPAppLaunchCountSinceUpgradeKey] = currentLaunchCountSinceUpgrade
+        }
         applicationInfo[MPApplicationKeys.kMPAppLastUseDateKey] = lastUseDate
         if let version { applicationInfo[MPApplicationKeys.kMPApplicationVersionKey] = version }
         if let build { applicationInfo[MPApplicationKeys.kMPAppBuildNumberKey] = build }

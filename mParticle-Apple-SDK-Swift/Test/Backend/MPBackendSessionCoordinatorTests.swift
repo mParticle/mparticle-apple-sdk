@@ -282,4 +282,31 @@ final class MPBackendSessionCoordinatorTests: MPBackendWorkflowTestCase {
         }
     }
 
+    func testRecoveryWithoutUploadBroadcastsAndConfirmsExcludingCurrentSession() {
+        onMessageQueue {
+            let fixture = MPBackendSessionFixture()
+            let current = fixture.session()
+            current.sessionId = 42
+            let old = MPSessionPRIVATE(startTime: 10, userId: 1)
+            old.sessionId = 7
+            fixture.persistence.sessions = [old, current]
+            fixture.machine.triggerMessageTypes = ["se"]
+            fixture.isMessageQueue = false
+            var completed = false
+            fixture.coordinator.processOpenSessions(endingCurrent: false, triggersUpload: false) {
+                completed = true
+            }
+            XCTAssertEqual(fixture.ended.count, 1)
+            XCTAssertTrue(fixture.ended.first === old)
+            XCTAssertTrue(fixture.state.session === current)
+            XCTAssertEqual(fixture.persistence.calls, ["fetchSessions", "broadcastEnd", "fetchEnd", "message"])
+            XCTAssertEqual(fixture.uploads, 0)
+            XCTAssertTrue(fixture.persistence.archived.isEmpty)
+            XCTAssertEqual(fixture.enqueued.count, 1)
+            XCTAssertFalse(completed)
+            fixture.enqueued.removeFirst()()
+            XCTAssertTrue(completed)
+        }
+    }
+
 }
