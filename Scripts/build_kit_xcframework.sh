@@ -171,7 +171,9 @@ find_kit_project() {
 
 # Stages a copy of the kit under BUILD_DIR and strips SwiftPM package
 # references from its project when every target archived by KIT_SCHEME has no
-# SwiftPM or target dependencies. Otherwise leaves KIT_PROJECT unchanged.
+# explicit SwiftPM or target dependencies and, unless buildImplicitDependencies
+# is explicitly "NO", no implicit sibling-target links in PBXFrameworksBuildPhase
+# or OTHER_LDFLAGS. Otherwise leaves KIT_PROJECT unchanged.
 #
 # Xcode resolves project-level packageReferences even when the archived scheme's
 # target has no packageProductDependencies (for example, mParticle-AppsFlyer-Dynamic
@@ -180,18 +182,400 @@ find_kit_project() {
 # Resolve Package Graph hangs.
 prepare_kit_project() {
 	local local_path="$1" kit_dir_name project_name stage_dir staged_project action
+	local tmp_dir action_file py_status
 
 	kit_dir_name="$(basename "${local_path}")"
 	project_name="$(basename "${KIT_PROJECT}")"
 	stage_dir="${BUILD_DIR}/project/${kit_dir_name}"
 	staged_project="${stage_dir}/${project_name}"
 
-	action="$(
-		python3 - "${KIT_PROJECT}" "${KIT_SCHEME}" <<'PY'
+	# Keep the heredoc out of $(...): macOS Bash 3.2 mis-parses "$(" inside it.
+	tmp_dir="${TMPDIR:-/tmp}"
+	action_file="$(mktemp "${tmp_dir%/}/prepare_kit_project.XXXXXX")"
+	py_status=0
+	python3 - "${KIT_PROJECT}" "${KIT_SCHEME}" >"${action_file}" <<'PY' || py_status=$?
+import posixpath
 import re
+import shlex
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Optional
+
+PRODUCT_SUFFIXES = (".xcframework", ".framework", ".dylib", ".tbd", ".a")
+INHERITED_TOKENS = {
+    "$(inherited)",
+    "${inherited}",
+    "$(OTHER_LDFLAGS)",
+    "${OTHER_LDFLAGS}",
+}
+
+
+def keep(reason: str = "") -> None:
+    if reason:
+        print(f"warning: prepare_kit_project keeping project: {reason}", file=sys.stderr)
+    print("keep")
+    sys.exit(0)
+
+
+class PbxParser:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.n = len(text)
+        self.pos = 0
+
+    def _skip_ws_and_comments(self) -> None:
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            if ch.isspace():
+                self.pos += 1
+            elif ch == "/" and self.pos + 1 < self.n:
+                nxt = self.text[self.pos + 1]
+                if nxt == "/":
+                    nl = self.text.find("\n", self.pos + 2)
+                    self.pos = self.n if nl == -1 else nl + 1
+                elif nxt == "*":
+                    end = self.text.find("*/", self.pos + 2)
+                    if end == -1:
+                        raise ValueError("unclosed block comment")
+                    self.pos = end + 2
+                else:
+                    break
+            else:
+                break
+
+    def _parse_quoted(self) -> str:
+        self.pos += 1
+        out = []
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            if ch == '"':
+                self.pos += 1
+                return "".join(out)
+            if ch == "\\":
+                self.pos += 1
+                if self.pos >= self.n:
+                    raise ValueError("unterminated escape")
+                esc = self.text[self.pos]
+                if esc == "n":
+                    out.append("\n")
+                    self.pos += 1
+                elif esc == "r":
+                    out.append("\r")
+                    self.pos += 1
+                elif esc == "t":
+                    out.append("\t")
+                    self.pos += 1
+                elif esc == "U":
+                    hex_part = self.text[self.pos + 1 : self.pos + 5]
+                    if len(hex_part) != 4:
+                        raise ValueError("short unicode escape")
+                    code = int(hex_part, 16)
+                    self.pos += 5
+                    if 0xD800 <= code <= 0xDBFF:
+                        if self.text[self.pos : self.pos + 2] != "\\U":
+                            raise ValueError("unpaired high surrogate")
+                        low_hex = self.text[self.pos + 2 : self.pos + 6]
+                        if len(low_hex) != 4:
+                            raise ValueError("short low surrogate escape")
+                        low = int(low_hex, 16)
+                        if not (0xDC00 <= low <= 0xDFFF):
+                            raise ValueError("invalid low surrogate")
+                        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                        self.pos += 6
+                    elif 0xDC00 <= code <= 0xDFFF:
+                        raise ValueError("unpaired low surrogate")
+                    out.append(chr(code))
+                elif esc in "01234567":
+                    j = self.pos
+                    while j < min(self.pos + 3, self.n) and self.text[j] in "01234567":
+                        j += 1
+                    out.append(chr(int(self.text[self.pos : j], 8)))
+                    self.pos = j
+                else:
+                    out.append(esc)
+                    self.pos += 1
+            else:
+                out.append(ch)
+                self.pos += 1
+        raise ValueError("unclosed quoted string")
+
+    def _parse_unquoted(self) -> str:
+        start = self.pos
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            if ch.isspace() or ch in '=;,(){}"':
+                break
+            if ch == "/" and self.pos + 1 < self.n and self.text[self.pos + 1] in "/*":
+                break
+            self.pos += 1
+        if self.pos == start:
+            raise ValueError(f"unexpected char at {self.pos}")
+        return self.text[start : self.pos]
+
+    def _parse_string(self) -> str:
+        self._skip_ws_and_comments()
+        if self.pos >= self.n:
+            raise ValueError("unexpected EOF")
+        if self.text[self.pos] == '"':
+            return self._parse_quoted()
+        return self._parse_unquoted()
+
+    def _parse_value(self):
+        self._skip_ws_and_comments()
+        if self.pos >= self.n:
+            raise ValueError("unexpected EOF")
+        ch = self.text[self.pos]
+        if ch == "{":
+            return self._parse_dict()
+        if ch == "(":
+            return self._parse_list()
+        if ch == '"':
+            return self._parse_quoted()
+        return self._parse_unquoted()
+
+    def _parse_dict(self) -> dict:
+        self.pos += 1
+        result = {}
+        while True:
+            self._skip_ws_and_comments()
+            if self.pos >= self.n:
+                raise ValueError("unclosed dict")
+            if self.text[self.pos] == "}":
+                self.pos += 1
+                return result
+            key = self._parse_string()
+            self._skip_ws_and_comments()
+            if self.pos >= self.n or self.text[self.pos] != "=":
+                raise ValueError(f"expected '=' after key {key!r}")
+            self.pos += 1
+            val = self._parse_value()
+            self._skip_ws_and_comments()
+            if self.pos >= self.n or self.text[self.pos] != ";":
+                raise ValueError(f"expected ';' after value for {key!r}")
+            self.pos += 1
+            result[key] = val
+
+    def _parse_list(self) -> list:
+        self.pos += 1
+        result = []
+        while True:
+            self._skip_ws_and_comments()
+            if self.pos >= self.n:
+                raise ValueError("unclosed list")
+            if self.text[self.pos] == ")":
+                self.pos += 1
+                return result
+            result.append(self._parse_value())
+            self._skip_ws_and_comments()
+            if self.pos < self.n and self.text[self.pos] == ",":
+                self.pos += 1
+            elif self.pos >= self.n or self.text[self.pos] != ")":
+                raise ValueError("expected ',' or ')' in list")
+
+    def parse(self) -> dict:
+        value = self._parse_value()
+        self._skip_ws_and_comments()
+        if self.pos != self.n or not isinstance(value, dict):
+            raise ValueError("invalid pbxproj root")
+        return value
+
+
+def add_product_names(
+    raw: str, names: set, lib_stems: set, *, allow_lib: bool = True
+) -> None:
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        return
+    base = posixpath.basename(cleaned)
+    if not base:
+        return
+    base_low = base.lower()
+    names.add(base_low)
+    stem_low = base_low
+    matched_suffix = ""
+    for suffix in PRODUCT_SUFFIXES:
+        if base_low.endswith(suffix) and len(base_low) > len(suffix):
+            stem_low = base_low[: -len(suffix)]
+            matched_suffix = suffix
+            break
+    names.add(stem_low)
+    if allow_lib and matched_suffix not in (".framework", ".xcframework"):
+        lib_stems.add(stem_low)
+        if stem_low.startswith("lib") and len(stem_low) > 3:
+            lib_stems.add(stem_low[3:])
+
+
+def resolve_target_name_expr(expr: str, target_name: str) -> Optional[str]:
+    if "$(" not in expr and "${" not in expr:
+        return expr
+    c99 = re.sub(r"[^A-Za-z0-9_]", "_", target_name)
+    resolved = expr
+    for token, replacement in (
+        ("$(TARGET_NAME:c99extidentifier)", c99),
+        ("${TARGET_NAME:c99extidentifier}", c99),
+        ("$(TARGET_NAME)", target_name),
+        ("${TARGET_NAME}", target_name),
+    ):
+        resolved = resolved.replace(token, replacement)
+    if "$(" in resolved or "${" in resolved:
+        return None
+    return resolved
+
+
+def strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        return token[1:-1]
+    return token
+
+
+def flatten_ld_tokens(tokens: list) -> list:
+    out = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-Xlinker":
+            if i + 1 >= len(tokens):
+                keep()
+            out.append(tokens[i + 1])
+            i += 2
+        elif tok.startswith("-Wl,"):
+            out.extend(tok[4:].split(","))
+            i += 1
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
+def extract_ld_token_passes(value) -> list:
+    if isinstance(value, str):
+        try:
+            return [shlex.split(value)]
+        except ValueError:
+            keep()
+    if not isinstance(value, list):
+        keep()
+    raw_tokens = []
+    split_tokens = []
+    prev_expects_arg = False
+    for item in value:
+        if not isinstance(item, str):
+            keep("non-string entry in OTHER_LDFLAGS")
+        is_eq_flag = bool(
+            re.match(r"^-(?:weak_)?framework=|^-(?:weak-)?l=|^-Wl,", item)
+            and not re.search(r"\s+-", item)
+        )
+        if prev_expects_arg and not item.startswith("-"):
+            raw_tokens.append(item)
+            split_tokens.append(strip_outer_quotes(item))
+            prev_expects_arg = False
+        elif is_eq_flag:
+            raw_tokens.append(item)
+            split_tokens.append(strip_outer_quotes(item))
+            prev_expects_arg = False
+        elif any(ch.isspace() for ch in item):
+            try:
+                parts = shlex.split(item)
+            except ValueError as exc:
+                keep(f"unparseable OTHER_LDFLAGS entry: {exc}")
+            raw_tokens.extend(parts)
+            split_tokens.extend(parts)
+            prev_expects_arg = bool(parts) and parts[-1] in (
+                "-framework",
+                "-weak_framework",
+                "-l",
+                "-weak-l",
+                "-Xlinker",
+            )
+        else:
+            raw_tokens.append(item)
+            split_tokens.append(item)
+            prev_expects_arg = item in ("-framework", "-weak_framework", "-l", "-weak-l", "-Xlinker")
+    if split_tokens == raw_tokens:
+        return [raw_tokens]
+    return [raw_tokens, split_tokens]
+
+
+def check_ld_value(value, sibling_names: set, sibling_libs: set) -> bool:
+    inherits = False
+    for pass_tokens in extract_ld_token_passes(value):
+        flat = flatten_ld_tokens(pass_tokens)
+        i = 0
+        while i < len(flat):
+            tok = flat[i]
+            if tok in INHERITED_TOKENS:
+                inherits = True
+                i += 1
+                continue
+            if "$(" in tok or "${" in tok:
+                keep()
+            if tok in ("-framework", "-weak_framework"):
+                if i + 1 >= len(flat):
+                    keep()
+                arg = flat[i + 1]
+                if not arg.strip() or arg in INHERITED_TOKENS or "$(" in arg or "${" in arg:
+                    keep()
+                names = set()
+                add_product_names(arg, names, set())
+                if names & sibling_names:
+                    keep()
+                i += 2
+            elif tok.startswith("-framework=") or tok.startswith("-weak_framework="):
+                arg = strip_outer_quotes(tok.split("=", 1)[1])
+                if not arg.strip() or "$(" in arg or "${" in arg:
+                    keep()
+                names = set()
+                add_product_names(arg, names, set())
+                if names & sibling_names:
+                    keep()
+                i += 1
+            elif tok in ("-l", "-weak-l"):
+                if i + 1 >= len(flat):
+                    keep()
+                arg = flat[i + 1]
+                if not arg.strip() or arg in INHERITED_TOKENS or "$(" in arg or "${" in arg:
+                    keep()
+                libs = set()
+                add_product_names(arg, set(), libs)
+                if libs & sibling_libs:
+                    keep()
+                i += 2
+            elif tok.startswith("-l=") or tok.startswith("-weak-l="):
+                arg = strip_outer_quotes(tok.split("=", 1)[1])
+                if not arg.strip() or "$(" in arg or "${" in arg:
+                    keep()
+                libs = set()
+                add_product_names(arg, set(), libs)
+                if libs & sibling_libs:
+                    keep()
+                i += 1
+            elif tok.startswith("-weak-l") and len(tok) > 7:
+                libs = set()
+                add_product_names(strip_outer_quotes(tok[7:]), set(), libs)
+                if libs & sibling_libs:
+                    keep()
+                i += 1
+            elif tok.startswith("-l") and len(tok) > 2:
+                libs = set()
+                add_product_names(strip_outer_quotes(tok[2:]), set(), libs)
+                if libs & sibling_libs:
+                    keep()
+                i += 1
+            else:
+                stripped = strip_outer_quotes(tok)
+                stripped_low = stripped.strip().rstrip("/").lower()
+                if any(
+                    stripped_low.endswith(sfx) and len(stripped_low) > len(sfx)
+                    for sfx in PRODUCT_SUFFIXES
+                ):
+                    path_names = set()
+                    add_product_names(stripped, path_names, set(), allow_lib=False)
+                    if path_names & sibling_names:
+                        keep(f"implicit sibling path {tok} in OTHER_LDFLAGS")
+                i += 1
+    return inherits
+
 
 project_dir = Path(sys.argv[1])
 scheme_name = sys.argv[2]
@@ -199,56 +583,257 @@ scheme_path = project_dir / "xcshareddata" / "xcschemes" / f"{scheme_name}.xcsch
 pbxproj_path = project_dir / "project.pbxproj"
 
 if not scheme_path.is_file() or not pbxproj_path.is_file():
-    print("keep")
-    sys.exit(0)
+    keep()
 
-pbxproj = pbxproj_path.read_text(encoding="utf-8")
-pkg_refs_match = re.search(r"packageReferences\s*=\s*\(([^;]*?)\)\s*;", pbxproj, re.S)
-if not pkg_refs_match or not pkg_refs_match.group(1).strip():
-    print("keep")
-    sys.exit(0)
+try:
+    pbxproj = pbxproj_path.read_text(encoding="utf-8")
+except (OSError, UnicodeDecodeError) as exc:
+    keep(f"unreadable pbxproj: {exc}")
 
-root = ET.parse(scheme_path).getroot()
+try:
+    parsed = PbxParser(pbxproj).parse()
+except ValueError as exc:
+    keep(f"unparseable pbxproj: {exc}")
+
+objects = parsed.get("objects")
+root_id = parsed.get("rootObject")
+if not isinstance(objects, dict) or not isinstance(root_id, str):
+    keep("missing objects or rootObject in pbxproj")
+root_obj = objects.get(root_id)
+if not isinstance(root_obj, dict) or root_obj.get("isa") != "PBXProject":
+    keep("missing PBXProject root object")
+
+pkg_refs = root_obj.get("packageReferences")
+if not isinstance(pkg_refs, list) or not pkg_refs:
+    keep()
+
+try:
+    root = ET.parse(scheme_path).getroot()
+except (OSError, ET.ParseError) as exc:
+    keep(f"unreadable or unparseable scheme: {exc}")
+
+build_actions = root.findall(".//BuildAction")
+if len(build_actions) != 1:
+    keep("expected exactly one BuildAction in scheme")
+build_action = build_actions[0]
+check_implicit = build_action.get("buildImplicitDependencies") != "NO"
+
 target_ids = []
-for entry in root.findall(".//BuildActionEntries/BuildActionEntry"):
+for entry in build_action.findall("BuildActionEntries/BuildActionEntry"):
     if entry.get("buildForArchiving") != "YES":
         continue
     ref = entry.find("BuildableReference")
     if ref is None:
-        print("keep")
-        sys.exit(0)
+        keep()
     if ref.get("ReferencedContainer", "") != f"container:{project_dir.name}":
-        print("keep")
-        sys.exit(0)
+        keep()
     blueprint_id = ref.get("BlueprintIdentifier")
     if not blueprint_id:
-        print("keep")
-        sys.exit(0)
+        keep()
     target_ids.append(blueprint_id)
 
 if not target_ids:
-    print("keep")
-    sys.exit(0)
+    keep()
 
 for target_id in target_ids:
-    block_match = re.search(
-        rf"^\t\t{re.escape(target_id)}\b[^\n]*=\s*\{{\n\t\t\tisa = PBXNativeTarget;(.*?)\n\t\t\}};",
-        pbxproj,
-        re.S | re.M,
-    )
-    if not block_match:
-        print("keep")
-        sys.exit(0)
-    block = block_match.group(1)
+    target = objects.get(target_id)
+    if not isinstance(target, dict) or target.get("isa") != "PBXNativeTarget":
+        keep(f"missing archived PBXNativeTarget {target_id}")
     for field in ("packageProductDependencies", "dependencies"):
-        field_match = re.search(rf"\b{field}\s*=\s*\(([^;]*?)\)\s*;", block, re.S)
-        if field_match and field_match.group(1).strip():
-            print("keep")
-            sys.exit(0)
+        value = target.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, list) or value:
+            keep()
+    build_phases = target.get("buildPhases")
+    if not isinstance(build_phases, list):
+        keep(f"missing buildPhases for target {target_id}")
+    for phase_id in build_phases:
+        if not isinstance(phase_id, str):
+            keep(f"non-string buildPhase id in target {target_id}")
+        phase = objects.get(phase_id)
+        if not isinstance(phase, dict):
+            keep(f"missing build phase {phase_id}")
+        if phase.get("isa") != "PBXFrameworksBuildPhase":
+            continue
+        files = phase.get("files")
+        if not isinstance(files, list):
+            keep(f"missing files list in frameworks phase {phase_id}")
+        for build_file_id in files:
+            if not isinstance(build_file_id, str):
+                keep(f"non-string build file id in phase {phase_id}")
+            build_file = objects.get(build_file_id)
+            if not isinstance(build_file, dict) or build_file.get("isa") != "PBXBuildFile":
+                keep(f"missing PBXBuildFile {build_file_id}")
+            if "productRef" in build_file:
+                keep(f"SwiftPM productRef {build_file_id} in frameworks phase")
+
+if check_implicit:
+    target_id_set = set(target_ids)
+    project_targets = root_obj.get("targets")
+    if not isinstance(project_targets, list) or not all(
+        isinstance(t, str) for t in project_targets
+    ):
+        keep("missing or invalid PBXProject targets list")
+    sibling_product_ref_ids = set()
+    sibling_names = set()
+    sibling_libs = set()
+    for obj_id in project_targets:
+        if obj_id in target_id_set:
+            continue
+        obj = objects.get(obj_id)
+        if not isinstance(obj, dict):
+            keep(f"missing project target {obj_id}")
+        if obj.get("isa") != "PBXNativeTarget":
+            continue
+        target_name = obj.get("name") if isinstance(obj.get("name"), str) else ""
+        is_static_lib = obj.get("productType") in (
+            "com.apple.product-type.library.static",
+            "com.apple.product-type.library.dynamic",
+        )
+        product_ref_id = obj.get("productReference")
+        if product_ref_id is not None:
+            if not isinstance(product_ref_id, str):
+                keep(f"non-string productReference on target {obj_id}")
+            sibling_product_ref_ids.add(product_ref_id)
+            product_ref = objects.get(product_ref_id)
+            if not isinstance(product_ref, dict):
+                keep(f"missing productReference {product_ref_id} on target {obj_id}")
+            for attr in ("path", "name"):
+                val = product_ref.get(attr)
+                if isinstance(val, str):
+                    if "$(" in val or "${" in val:
+                        keep(f"variable product {attr} on sibling target {obj_id}")
+                    add_product_names(val, sibling_names, sibling_libs)
+        product_name = obj.get("productName")
+        if isinstance(product_name, str):
+            resolved = resolve_target_name_expr(product_name, target_name)
+            if resolved is None:
+                keep(f"unresolved productName on sibling target {obj_id}")
+            add_product_names(resolved, sibling_names, sibling_libs, allow_lib=is_static_lib)
+        cfg_list_id = obj.get("buildConfigurationList")
+        if isinstance(cfg_list_id, str):
+            cfg_list = objects.get(cfg_list_id)
+            if isinstance(cfg_list, dict) and isinstance(cfg_list.get("buildConfigurations"), list):
+                for cfg_id in cfg_list["buildConfigurations"]:
+                    if not isinstance(cfg_id, str):
+                        keep(f"non-string buildConfiguration id on sibling target {obj_id}")
+                    cfg = objects.get(cfg_id)
+                    if not isinstance(cfg, dict):
+                        continue
+                    settings = cfg.get("buildSettings")
+                    if not isinstance(settings, dict):
+                        continue
+                    for key, val in settings.items():
+                        if (key == "PRODUCT_NAME" or key.startswith("PRODUCT_NAME[")) and isinstance(
+                            val, str
+                        ):
+                            resolved = resolve_target_name_expr(val, target_name)
+                            if resolved is None:
+                                keep(f"unresolved PRODUCT_NAME on sibling target {obj_id}")
+                            add_product_names(
+                                resolved, sibling_names, sibling_libs, allow_lib=is_static_lib
+                            )
+
+    proj_cfg_list_id = root_obj.get("buildConfigurationList")
+    proj_cfg_list = objects.get(proj_cfg_list_id) if isinstance(proj_cfg_list_id, str) else None
+    if not isinstance(proj_cfg_list, dict) or not isinstance(
+        proj_cfg_list.get("buildConfigurations"), list
+    ):
+        keep("missing project buildConfigurationList")
+    proj_configs_by_name = {}
+    for cfg_id in proj_cfg_list["buildConfigurations"]:
+        if not isinstance(cfg_id, str):
+            keep("non-string project buildConfiguration id")
+        cfg = objects.get(cfg_id)
+        if not isinstance(cfg, dict) or cfg.get("isa") != "XCBuildConfiguration":
+            keep(f"missing project XCBuildConfiguration {cfg_id}")
+        name = cfg.get("name")
+        if not isinstance(name, str) or not name or name in proj_configs_by_name:
+            keep(f"invalid or duplicate project config name {name!r}")
+        proj_configs_by_name[name] = cfg
+
+    for target_id in target_ids:
+        target = objects[target_id]
+        for phase_id in target["buildPhases"]:
+            phase = objects[phase_id]
+            if phase.get("isa") != "PBXFrameworksBuildPhase":
+                continue
+            for build_file_id in phase["files"]:
+                build_file = objects[build_file_id]
+                file_ref_id = build_file.get("fileRef")
+                if not isinstance(file_ref_id, str) or not file_ref_id:
+                    keep(f"missing fileRef in PBXBuildFile {build_file_id}")
+                if file_ref_id in sibling_product_ref_ids:
+                    keep(f"implicit sibling productReference {file_ref_id}")
+                file_ref = objects.get(file_ref_id)
+                if not isinstance(file_ref, dict):
+                    keep(f"missing fileRef object {file_ref_id}")
+                file_names, file_libs = set(), set()
+                has_name = False
+                for attr in ("path", "name"):
+                    val = file_ref.get(attr)
+                    if isinstance(val, str) and val.strip():
+                        if "$(" in val or "${" in val:
+                            keep(f"variable {attr} in frameworks fileRef {file_ref_id}")
+                        has_name = True
+                        add_product_names(val, file_names, file_libs)
+                if not has_name:
+                    keep(f"unnamed frameworks fileRef {file_ref_id}")
+                if file_names & sibling_names:
+                    keep(f"implicit sibling product match on fileRef {file_ref_id}")
+
+        cfg_list_id = target.get("buildConfigurationList")
+        cfg_list = objects.get(cfg_list_id) if isinstance(cfg_list_id, str) else None
+        if not isinstance(cfg_list, dict) or cfg_list.get("isa") != "XCConfigurationList":
+            keep(f"missing buildConfigurationList on target {target_id}")
+        cfg_ids = cfg_list.get("buildConfigurations")
+        if not isinstance(cfg_ids, list) or not cfg_ids:
+            keep(f"missing buildConfigurations on target {target_id}")
+        for cfg_id in cfg_ids:
+            if not isinstance(cfg_id, str):
+                keep(f"non-string buildConfiguration id on target {target_id}")
+            cfg = objects.get(cfg_id)
+            if not isinstance(cfg, dict) or cfg.get("isa") != "XCBuildConfiguration":
+                keep(f"missing XCBuildConfiguration {cfg_id}")
+            if cfg.get("baseConfigurationReference"):
+                keep(f"baseConfigurationReference on target config {cfg_id}")
+            settings = cfg.get("buildSettings")
+            if not isinstance(settings, dict):
+                keep(f"missing buildSettings on config {cfg_id}")
+            target_ld_keys = [
+                key
+                for key in settings
+                if key == "OTHER_LDFLAGS" or key.startswith("OTHER_LDFLAGS[")
+            ]
+            check_project = "OTHER_LDFLAGS" not in settings
+            for key in target_ld_keys:
+                if check_ld_value(settings[key], sibling_names, sibling_libs):
+                    check_project = True
+            if check_project:
+                proj_cfg = proj_configs_by_name.get(cfg.get("name"))
+                if not isinstance(proj_cfg, dict):
+                    keep(f"missing matching project config for {cfg.get('name')!r}")
+                if proj_cfg.get("baseConfigurationReference"):
+                    keep(f"baseConfigurationReference on project config {cfg.get('name')!r}")
+                proj_settings = proj_cfg.get("buildSettings")
+                if not isinstance(proj_settings, dict):
+                    keep(f"missing buildSettings on project config {cfg.get('name')!r}")
+                for key in proj_settings:
+                    if key == "OTHER_LDFLAGS" or key.startswith("OTHER_LDFLAGS["):
+                        check_ld_value(proj_settings[key], sibling_names, sibling_libs)
 
 print("strip")
 PY
-	)"
+	if [[ ${py_status} -ne 0 ]]; then
+		rm -f "${action_file}"
+		return "${py_status}"
+	fi
+	action="$(cat "${action_file}")" || {
+		rm -f "${action_file}"
+		return 1
+	}
+	rm -f "${action_file}"
 
 	if [[ ${action} == "keep" ]]; then
 		return 0
